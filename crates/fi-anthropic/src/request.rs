@@ -1,0 +1,199 @@
+//! What fi sends. Everything but `messages` and `diagnostics` is the same all session, so that
+//! each request finds the previous one in the prompt cache.
+
+use anthropic::{
+    Nullable,
+    types::beta::{
+        AnthropicBeta,
+        messages::{
+            BetaBase64ImageSource, BetaBase64ImageSourceMediaType, BetaBase64PdfSource,
+            BetaCacheControl, BetaCacheControlEphemeral, BetaCacheControlEphemeralTtl,
+            BetaContentBlock, BetaContentBlockParam, BetaDiagnosticsParam, BetaEffortLevel,
+            BetaImageBlockParam, BetaMessage, BetaMessageParam, BetaOutputConfig,
+            BetaRequestDocumentBlock, BetaSystemMessageOutputConfig, BetaSystemMessageParam,
+            BetaSystemMessageParamContentBlock, BetaTextBlockParam, BetaTool, BetaToolInputSchema,
+            BetaToolResultBlockParam, BetaToolResultBlockParamContentItem, BetaToolUnion,
+            BetaToolUseBlockParam, MessageCreateParams,
+        },
+    },
+};
+use fi_core::{Compaction, Content, Effort, Entry, Part, Request, ToolResult, ToolSpec};
+
+use crate::{AnthropicError, ID};
+
+/// The longest response asked for.
+const MAX_TOKENS: i64 = 128_000;
+
+/// The request for the next response of a conversation.
+pub(crate) fn params(
+    model: &str,
+    request: Request<'_>,
+) -> Result<MessageCreateParams, AnthropicError> {
+    let mut messages: Vec<BetaMessageParam> = Vec::new();
+    let mut effort: Option<Effort> = None;
+    let mut previous: Nullable<String> = Nullable::Null;
+    for entry in request.entries {
+        match *entry {
+            Entry::User(ref content) => push_user(&mut messages, blocks(content)?),
+            Entry::Assistant {
+                ref origin,
+                ref parts,
+                ref native,
+                ..
+            } => {
+                if origin.provider.as_str() == ID {
+                    let mut message: BetaMessage =
+                        serde_json::from_str(native.get()).map_err(AnthropicError::Native)?;
+                    previous = Nullable::Some(message.id.clone());
+                    message.content.retain(|block| {
+                        !matches!(*block, BetaContentBlock::Text(ref text) if text.text.is_empty())
+                    });
+                    if !message.content.is_empty() {
+                        messages.push(message.into());
+                    }
+                } else {
+                    let blocks: Vec<BetaContentBlockParam> = neutral(parts)?;
+                    if !blocks.is_empty() {
+                        messages.push(BetaMessageParam::assistant(blocks));
+                    }
+                }
+            }
+            Entry::Results(ref results) => {
+                let blocks: Vec<BetaContentBlockParam> =
+                    results.iter().map(result).collect::<Result<_, _>>()?;
+                messages.push(BetaMessageParam::user(blocks));
+            }
+            // The first one is the top-level value, a later one a message at its place.
+            Entry::Effort(level) => {
+                if effort.is_some() {
+                    messages.push(change(level));
+                } else {
+                    effort = Some(level);
+                }
+            }
+            Entry::Compaction(Compaction::View(ref view)) => {
+                push_user(&mut messages, blocks(&[Content::Text(view.clone())])?);
+            }
+            Entry::Compaction(Compaction::Native { .. }) => return Err(AnthropicError::Compaction),
+        }
+    }
+    let tools: Vec<BetaToolUnion> = request
+        .preamble
+        .tools
+        .iter()
+        .map(tool)
+        .collect::<Result<_, _>>()?;
+    let mut params = MessageCreateParams::new(model, messages, MAX_TOKENS)
+        .cache_control(BetaCacheControl::Ephemeral(
+            BetaCacheControlEphemeral::new().ttl(BetaCacheControlEphemeralTtl::OneHour),
+        ))
+        .system(request.preamble.system)
+        .tools(tools)
+        .betas(vec![AnthropicBeta::MidConversationOutputConfig2026_07_01])
+        .diagnostics(BetaDiagnosticsParam::new().previous_message_id(previous));
+    if let Some(level) = effort {
+        params = params.output_config(BetaOutputConfig::new().effort(effort_level(level)));
+    }
+    Ok(params)
+}
+
+/// The API rejects a message without blocks.
+fn push_user(messages: &mut Vec<BetaMessageParam>, blocks: Vec<BetaContentBlockParam>) {
+    if !blocks.is_empty() {
+        messages.push(BetaMessageParam::user(blocks));
+    }
+}
+
+/// The blocks of a message or of a tool result, without the empty texts the API rejects.
+fn blocks<B>(content: &[Content]) -> Result<Vec<B>, AnthropicError>
+where
+    B: From<BetaTextBlockParam> + From<BetaImageBlockParam> + From<BetaRequestDocumentBlock>,
+{
+    let mut blocks: Vec<B> = Vec::with_capacity(content.len());
+    for piece in content {
+        match *piece {
+            Content::Text(ref text) if text.is_empty() => {}
+            Content::Text(ref text) => blocks.push(BetaTextBlockParam::new(text).into()),
+            Content::Media { ref mime, ref data } if mime.starts_with("image/") => {
+                let source = BetaBase64ImageSource::builder()
+                    .data(data)
+                    .media_type(BetaBase64ImageSourceMediaType::from_raw(mime))
+                    .build();
+                blocks.push(BetaImageBlockParam::new(source).into());
+            }
+            Content::Media { ref mime, ref data } if mime == "application/pdf" => {
+                let source = BetaBase64PdfSource::new(data);
+                blocks.push(BetaRequestDocumentBlock::new(source).into());
+            }
+            Content::Media { ref mime, .. } => return Err(AnthropicError::Media(mime.clone())),
+        }
+    }
+    Ok(blocks)
+}
+
+/// The response of another provider, without its reasoning.
+fn neutral(parts: &[Part]) -> Result<Vec<BetaContentBlockParam>, AnthropicError> {
+    let mut blocks: Vec<BetaContentBlockParam> = Vec::with_capacity(parts.len());
+    for part in parts {
+        match *part {
+            Part::Text(ref text) if text.is_empty() => {}
+            Part::Text(ref text) => blocks.push(BetaTextBlockParam::new(text).into()),
+            Part::Call(ref call) => {
+                let input: serde_json::Value =
+                    serde_json::from_str(call.input.get()).map_err(|source| {
+                        AnthropicError::Input {
+                            call: call.id.as_str().to_owned(),
+                            source,
+                        }
+                    })?;
+                let block = BetaToolUseBlockParam::builder()
+                    .id(call.id.as_str())
+                    .name(&call.name)
+                    .input(input)
+                    .build();
+                blocks.push(block.into());
+            }
+        }
+    }
+    Ok(blocks)
+}
+
+fn result(result: &ToolResult) -> Result<BetaContentBlockParam, AnthropicError> {
+    let mut block = BetaToolResultBlockParam::new(result.call.as_str());
+    let content: Vec<BetaToolResultBlockParamContentItem> = blocks(&result.content)?;
+    if !content.is_empty() {
+        block = block.content(content);
+    }
+    if result.failed {
+        block = block.is_error(true);
+    }
+    Ok(block.into())
+}
+
+/// A change of effort in the middle of a conversation.
+fn change(level: Effort) -> BetaMessageParam {
+    let config = BetaSystemMessageOutputConfig::new().effort(effort_level(level));
+    let content: Vec<BetaSystemMessageParamContentBlock> = Vec::new();
+    BetaMessageParam::System(BetaSystemMessageParam::new(content).output_config(config))
+}
+
+fn effort_level(effort: Effort) -> BetaEffortLevel {
+    match effort {
+        Effort::Low => BetaEffortLevel::Low,
+        Effort::Medium => BetaEffortLevel::Medium,
+        Effort::High => BetaEffortLevel::High,
+        Effort::Xhigh => BetaEffortLevel::XHigh,
+        Effort::Max => BetaEffortLevel::Max,
+    }
+}
+
+fn tool(spec: &ToolSpec) -> Result<BetaToolUnion, AnthropicError> {
+    let schema: BetaToolInputSchema =
+        serde_json::from_str(spec.input.get()).map_err(|source| AnthropicError::Schema {
+            name: spec.name.clone(),
+            source,
+        })?;
+    Ok(BetaTool::new(&spec.name, schema)
+        .description(spec.description.clone())
+        .into())
+}

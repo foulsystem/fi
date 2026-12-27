@@ -1,0 +1,21 @@
+[package]
+name = "fi"
+description = "A minimal coding agent."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+clap.workspace = true
+fi-anthropic.workspace = true
+fi-core.workspace = true
+fi-runtime.workspace = true
+fi-store.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "signal", "sync"] }
+
+[lints]
+workspace = true
