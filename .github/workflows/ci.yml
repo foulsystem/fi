@@ -1,0 +1,70 @@
+name: ci
+
+# The required check of every pull request and push to main. rust-ci.yml of foulsystem/.github runs `just check` on
+# Linux; the macos job runs the tests on macOS, where process groups and signals differ. The ruleset names `required`.
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions: {}
+
+jobs:
+  rust-ci:
+    permissions:
+      # A called workflow's job asks for its permissions whether it runs or not.
+      code-quality: write
+      contents: read
+    uses: foulsystem/.github/.github/workflows/rust-ci.yml@main
+    with:
+      # One line: the shared Renovate preset bumps the `tool@version` pins.
+      tools: cargo-deny@0.22.3
+      # Empty, each skips its job.
+      coverage-recipe: ""
+      upload-coverage: false
+      msrv-recipe: ""
+      musl-recipe: ""
+
+  macos:
+    runs-on: macos-26
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    # No harden-runner: it does not run on macOS.
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
+        with:
+          # renovate: datasource=crate depName=just
+          just-version: "1.60.0"
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: just test
+
+  # `always()`: a skipped required check counts as passed.
+  required:
+    if: always()
+    needs: [rust-ci, macos]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      # It makes no request: every egress is blocked.
+      - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: block
+      - name: Every needed job succeeded
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          failed=$(jq -r 'to_entries[] | select(.value.result != "success") | "::error::\(.key): \(.value.result)"' <<< "$NEEDS")
+          [ -z "$failed" ] || { echo "$failed"; exit 1; }

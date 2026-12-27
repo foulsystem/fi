@@ -2,7 +2,7 @@
 
 A minimal coding agent: a loop, four tools, Nushell built in as the shell, SQLite as the memory, Claude as the first provider.
 
-Status: design, no code yet. Read [docs/THINKING.md](docs/THINKING.md) before reversing a decision here: it holds the measurements and the options already rejected.
+Status: step 1 of the build order is in place, but CI has not run yet. Read [docs/THINKING.md](docs/THINKING.md) before reversing a decision here: it holds the measurements and the options already rejected.
 
 ## Shape
 
@@ -96,7 +96,8 @@ CI calls the reusable workflows of `foulsystem/.github`, as foulwaf does, and fo
 
 | Workflow | When it is added |
 |---|---|
-| `ci.yml`: `rust-ci.yml` with `just check` and `just musl`, plus `just test` on macOS; one `required` job | first crate |
+| `ci.yml`: `rust-ci.yml` with `just check`, plus `just test` on macOS; one `required` job | first crate |
+| `just musl` in `ci.yml` | first binary, in step 2 |
 | `commit-check`, `lint-workflows`, `betterleaks`, `renovate-config`, `dependency-review` | first crate |
 | `advisories.yml`: `cargo deny check advisories`, daily and when `Cargo.lock` changes | first crate |
 | `release.yml`: `release-rust.yml` on a `v*` tag, all three targets | first release |
@@ -592,7 +593,7 @@ fi runs commands with the user's rights and does not ask. Isolation belongs to a
 
 Each step is done when its check passes. API tests use the SDK's mock client. A crate is created by the step that first needs it, never empty.
 
-1. **Skeleton.** Workspace with `fi-core` and its types, lints, `justfile`, `deny.toml`, CI, `AGENTS.md`. Checks: `just check` passes in CI on Linux and macOS; a line breaking each rule above fails it.
+1. **Skeleton.** Workspace with `fi-core` and its types, lints, `justfile`, `deny.toml`, CI, `AGENTS.md`. Checks: in CI, `just check` passes on Linux and `just test` on macOS; a line breaking each rule above fails it.
 2. **Loop, `fi-store`, `fi-anthropic` with an API key, `fi-runtime`.** No real tool yet. Checks: `fi-core` tests run the loop with a fake provider, fake tools and an in-memory journal, without building Nushell, SQLite or the SDK; a mock conversation with two tool calls produces the expected entries; the loop stops at `max_turns`, and a compaction does not reset the count; the data directory has mode 0700; live, `fi "…"` answers a question.
 3. **`fi-nu`.** Checks: a table holding an error, a closure and a duration still prints; a cancelled `^sh -c 'sleep 60 & sleep 60'` returns at once and leaves no process; `^sh -c 'echo out; echo err >&2; exit 3'` reports `out`, `err` and 3; a variable set in one call is readable in the next; two sessions in different directories run at once and each sees its own; every example in the guide runs; with `ANTHROPIC_API_KEY` set, `$env` and `^env` do not show it; live, the second request of a prompt reports `cache_read_input_tokens > 0`.
 4. **`config.toml` and observability.** Checks: a misspelled key is reported by name; after a prompt, the log holds its spans and metrics, and a marker string placed in the prompt, a command and its output appears nowhere in it, even at `trace`.
