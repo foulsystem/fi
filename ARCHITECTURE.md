@@ -121,6 +121,10 @@ model = "claude-haiku-5-5"   # runs web_search and web_fetch
 [compaction]
 method = "vcc"               # or "provider"
 limit = 200000               # tokens
+idle_limit = 100000          # tokens, once the cache has expired
+
+[anthropic]
+cache = "1h"                 # or "5m", cheaper for short sessions
 
 [log]
 level = "info"
@@ -176,6 +180,7 @@ pub trait Provider {
     type Error: std::error::Error + Send + Sync + 'static;
     /// Names the format of `native`. Only the same id gets it back.
     fn id(&self) -> ProviderId;
+    fn model(&self) -> &str;
     fn turn(&self, request: Request<'_>, events: &Events)
         -> impl Future<Output = Result<Turn, Self::Error>> + Send;
 }
@@ -188,7 +193,7 @@ pub trait Tools {
 pub trait Journal {
     type Error: std::error::Error + Send + Sync + 'static;
     fn context(&self) -> Result<Vec<Entry>, Self::Error>;
-    fn append(&mut self, entry: Entry) -> Result<(), Self::Error>;
+    fn append(&mut self, entry: &Entry) -> Result<(), Self::Error>;
 }
 
 pub enum Outcome { Done, Length, Refusal, Cancelled, ContextFull, MaxTurns }
@@ -199,8 +204,8 @@ loop:
   turn = provider.turn(journal.context())      # text goes out as events
   append Assistant(turn)
   match turn.stop:
-    Tools(calls) -> run in order, append Results;
-                    no turns left: return MaxTurns; context over the limit: return ContextFull
+    Tools -> run the calls in order, append Results;
+             no turns left: return MaxTurns; context over the limit: return ContextFull
     Pause -> continue the loop
     Done | Length | Refusal -> return it
 ```
@@ -211,6 +216,7 @@ Every append is one transaction, made before the next side effect.
 
 - **Cancelled while streaming:** drop the partial turn. Nothing was stored.
 - **Cancelled during tools:** store results for every call, with `cancelled by user` for those that did not finish.
+- **Cut off by the output limit:** its calls are not run, and get `not run: the response was cut off`.
 - **Killed during tools:** on resume, an `Assistant` entry with unanswered calls gets `interrupted, outcome unknown` results. The API rejects a call without a result.
 
 ## Append-only
@@ -282,7 +288,7 @@ WAL mode, `user_version` for migrations. `body` stays plain JSON so `open fi.db 
 pub struct Turn { pub parts: Vec<Part>, pub native: Box<RawValue>, pub stop: Stop, pub usage: Usage }
 
 /// `Pause`: the provider stopped partway through its own tools. Send the turn back to continue.
-pub enum Stop { Done, Tools(Vec<Call>), Pause, Length, Refusal }
+pub enum Stop { Done, Tools, Pause, Length, Refusal }
 ```
 
 A provider is a crate that implements `fi_core::Provider`. `fi` lists the ones it ships in an enum that implements the trait by `match`, so choosing one at run time needs no `dyn`.
@@ -295,10 +301,21 @@ All of this section lives in `fi-anthropic`. No other crate knows a Claude heade
 
 - Beta Messages API through the SDK, streamed. The SDK handles retries.
 - Default model `claude-opus-5-6`, adaptive thinking.
-- Top-level `cache_control: {"type": "ephemeral"}`, no manual breakpoints.
-- Effort change: a `system` message with empty `content` and `output_config.effort`, beta `mid-conversation-output-config-2026-07-01`.
+- Effort: the first `Effort` entry of the context is the top-level value. A later one is a `system` message with empty `content` and `output_config.effort`, beta `mid-conversation-output-config-2026-07-01`.
 - Web: `web_search` and `web_fetch` are ordinary tools of fi. `fi-anthropic` implements them with a side request to `web.model`, which calls Anthropic's own web tool. See [Tools](#tools).
 - Many tools: when some tools are marked `deferred`, `fi-anthropic` sends them with `defer_loading` and adds Anthropic's tool search tool. Claude then sees a definition only after searching for it.
+
+### Prompt cache
+
+Reading a token from the cache costs 5% of its price on Opus and Sonnet 5.6, so nearly all of a long session's input should be read from it. A request can only read what an earlier one sent, byte for byte, from the start.
+
+- **One breakpoint**, top-level `cache_control`, which moves forward with the conversation.
+- **Kept for 1 hour** (`anthropic.cache`). Writing costs 2x instead of 1.25x, but waiting for the user or for a long command does not lose the cache.
+- **Nothing varies during a session** except `messages` and `diagnostics`: same model, `max_tokens`, betas, effort at the top level, `system` and `tools`. The system prompt holds no date.
+- **Every request names the previous response** in `diagnostics`. When Anthropic answers that the start of the request changed, fi prints it. Since fi is append-only, that is a bug, except after a change of model.
+- **Every prompt ends with its token counts**, cached ones apart.
+
+The measurements: [Prompt cache](docs/THINKING.md#prompt-cache).
 
 ### Credentials
 
@@ -352,6 +369,10 @@ Runs after `Results` or before a new `User`, when the last response's input + ca
 |---|---|
 | `vcc` (default) | fi builds a view from the stored entries: no model call, any provider |
 | `provider` | the provider writes a summary; for Anthropic, beta `compact-2026-09-04`. Needs a `compact` method on `Provider`, added in step 15 |
+
+**After a pause.** When a new prompt arrives after the cache has expired, the whole context must be written again at full price. fi then compacts from `compaction.idle_limit` instead, because the smaller view is what gets written.
+
+An `Effort` entry with the current effort follows every compaction, since the context starts there.
 
 Both replace everything before them. fi keeps no tail of old turns, so no thinking block is left with a changed prefix.
 
@@ -594,13 +615,13 @@ fi runs commands with the user's rights and does not ask. Isolation belongs to a
 Each step is done when its check passes. API tests use the SDK's mock client. A crate is created by the step that first needs it, never empty.
 
 1. **Skeleton.** Workspace with `fi-core` and its types, lints, `justfile`, `deny.toml`, CI, `AGENTS.md`. Checks: in CI, `just check` passes on Linux and `just test` on macOS; a line breaking each rule above fails it.
-2. **Loop, `fi-store`, `fi-anthropic` with an API key, `fi-runtime`.** No real tool yet. Checks: `fi-core` tests run the loop with a fake provider, fake tools and an in-memory journal, without building Nushell, SQLite or the SDK; a mock conversation with two tool calls produces the expected entries; the loop stops at `max_turns`, and a compaction does not reset the count; the data directory has mode 0700; live, `fi "…"` answers a question.
+2. **Loop, `fi-store`, `fi-anthropic` with an API key, `fi-runtime`.** No real tool yet. Checks: `fi-core` tests run the loop with a fake provider, fake tools and an in-memory journal, without building Nushell, SQLite or the SDK; a mock conversation with two tool calls produces the expected entries; the loop stops at `max_turns`, and a compaction does not reset the count; the data directory has mode 0700; each request of a mock conversation starts with the whole previous one; the static Linux binaries build in CI; live, `fi "…"` answers a question, and a second turn reads the cache after a change of effort.
 3. **`fi-nu`.** Checks: a table holding an error, a closure and a duration still prints; a cancelled `^sh -c 'sleep 60 & sleep 60'` returns at once and leaves no process; `^sh -c 'echo out; echo err >&2; exit 3'` reports `out`, `err` and 3; a variable set in one call is readable in the next; two sessions in different directories run at once and each sees its own; every example in the guide runs; with `ANTHROPIC_API_KEY` set, `$env` and `^env` do not show it; live, the second request of a prompt reports `cache_read_input_tokens > 0`.
 4. **`config.toml` and observability.** Checks: a misspelled key is reported by name; after a prompt, the log holds its spans and metrics, and a marker string placed in the prompt, a command and its output appears nowhere in it, even at `trace`.
 5. **`fi login`.** `hyper` serves the callback; it is already in the tree. Checks: a session started with an API key continues with a login, and back; on the mock client, the headers, betas, `system` blocks and tool names equal those pi sends for the same conversation, and each beta appears once; both login methods work; a live request works with a subscription token; two fi processes started with an expired token both succeed; `auth.json` has mode 0600.
 6. **`fi-tools` and `AGENTS.md`.** fi puts the project's `AGENTS.md` in the system prompt. Checks: the prompt is stored once and stays the same after the file changes; `read` on a PDF lets the model quote it; `edit` rejects zero, multiple and overlapping matches and leaves the file untouched; a 1 MB output is cut and its full copy is readable. From here, fi is used to build fi.
 7. **Continue, branch, delete.** Checks: `kill -9` during a tool call, then `-c`, gives a request the API accepts; a second process on a busy session fails and changes nothing; `fi -c` alone continues after `max_turns`; `fi rm` leaves no row and no file; replayed requests are byte-identical up to the new entry.
-8. **`fi-vcc` and `recall`.** Checks: `view` runs over every local pi session, stays within its limit, and its size is recorded in THINKING.md; `just gungraun` reports the cost of `view` and of building the context; live, a session compacted between tool calls finishes its task; compacting twice gives the same text as compacting once at the later point; `recall` finds a tool output that the view dropped.
+8. **`fi-vcc` and `recall`.** Checks: `view` runs over every local pi session, stays within its limit, and its size is recorded in THINKING.md; `just gungraun` reports the cost of `view` and of building the context; live, a session compacted between tool calls finishes its task; compacting twice gives the same text as compacting once at the later point; a prompt sent after the cache has expired compacts from `idle_limit`; `recall` finds a tool output that the view dropped.
 9. **Skills.** Their names, descriptions and paths go in the system prompt; the model opens the file with `read`. Check: the model opens a skill when a task matches its description.
 
 **Pause here.** Use fi for real work, then run the same ten tasks with fi and with pi, on the same model and effort. Compare success, cost, time and the rate of Nushell errors, and record them in THINKING.md. If fi makes more Nushell errors than pi, extend the guide. Then decide which of the next steps are still wanted.

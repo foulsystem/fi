@@ -204,6 +204,41 @@ It shares an idea with pi-vcc, not code or format, and it is not published until
 
 **API compaction, unverified:** what must follow its block when compacting between tool calls. The documented examples continue with a user message.
 
+## Prompt cache
+
+Simulated on your pi sessions: 116,688 Claude requests in 481 sessions, from their timestamps and token counts. Costs count input only, in millions of uncached input tokens, at the prices of Opus 5.6 (read 0.05x, write 1.25x for 5 minutes and 2x for 1 hour).
+
+**How long to keep it:**
+
+| | Cost |
+|---|---|
+| no cache | 13,884 |
+| 5 minutes | 1,696 |
+| 1 hour | 1,572 |
+
+1 hour is 7% cheaper overall, because 3,090 requests came 5 to 60 minutes after the previous one and would have written everything again. But 5 minutes was cheaper in 291 of the 481 sessions, the short ones, hence the setting.
+
+**When to compact**, with the 1-hour cache and a view of one eighth of the context:
+
+| Limit | After a pause of 1 hour | Cost | Compactions |
+|---|---|---|---|
+| 300k | same | 1,558 | 476 |
+| 200k | same | 1,220 | 823 |
+| 200k | 100k | 1,063 | 945 |
+| 200k | 50k | 1,003 | 1,117 |
+| 150k | same | 1,032 | 1,172 |
+| 100k | same | 845 | 1,911 |
+
+Compacting from 100k after a pause saves 13% for 15% more compactions, so it is in the design. With a view of one quarter, the saving is the same. A lower limit always looks cheaper here, because the simulation ignores what a compaction loses and the model must read again. So the limit stays at 200k until step 8 measures that.
+
+This table is not comparable with the first: it replaces your real compactions with simulated ones.
+
+**Why one breakpoint is enough.** Anthropic looks back 20 blocks for an earlier entry, and a run of tool calls or of results counts as one block. A turn adds two or three.
+
+**Replaying through the SDK is stable.** A stored response, including an unknown block type and unusual numbers, gave the same JSON on every replay, and each request started with the whole previous one. The SDK does rewrite numbers once (`1e2` becomes `100.0`), before the response is stored.
+
+**Not verified:** no request has reached the API. `just live` in step 2 checks the cache there.
+
 ## Claude subscription
 
 Decided by you on 2026-12-27: a subscription login is mandatory, next to API keys, and it does exactly what pi does. The details are in `ARCHITECTURE.md`, under Credentials.
