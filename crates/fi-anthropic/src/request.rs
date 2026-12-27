@@ -20,7 +20,10 @@ use anthropic::{
 };
 use fi_core::{Compaction, Content, Effort, Entry, Part, Request, ToolResult, ToolSpec};
 
-use crate::{AnthropicError, Credential, claude_code};
+use crate::{
+    AnthropicError, Credential,
+    claude_code::{self, SessionId},
+};
 
 /// The longest response asked for.
 const MAX_TOKENS: i64 = 128_000;
@@ -37,8 +40,9 @@ pub(crate) fn params(
 pub(crate) fn login_params(
     model: &str,
     request: Request<'_>,
+    session: SessionId,
 ) -> Result<MessageCreateParams, AnthropicError> {
-    build(Credential::Login, model, request)
+    build(Credential::Login(session), model, request)
 }
 
 fn build(
@@ -102,14 +106,14 @@ fn build(
         .collect::<Result<_, _>>()?;
     let mut betas = match credential {
         Credential::Key => Vec::new(),
-        Credential::Login => claude_code::betas(),
+        Credential::Login(_) => claude_code::betas(),
     };
     betas.push(AnthropicBeta::MidConversationOutputConfig2026_07_01);
     let mut params = MessageCreateParams::new(model, messages, MAX_TOKENS)
         .cache_control(BetaCacheControl::Ephemeral(
             BetaCacheControlEphemeral::new().ttl(BetaCacheControlEphemeralTtl::OneHour),
         ))
-        .system(system(credential, request.preamble.system))
+        .system(system(credential, request.preamble.system, request.entries))
         .tools(tools)
         .betas(betas)
         .diagnostics(BetaDiagnosticsParam::new().previous_message_id(previous));
@@ -119,11 +123,14 @@ fn build(
     Ok(params)
 }
 
-fn system(credential: Credential, system: &str) -> MessageCreateSystem {
+fn system(credential: Credential, system: &str, entries: &[Entry]) -> MessageCreateSystem {
     match credential {
         Credential::Key => system.into(),
-        Credential::Login => {
-            let mut blocks = vec![BetaTextBlockParam::new(claude_code::IDENTITY)];
+        Credential::Login(_) => {
+            let mut blocks = vec![
+                BetaTextBlockParam::new(claude_code::billing(first_user_text(entries))),
+                BetaTextBlockParam::new(claude_code::IDENTITY),
+            ];
             // The API rejects an empty block.
             if !system.is_empty() {
                 blocks.push(BetaTextBlockParam::new(system));
@@ -133,11 +140,36 @@ fn system(credential: Credential, system: &str) -> MessageCreateSystem {
     }
 }
 
+/// The first text of the first message sent with the role of the user.
+fn first_user_text(entries: &[Entry]) -> &str {
+    entries
+        .iter()
+        .find_map(|entry| match *entry {
+            Entry::User(ref content) => {
+                let mut sent = content
+                    .iter()
+                    .filter(|piece| !matches!(**piece, Content::Text(ref text) if text.is_empty()))
+                    .peekable();
+                // A message without blocks is not sent.
+                sent.peek()?;
+                let text = sent.find_map(|piece| match *piece {
+                    Content::Text(ref text) => Some(text.as_str()),
+                    Content::Media { .. } => None,
+                });
+                Some(text.unwrap_or_default())
+            }
+            Entry::Results(_) => Some(""),
+            Entry::Compaction(Compaction::View(ref view)) if !view.is_empty() => Some(view),
+            Entry::Compaction(_) | Entry::Assistant { .. } | Entry::Effort(_) => None,
+        })
+        .unwrap_or_default()
+}
+
 /// The name a tool is sent under.
 fn sent_name(credential: Credential, name: &str) -> &str {
     match credential {
         Credential::Key => name,
-        Credential::Login => claude_code::tool_name(name),
+        Credential::Login(_) => claude_code::tool_name(name),
     }
 }
 

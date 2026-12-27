@@ -252,29 +252,6 @@ This table is not comparable with the first: it replaces your real compactions w
 
 **Not verified:** no request has reached the API. `just live` checks the cache there, in step 3, since there is no API key.
 
-## Claude subscription
-
-Decided by you on 2026-12-27: a subscription login is mandatory, next to API keys, and it does exactly what pi does. The details are in `ARCHITECTURE.md`, under Credentials.
-
-**Correction.** An earlier version of this section said pi sends its own system prompt. It does not: with a subscription token, pi puts "You are Claude Code, Anthropic's official CLI for Claude." first, with the comment "we MUST include Claude Code identity", and renames its tools to Claude Code's casing.
-
-**What was tested.** One request with pi's token, sent as `fi/0.0.0` without that identity, got a 429 `rate_limit_error` with no rate-limit headers. It says nothing about requests shaped like pi's. No request of that shape has been sent from fi or from the Rust SDK; step 3 does it.
-
-**What it implies:**
-
-- fi presents itself as Claude Code on this path. cloclo's `AGENTS.md` forbids that ("No request disguise"); fi differs from cloclo here by your decision.
-- [Claude Code's legal page](https://code.claude.com/docs/en/legal-and-compliance) says third-party developers may not offer Claude.ai login in their own applications or store those credentials, and that Anthropic may enforce this without notice. [The help center](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan) says "third-party app usage still draw[s] from your subscription limits".
-- Cost: pi warns its users that this usage is billed per token as extra usage, not against plan limits. fi shows the same warning at login.
-- The path can break whenever Anthropic changes its checks. API keys keep working.
-
-**Not included: pi-claude-max's billing header.** You asked for it on 2026-12-27; Claude declined to design it. The `x-anthropic-billing-header` carries a computed fingerprint whose only purpose is to make Anthropic bill another program's usage as Claude Code's.
-
-**It may not be needed.** pi's warning and the help center disagree: the help center's page, dated 2026-10-30, says third-party app usage still draws from the subscription limits. To find out which is true for your account, compare extra usage in the billing settings before and after a pi session.
-
-**Certain to use the plan:** `claude -p` and the Claude Agent SDK, according to the same page. They run their own loop, so they would replace fi's rather than serve as a provider.
-
-**Alternative:** Max includes [$100 of API credits a month](https://support.claude.com/en/articles/17154008-monthly-api-credits-for-max-ultra-and-team-plans), Ultra $200, Team $20 to $100 per seat. They work with a normal API key, once claimed in the billing settings. Pro has none.
-
 ## Crates
 
 Decided by you on 2026-12-27: several reusable crates with a tiny `fi-core`. This replaces the earlier plan of one crate plus `fi-compaction`.

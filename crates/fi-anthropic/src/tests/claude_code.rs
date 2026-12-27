@@ -3,6 +3,7 @@
 use super::*;
 use crate::{
     Login,
+    claude_code::{SessionId, billing, user_agent},
     login::tests::{LATER, Scratch, everything, granted, stored},
 };
 
@@ -75,12 +76,13 @@ async fn a_login_request_is_that_of_claude_code() {
     converse(&provider, "Be brief.", &tools(), &mut session(), "go").await;
 
     let sent = mock.last_request();
+    let agent = user_agent();
     let headers: [(&str, Option<&str>); 7] = [
         ("authorization", Some("Bearer access-1")),
         ("x-api-key", None),
         ("accept", Some("application/json")),
         ("anthropic-dangerous-direct-browser-access", Some("true")),
-        ("user-agent", Some("claude-cli/2.1.322")),
+        ("user-agent", Some(agent.as_str())),
         ("x-app", Some("cli")),
         (
             "anthropic-beta",
@@ -90,10 +92,14 @@ async fn a_login_request_is_that_of_claude_code() {
     for (name, value) in headers {
         assert_eq!(sent.header(name), value, "{name}");
     }
+    let session = sent.header("x-claude-code-session-id").unwrap();
+    let groups: Vec<usize> = session.split('-').map(str::len).collect();
+    assert_eq!(groups, [8, 4, 4, 4, 12], "{session}");
     let body = sent.json();
     assert_eq!(
         body["system"],
         json!([
+            {"type": "text", "text": billing("go")},
             {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."},
             {"type": "text", "text": "Be brief."},
         ])
@@ -114,7 +120,8 @@ async fn a_key_request_has_nothing_of_it() {
         sent.header("anthropic-dangerous-direct-browser-access"),
         None
     );
-    assert_ne!(sent.header("user-agent"), Some("claude-cli/2.1.322"));
+    assert_ne!(sent.header("user-agent"), Some(user_agent().as_str()));
+    assert_eq!(sent.header("x-claude-code-session-id"), None);
     assert_ne!(sent.header("x-app"), Some("cli"));
     assert_eq!(
         sent.header("anthropic-beta"),
@@ -123,6 +130,46 @@ async fn a_key_request_has_nothing_of_it() {
     let body = sent.json();
     assert_eq!(body["system"], "Be brief.");
     assert_eq!(names(&body), ["read", "echo"]);
+}
+
+#[test]
+fn the_fingerprint_is_that_of_claude_code() {
+    // The only values that are pinned: they change with the version.
+    for (text, fingerprint) in [
+        ("go", ".aaf;"),
+        // Index 4 is the first half of a surrogate pair.
+        ("hey 😀 you there, friend!!", ".1d1;"),
+    ] {
+        let line = billing(text);
+        assert!(line.contains(fingerprint), "{line}");
+    }
+}
+
+#[test]
+fn the_fingerprint_is_of_the_first_text_that_is_sent() {
+    let preamble = Preamble {
+        system: "",
+        tools: &[],
+    };
+    let image = Content::Media {
+        mime: "image/png".to_owned(),
+        data: "aGk=".to_owned(),
+    };
+    let entries = [
+        Entry::User(vec![Content::Text(String::new())]),
+        Entry::User(vec![image, Content::Text("go".to_owned())]),
+        Entry::User(vec![Content::Text("later".to_owned())]),
+    ];
+    let request = Request {
+        preamble,
+        entries: &entries,
+    };
+    let session = SessionId::random().unwrap();
+    let params = request::login_params(DEFAULT_MODEL, request, session).unwrap();
+    assert_eq!(
+        serde_json::to_value(params).unwrap()["system"][0]["text"],
+        billing("go")
+    );
 }
 
 #[tokio::test]
