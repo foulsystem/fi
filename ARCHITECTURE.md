@@ -46,7 +46,7 @@ Dependencies:
 - `nu-cmd-lang`, `nu-command`, `nu-engine`, `nu-parser`, `nu-protocol`, `nuon`: all pinned to the same `=0.118.0`, without default features. Turn `os` on again in every crate that has it, or the build fails; add `sqlite` to `nu-command`.
 - `rusqlite` 0.43, bundled: must be the version `nu-command` uses. Cargo refuses two versions that link SQLite.
 - `tokio`, `serde`, `serde_json`, `thiserror`, `rustix` (`kill_process_group`).
-- `sha2`, `base64`, `getrandom`: for the login, all already in the tree.
+- `sha2`, `base64`, `url`, `hyper`: for the login, all already in the tree. `getrandom`: the only new one, small.
 - `rmcp`: the official MCP SDK ([source](https://github.com/modelcontextprotocol/rust-sdk)), pinned to `=3.17.0`, client features only. It shares `reqwest` with `anthropic`.
 - `agent-client-protocol`: the official ACP SDK ([source](https://github.com/agentclientprotocol/rust-sdk)), pinned to `=5.10.0`, with the `stdio` feature.
 - `tracing`, `tracing-subscriber`, `tracing-appender`, `metrics` 0.25, `metrics-util` 0.21 (`debugging`): see [Observability](#observability).
