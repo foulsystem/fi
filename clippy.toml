@@ -1,0 +1,16 @@
+warn-on-all-wildcard-imports = true
+allow-expect-in-tests = true
+allow-indexing-slicing-in-tests = true
+allow-panic-in-tests = true
+allow-unwrap-in-tests = true
+
+disallowed-types = [
+    { path = "std::ops::Deref", reason = "give the newtype a named accessor" },
+    { path = "std::ops::DerefMut", reason = "give the newtype a named accessor" },
+]
+
+disallowed-methods = [
+    { path = "std::boxed::Box::leak", reason = "own the data" },
+    { path = "std::string::String::leak", reason = "own the data" },
+    { path = "std::vec::Vec::leak", reason = "own the data" },
+]
