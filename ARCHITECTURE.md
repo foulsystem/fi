@@ -1,0 +1,615 @@
+# fi
+
+A minimal coding agent: a loop, four tools, Nushell built in as the shell, SQLite as the memory, Claude as the first provider.
+
+Status: design, no code yet. Read [docs/THINKING.md](docs/THINKING.md) before reversing a decision here: it holds the measurements and the options already rejected.
+
+## Shape
+
+One binary, no runtime dependency, built from a workspace of small crates:
+
+| Crate | Owns | Uses from fi | Main external dependencies |
+|---|---|---|---|
+| `fi-core` | entries, the loop, the `Provider`, `Tools` and `Journal` traits | nothing | `serde`, `serde_json`, `tokio` (`sync`, `macros`) |
+| `fi-anthropic` | the Messages API, `fi login`, everything specific to Claude | `fi-core` | `anthropic` |
+| `fi-store` | sessions and entries in SQLite | `fi-core` | `rusqlite` |
+| `fi-nu` | the embedded Nushell engine: run, cancel, NUON | nothing | `nu-*` |
+| `fi-tools` | `read`, `edit`, `write`, the output limit | nothing | none |
+| `fi-vcc` | the compacted view | nothing | none |
+| `fi-runtime` | a working session: system prompt, built-in tools, `recall`, when to compact | all above except `fi-anthropic` | none of its own |
+| `fi` | the binary: arguments, paths, choice of provider, printing | `fi-runtime`, `fi-anthropic` | |
+
+Later: `fi-mcp` (MCP servers), `fi-acp` (editors, through the Agent Client Protocol), `fi-pi` (pi session files), `fi-piext` (pi extensions) and `fi-tui`.
+
+```text
+fi ─┬─ fi-anthropic ────────────┐
+    └─ fi-runtime ─┬─ fi-store ─┴─ fi-core
+                   ├─ fi-nu
+                   ├─ fi-tools
+                   └─ fi-vcc
+```
+
+Rules:
+
+- `fi-core` names no provider, database or shell.
+- Crates below `fi-runtime` do not depend on each other, only on `fi-core`. `fi-runtime` joins them.
+- `fi-runtime` is generic over `Provider`, so it works without Claude. It also accepts extra tools: `fi` lists the sources it ships (web, MCP, extensions) in an enum that implements `Tools` by `match`.
+- Only `fi`, `fi-acp` and `fi-tui` write to stdout or stderr. Only `fi` reads arguments, environment variables and configuration, or chooses paths.
+- A session has its own working directory, passed in. No crate reads or changes the directory of the process, because `fi acp` runs several sessions at once.
+- Every crate may emit `tracing` and `metrics`. Only `fi` decides where they go.
+- `deny.toml` allows `anthropic` only under `fi-anthropic`, `nu-command` only under `fi-nu`, `rmcp` only under `fi-mcp`, and `agent-client-protocol` only under `fi-acp`.
+- A new crate needs a use on its own, or a heavy dependency to contain. Otherwise it is a module.
+
+Dependencies:
+
+- `anthropic`: official SDK ([source](https://github.com/anthropics/anthropic-sdk-rust)), pinned to `=0.5.0` because pre-1.0 minors can break. `default-features = false` with `rustls`, which leaves out Managed Agents.
+- `nu-cmd-lang`, `nu-command`, `nu-engine`, `nu-parser`, `nu-protocol`, `nuon`: all pinned to the same `=0.118.0`, without default features. Turn `os` on again in every crate that has it, or the build fails; add `sqlite` to `nu-command`.
+- `rusqlite` 0.43, bundled: must be the version `nu-command` uses. Cargo refuses two versions that link SQLite.
+- `tokio`, `serde`, `serde_json`, `thiserror`, `rustix` (`kill_process_group`).
+- `sha2`, `base64`, `getrandom`: for the login, all already in the tree.
+- `rmcp`: the official MCP SDK ([source](https://github.com/modelcontextprotocol/rust-sdk)), pinned to `=3.17.0`, client features only. It shares `reqwest` with `anthropic`.
+- `agent-client-protocol`: the official ACP SDK ([source](https://github.com/agentclientprotocol/rust-sdk)), pinned to `=5.10.0`, with the `stdio` feature.
+- `tracing`, `tracing-subscriber`, `tracing-appender`, `metrics` 0.25, `metrics-util` 0.21 (`debugging`): see [Observability](#observability).
+- `clap` (`derive`) and `toml`, in `fi` only.
+
+Targets: `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `aarch64-apple-darwin`. Linux binaries are static. Each target builds on a runner of its own architecture. No Windows.
+
+## Rust rules
+
+The lints below are errors. Suppress one only with `#[expect(lint, reason = "…")]` on the smallest item.
+
+| Rule | Enforced by |
+|---|---|
+| No wildcard imports | `wildcard_imports`, `enum_glob_use` |
+| No implicit dereference in patterns: `match *entry { Entry::User(ref text) => … }` | `pattern_type_mismatch` |
+| No `Deref` on our own types: give a newtype a named accessor | `disallowed_types` |
+| No panics | `unwrap_used`, `expect_used`, `panic`, `unreachable`, `indexing_slicing`, `string_slice` |
+| Errors are typed and never dropped | `map_err_ignore`, `unused_result_ok`, `let_underscore_must_use` |
+| Types are explicit | `let_underscore_untyped`, `default_numeric_fallback`, `as_conversions`, `wildcard_enum_match_arm` |
+| Simple lifetimes only | `single_use_lifetimes`, `redundant_lifetimes`, `unused_lifetimes`, `mem_forget`, `disallowed_methods` on `leak`, and `just lifetimes` |
+| No `unsafe` | `unsafe_code = "forbid"` |
+| No unused dependency | Cargo's own `unused_dependencies` and `unused_workspace_dependencies` |
+
+`clippy::pedantic` is on as well. Tests may use `unwrap`, `expect` and `panic!`.
+
+The rules that no lint can check are in [AGENTS.md](AGENTS.md).
+
+`just lifetimes` is a `grep` that rejects `'b: 'a` and `for<'a>`, which no lint covers.
+
+## Commands and CI
+
+The `justfile` is the only entry point, for people, agents and CI:
+
+```just
+check: fmt-check clippy lifetimes test deny
+
+clippy:
+    cargo clippy -q --workspace --all-targets --locked --message-format=short -- -D warnings
+
+test:
+    cargo test -q --workspace --locked --message-format=short
+```
+
+Every Cargo command that compiles uses `-q --message-format=short`. It prints one line per problem, without notes or suggestions. When a line is not enough, run the same command without the flag.
+
+CI calls the reusable workflows of `foulsystem/.github`, as foulwaf does, and follows its hardening rules: `permissions: {}` by default, actions pinned by SHA, blocked egress, no persisted credentials, a timeout on every job.
+
+| Workflow | When it is added |
+|---|---|
+| `ci.yml`: `rust-ci.yml` with `just check` and `just musl`, plus `just test` on macOS; one `required` job | first crate |
+| `commit-check`, `lint-workflows`, `betterleaks`, `renovate-config`, `dependency-review` | first crate |
+| `advisories.yml`: `cargo deny check advisories`, daily and when `Cargo.lock` changes | first crate |
+| `release.yml`: `release-rust.yml` on a `v*` tag, all three targets | first release |
+
+macOS needs its own test job because process groups and signals differ there, and `rust-ci.yml` runs only on Linux.
+
+**Benchmarks** use `gungraun`, which counts instructions and allocations, so results do not depend on the machine's load. It needs Valgrind, which this Mac lacks, so `just gungraun` runs it in a container, as foulwaf does. It covers only what fi computes itself: the compaction view, building the context from SQLite, and NUON output.
+
+## Configuration
+
+`~/.config/fi/config.toml`, or under `$XDG_CONFIG_HOME`. The path is the same on macOS. Every key is optional; these are the defaults:
+
+```toml
+model = "claude-opus-5-6"
+effort = "high"
+max_turns = 200              # per prompt; `fi -c` continues
+
+[web]
+model = "claude-haiku-5-5"   # runs web_search and web_fetch
+
+[compaction]
+method = "vcc"               # or "provider"
+limit = 200000               # tokens
+
+[log]
+level = "info"
+```
+
+An unknown key is an error that names it, so a typo cannot pass silently. MCP servers have their own file, [`mcp.toml`](#mcp). fi reads neither from a project: a cloned repository could then start commands or change where requests go.
+
+## Files
+
+| Path | Holds |
+|---|---|
+| `~/.config/fi/` | `config.toml`, `mcp.toml` |
+| `~/.local/share/fi/` | `fi.db`, `auth.json`, MCP tokens |
+| `~/.local/share/fi/sessions/<id>/` | `lock`, and one file per tool call with its full output |
+| `~/.local/state/fi/log/` | logs |
+
+The `XDG_*` variables move them. fi creates its data and state directories with mode 0700, because the database and the saved outputs hold whatever the commands printed. It warns when other users can read an `mcp.toml` that has an `env` table.
+
+**One process per session.** A prompt holds an exclusive lock on `lock` (`std::fs::File::try_lock`) from before it reads the context until its last append. A second process fails at once with `session 42 is in use`. The system releases the lock when a process dies, so `kill -9` leaves nothing to clean up.
+
+**Deletion.** `fi rm <id>` takes the lock, deletes the session's rows in one transaction, then its directory. Nothing else deletes outputs, since stored entries name those files.
+
+**API keys stay out of commands.** `fi` removes `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` from the environment it gives to Nushell, MCP servers and extensions. This prevents accidents, such as a command that prints its environment. It does not stop a hostile command, which runs as the user and can read `auth.json`.
+
+## Observability
+
+Everything goes to one JSON Lines file per day, `~/.local/state/fi/log/`, kept for 14 days. Nushell reads it as a table with `open --raw <file> | from json --objects`.
+
+**Spans**, through `tracing`: `session` > `prompt` > `turn` or `tool`, plus `compaction`, `mcp_connect` and `login_refresh`. Each is written once, when it ends, with its duration and fields. A `turn` has the model, stop reason, token counts and Anthropic's request id; a `tool` has its name, whether it failed, and its output size.
+
+**Metrics**, through `metrics`:
+
+| Metric | Labels |
+|---|---|
+| `fi_tokens_total` | `model`, `kind` (`input`, `output`, `cache_read`, `cache_write`), `purpose` (`turn`, `web`, `compaction`) |
+| `fi_turn_seconds`, `fi_first_token_seconds` | `model` |
+| `fi_tool_seconds`, `fi_tool_output_bytes` | `tool` |
+| `fi_tool_calls_total` | `tool`, `failed` |
+| `fi_compactions_total` | `method` |
+
+After each prompt, `fi` writes the metrics that changed to the same file, one line each, and resets them. A line is therefore the change since the previous one, and they can be summed across processes.
+
+**Never logged, at any level:** prompts, responses, tool input and output, headers, credentials. A line carries the entry number instead, and the text is in SQLite.
+
+`FI_LOG` overrides the level for one run, in `tracing`'s filter syntax. Other crates log from `warn`.
+
+## Loop
+
+`fi-core` holds the loop and the three traits it needs:
+
+```rust
+pub trait Provider {
+    type Error: std::error::Error + Send + Sync + 'static;
+    /// Names the format of `native`. Only the same id gets it back.
+    fn id(&self) -> ProviderId;
+    fn turn(&self, request: Request<'_>, events: &Events)
+        -> impl Future<Output = Result<Turn, Self::Error>> + Send;
+}
+
+pub trait Tools {
+    fn specs(&self) -> &[ToolSpec];
+    fn run(&self, call: &Call, cancel: &Cancel) -> impl Future<Output = ToolOutput> + Send;
+}
+
+pub trait Journal {
+    type Error: std::error::Error + Send + Sync + 'static;
+    fn context(&self) -> Result<Vec<Entry>, Self::Error>;
+    fn append(&mut self, entry: Entry) -> Result<(), Self::Error>;
+}
+
+pub enum Outcome { Done, Length, Refusal, Cancelled, ContextFull, MaxTurns }
+```
+
+```text
+loop:
+  turn = provider.turn(journal.context())      # text goes out as events
+  append Assistant(turn)
+  match turn.stop:
+    Tools(calls) -> run in order, append Results;
+                    no turns left: return MaxTurns; context over the limit: return ContextFull
+    Pause -> continue the loop
+    Done | Length | Refusal -> return it
+```
+
+`fi-runtime` appends the `User` entry and starts the loop. On `ContextFull` it appends a `Compaction` and starts the loop again, so the core knows nothing about compaction methods. The turns left carry over, so compaction does not reset `max_turns`.
+
+Every append is one transaction, made before the next side effect.
+
+- **Cancelled while streaming:** drop the partial turn. Nothing was stored.
+- **Cancelled during tools:** store results for every call, with `cancelled by user` for those that did not finish.
+- **Killed during tools:** on resume, an `Assistant` entry with unanswered calls gets `interrupted, outcome unknown` results. The API rejects a call without a result.
+
+## Append-only
+
+This is the invariant the rest depends on. On Opus 5.6, Sonnet 5.6 and Fable 5.2, a thinking block is bound to `system`, `tools` and every earlier message. Changing any of them returns a 400, and it always loses the prompt cache.
+
+- Send assistant turns back exactly as received.
+- Build `system` and `tools` once, store them in the session row, and replay the stored text even after fi is upgraded. A provider may add to them, but always the same way for the same `ProviderId`.
+- Put every later change in a new entry at the end. An effort change is an entry.
+- Limit tool output before it is stored. Stored output never changes.
+
+## Entries
+
+```rust
+pub enum Entry {
+    User(Vec<Content>),
+    Assistant { origin: Origin, parts: Vec<Part>, native: Box<RawValue>, usage: Usage },
+    Results(Vec<ToolResult>),
+    Effort(Effort),
+    Compaction(Compaction),
+}
+
+pub enum Compaction {
+    /// Text built by fi. Any provider can read it.
+    View(String),
+    /// A block written by the provider's own compaction.
+    Native { origin: Origin, native: Box<RawValue> },
+}
+
+/// What a message or a tool result holds. `Media` is an image or a PDF, in base64.
+pub enum Content { Text(String), Media { mime: String, data: String } }
+
+pub enum Part { Text(String), Call(Call) }
+
+pub struct Origin { pub provider: ProviderId, pub model: String }
+```
+
+Later steps add three kinds: `Tools` (tools added or removed during a session), `System` (an instruction added during a session) and `Custom` (extension data the model never sees). Entries are stored under the name of their kind, so adding one needs no migration.
+
+`native` is the provider's own JSON, verbatim. `parts` is the same turn in neutral form, without reasoning. The provider produces both from one response and neither changes afterwards. Storing `parts` lets `recall`, `fi-vcc` and any other provider read a turn without the crate that produced it.
+
+```sql
+create table session (
+  id         integer primary key,
+  cwd        text    not null,
+  created_at integer not null,
+  system     text    not null,
+  tools      text    not null,
+  head       integer references entry(id)
+) strict;
+
+create table entry (
+  id         integer primary key,
+  session    integer not null references session(id),
+  parent     integer references entry(id),
+  created_at integer not null,
+  kind       text    not null,
+  body       text    not null
+) strict;
+```
+
+A session is a tree. `head` is the active leaf, and branching means pointing `head` at an older entry. Context is a recursive query from `head` through `parent`, stopping at the first `Compaction`. Compacted entries stay in the database.
+
+WAL mode, `user_version` for migrations. `body` stays plain JSON so `open fi.db | query db` works from Nushell.
+
+## Provider
+
+```rust
+pub struct Turn { pub parts: Vec<Part>, pub native: Box<RawValue>, pub stop: Stop, pub usage: Usage }
+
+/// `Pause`: the provider stopped partway through its own tools. Send the turn back to continue.
+pub enum Stop { Done, Tools(Vec<Call>), Pause, Length, Refusal }
+```
+
+A provider is a crate that implements `fi_core::Provider`. `fi` lists the ones it ships in an enum that implements the trait by `match`, so choosing one at run time needs no `dyn`.
+
+Replay rule, in `fi-core`: an entry with the same `ProviderId` is sent as `native`, any other as `parts`. Switching between Claude models needs nothing, since the API drops thinking the new model cannot read. After a `Native` compaction, switching provider needs a `View` first.
+
+### Claude
+
+All of this section lives in `fi-anthropic`. No other crate knows a Claude header, model name or prompt block.
+
+- Beta Messages API through the SDK, streamed. The SDK handles retries.
+- Default model `claude-opus-5-6`, adaptive thinking.
+- Top-level `cache_control: {"type": "ephemeral"}`, no manual breakpoints.
+- Effort change: a `system` message with empty `content` and `output_config.effort`, beta `mid-conversation-output-config-2026-07-01`.
+- Web: `web_search` and `web_fetch` are ordinary tools of fi. `fi-anthropic` implements them with a side request to `web.model`, which calls Anthropic's own web tool. See [Tools](#tools).
+- Many tools: when some tools are marked `deferred`, `fi-anthropic` sends them with `defer_loading` and adds Anthropic's tool search tool. Claude then sees a definition only after searching for it.
+
+### Credentials
+
+| Credential | How |
+|---|---|
+| Claude subscription | `fi login`, removed by `fi logout` |
+| API key | `ANTHROPIC_API_KEY`, or anything else the SDK reads |
+
+A stored login wins over the environment, as in pi, and a failed refresh is an error, not a fallback to the key. fi prints which one it uses when a session starts.
+
+`fi-anthropic` receives the path of `auth.json` and a callback that shows the URL and asks for the code. It never prints.
+
+**The subscription path copies pi.** The references are `packages/ai/src/auth/oauth/anthropic.ts` and `packages/ai/src/api/anthropic-messages.ts`, read at `aa64e75f30`. When pi changes them, fi follows. Do not add to it or leave parts out.
+
+**Login:** pi's two methods, with the same client ID, scopes, endpoints and PKCE:
+
+- Browser (default): callback on `127.0.0.1:53692`, or a free port if that one is taken. Pasting the redirect URL also works.
+- Copy code, for a machine without a browser: the user pastes back `code#state`.
+
+**Requests** made with a subscription token (`sk-ant-oat`) differ from API key requests in these ways only:
+
+| Part | Value |
+|---|---|
+| Authentication | `Authorization: Bearer <token>` |
+| Headers | `accept: application/json`, `anthropic-dangerous-direct-browser-access: true`, `user-agent: claude-cli/2.1.322`, `x-app: cli` |
+| Betas | `claude-code-20250219`, `oauth-2025-04-20`, then the usual ones |
+| `system` | first block `You are Claude Code, Anthropic's official CLI for Claude.`, then fi's prompt as a second block |
+| Tool names | Claude Code's casing where the name matches: `Read`, `Edit`, `Write`. `nu` has no match and stays `nu` |
+
+None of it leaves the crate. The session row holds fi's own prompt and tool names, and `fi-anthropic` maps `Read` back to `read` in `parts`.
+
+The two kinds of credential have different ids, `anthropic` and `anthropic-login`, because `system` and `tools` differ. Changing credential in the middle of a session is therefore a change of provider: the replay rule sends earlier turns as `parts`, which costs the cache once and avoids the 400.
+
+**Storage:** `~/.local/share/fi/auth.json`, mode 0600, same shape as pi's:
+
+```json
+{"anthropic": {"type": "oauth", "refresh": "…", "access": "…", "expires": 1798400000000}}
+```
+
+fi never reads or writes pi's own file. A refresh returns a new refresh token, so two programs sharing one login could sign each other out.
+
+**Refresh:** `login.rs` implements the SDK's `Credentials` trait. `expires` is set 5 minutes early, as in pi. It locks `auth.lock` (`std::fs::File::lock`), reads `auth.json` again in case another fi has just refreshed, and only then refreshes. The lock is a separate file because the new `auth.json` is written beside the old one and renamed over it.
+
+What this choice implies: [Claude subscription](docs/THINKING.md#claude-subscription).
+
+## Compaction
+
+Runs after `Results` or before a new `User`, when the last response's input + cache read + cache write + output passes `compaction.limit`. `compaction.method` selects how:
+
+| Value | Method |
+|---|---|
+| `vcc` (default) | fi builds a view from the stored entries: no model call, any provider |
+| `provider` | the provider writes a summary; for Anthropic, beta `compact-2026-09-04`. Needs a `compact` method on `Provider`, added in step 15 |
+
+Both replace everything before them. fi keeps no tail of old turns, so no thinking block is left with a changed prefix.
+
+### The view
+
+`fi-vcc` is one function. It knows nothing about SQLite, providers or `recall`:
+
+```rust
+pub struct Item<'a> { pub id: i64, pub kind: Kind<'a> }
+
+pub enum Kind<'a> {
+    User(&'a str),
+    Assistant(&'a str),
+    Call { name: &'a str, input: &'a str, failure: Option<&'a str> },
+    Output(&'a str),
+}
+
+/// Renders `items` in order, dropping the oldest ones to stay within `max_bytes`.
+pub fn view(items: &[Item<'_>], max_bytes: usize) -> String
+```
+
+`fi-runtime` picks the items and adds the header.
+
+Built from the original entries every time, never from an earlier view, so repeated compactions do not degrade it. In order:
+
+- A header: tool output and reasoning were removed, the rest is verbatim, earlier claims need checking against the files, and `recall` finds what is missing.
+- Every user message and all visible assistant text, verbatim, each with its entry number (`#1253`).
+- One line per tool call: name, shortened input, and the exit code when not zero.
+- When compacting between tool calls, the latest results in full.
+
+Limit: 160 KiB, filled from the newest entry back. The first user message is always kept. Omitted entries become one line with their number range.
+
+### Recall
+
+`recall` is a Nushell command, not a fifth tool. It is a short script in `fi-runtime` that queries the database; `fi-nu` only runs the startup script it is given:
+
+```nu
+recall "auth token"    # entries of this session matching a regex, with their numbers
+recall 1253            # one entry in full
+```
+
+## Tools
+
+| Tool | Input | Notes |
+|---|---|---|
+| `nu` | `command`, `timeout_secs?` | see below |
+| `read` | `path`, `offset?`, `limit?` | exact file text; an image or a PDF is returned as `Media` |
+| `edit` | `path`, `edits: [{old, new}]` | each `old` matches once in the original file; edits do not overlap; replaces the file atomically |
+| `write` | `path`, `content` | creates parent directories |
+| `web_search` | `query` | the side model's summary, then titles and URLs; at most 3 searches |
+| `web_fetch` | `url` | the page's text, at most 50,000 tokens |
+
+`read` exists because `open Cargo.toml` in Nushell returns parsed data, not the file's text, and an `edit` built from it cannot match.
+
+The web tools need an Anthropic credential, whichever provider runs the session. The side model is asked to call the web tool, not forced to, because the newest models may not accept a forced choice; a reply without a web result is an error. The output limit below applies to pages too, so a long page costs the main model at most 16 KiB until it reads more from the saved file.
+
+PDFs need no `read_pdf` tool: Claude reads them directly. `read` refuses a file over the API's size limit. If the API still rejects one, every later request would fail too, so the way out is to branch from the entry before it.
+
+**Output limit, all tools:** up to 16 KiB is sent whole. Beyond that, send the first 4 KiB, a line naming the file that holds the full output, and the last 12 KiB. Tables keep their column names, and test runs keep their summary.
+
+### Nushell
+
+The engine runs inside fi, on its own thread. Each call:
+
+1. Clones the engine and stack (about 1 µs) and runs on the clone. When the call returns, the clone becomes the current state, so variables, `def`, `$env` and `cd` carry over.
+2. Runs as a Nushell background job (`ThreadJob`). This gives every external its own process group and records its pid.
+3. Sends all output to one log file: `Stack::stdout_file`, `stderr_file`, `collect_value`. The file is both the live output and the full copy that the output limit points to.
+4. Writes the final value to the log: tables, records and lists as [NUON](#nuon), anything else as text. Errors use `format_cli_error`, which shows the position, the exit code and a hint.
+
+**Timeout or cancel:** `kill_process_group` on each recorded pid, then `job.kill()`. If the call has not returned 2 s later, abandon its thread and continue from the state before the call. A panic is handled the same way.
+
+Settings: `is_mcp = true` (externals get no stdin and no terminal, so `sudo` and `ssh` cannot prompt), `PAGER=cat`, `GIT_PAGER=cat`, `GIT_EDITOR=false`.
+
+`print` lives in `nu-cli`, which fi does not use, so `fi-nu` defines its own that writes to the log.
+
+#### NUON
+
+Only tool output uses NUON. Tool input stays JSON, as the API requires, and `body` in the database stays JSON.
+
+`ToNuonConfig::default().style(ToStyle::Raw).raw_strings(true).serialize_types(true)`: no padding, commas kept, quotes and backslashes unescaped so that copied text matches the file, closures shown as their source.
+
+`to_nuon` fails on some values whatever the settings, and one such cell would lose the whole result. So a small function rewrites the value first:
+
+| Value | Becomes |
+|---|---|
+| `Error` | its message, as a string |
+| `Custom`, such as an opened SQLite database | `to_base_value()`, or its type name if that fails |
+| `Duration` | rounded, in its largest unit: `1.5sec`, not `1500000000ns` |
+
+File sizes stay in exact bytes.
+
+#### Guide for the model
+
+The description of the `nu` tool. Each line answers a frequent error in real sessions or a silent trap, see [the measurements](docs/THINKING.md#does-claude-write-nushell-well). It moves to `crates/nu/src/guide.md` in step 3; the `recall` line is added in step 8.
+
+```text
+Runs a Nushell command. This is not bash. Variables, `def`, `$env` and `cd` persist
+between calls, but may be reset when the user sends a new message.
+
+Output
+- Only the last pipeline's value is shown. `print` the earlier ones.
+- A failing external command stops the rest. To go on, use `try { ^cmd }`, or
+  `^cmd | complete`, which returns stdout, stderr and exit_code.
+- Commands have no terminal and no stdin.
+
+From bash
+- `a && b`         a; b
+- `a || b`         try { a } catch { b }
+- `cmd 2>&1 | x`   ^cmd o+e>| x       (external commands only)
+- `cmd > f`        cmd o> f           (a bare `>` compares and writes nothing)
+- `$(cmd)`         (cmd)
+- `$VAR`           $env.VAR, or $env.VAR? if it may be missing
+- `export A=b`     $env.A = "b"
+- `mkdir -p d`     mkdir d
+- heredoc          r#'text'# | save -f file
+- `^name` runs the external command when Nushell has its own: ls, find, sort, ps, du,
+  date, which, open.
+
+Strings
+- '...' is literal. Use it for regexes, paths and anything with a backslash: "\." is an error.
+- $"n = ($n)" interpolates. A literal parenthesis is \(.
+- r#'...'# can hold any quote.
+
+Data
+- `open f.json` returns data, `open --raw f` returns text.
+- The output of an external command is text: add `| lines` or `| from json`.
+- A missing column is an error. Use `get name?`.
+- `ls x*` fails when nothing matches. `glob x*` returns an empty list.
+- Closures name their parameter: {|f| $f.name }
+- Case-insensitive match: =~ '(?i)text'
+
+recall 'regex' searches earlier entries of this session. recall 1253 shows one in full.
+```
+
+A guide for writing `.nu` scripts is a skill, not part of this text: it is needed rarely, and this text is in every request.
+
+## MCP
+
+`fi-mcp` connects to MCP servers with `rmcp` and implements `fi_core::Tools`. Nothing starts unless a server is configured.
+
+- **Configuration:** `~/.config/fi/mcp.toml`, one table per server, with `command` for a local server or `url` for a remote one:
+
+  ```toml
+  [docs]
+  command = "npx"
+  args = ["-y", "@example/docs-server"]
+  env = { API_KEY = "…" }
+
+  [notion]
+  url = "https://mcp.notion.com/mcp"
+  ```
+- **Names:** `mcp__<server>__<tool>`, as in pi and Claude Code.
+- **Login:** OAuth through `rmcp`'s `auth` feature, with tokens beside `auth.json`, for servers such as Notion.
+- **Loading:** `ToolSpec` has a `deferred` flag, set for every MCP tool. A provider without tool search sends all definitions.
+- **Start:** servers connect in parallel when the session starts, with a time limit. One that fails is reported, and the session goes on without it.
+- **Resume:** the stored definitions are replayed. New or changed tools are added by a `Tools` entry. Calling a tool whose server is gone returns an error to the model.
+- **Results:** text and images become `Content`; anything else becomes text. The output limit applies.
+
+Only tools are supported, not MCP prompts, resources or sampling.
+
+## ACP
+
+`fi acp` lets an editor such as Zed drive fi, over JSON-RPC on stdin and stdout. `fi-acp` translates between the protocol (version 1) and `fi-runtime`, and holds no agent logic.
+
+| ACP | fi |
+|---|---|
+| `session/new`, with a directory and MCP servers | a new session; the servers are added to those of `mcp.toml` |
+| `session/load`, `session/resume`, `session/list`, `session/close` | the sessions in SQLite, shared with the command line; `load` replays the entries, `resume` does not |
+| `session/prompt` | a `User` entry, then the loop, in its own task so that other messages still get through |
+| `session/cancel` | the same cancel as Ctrl-C |
+| `session/update` | the events of `fi-core`: text, tool calls and their results |
+| Stop reason | `Done` is `end_turn`, `Length` is `max_tokens`, `Refusal` is `refusal`, `Cancelled` is `cancelled`, `MaxTurns` is `max_turn_requests` |
+| `session/set_config_option` | model and effort |
+| Authentication | the `terminal` method, which has the editor run `fi login` |
+
+- Each session has its own Nushell engine and directory. Sessions run at the same time.
+- The `env` and `headers` of the editor's MCP servers can hold secrets, so they are neither stored nor logged. The editor sends them again when it loads a session.
+- fi uses its own tools, not the editor's file and terminal methods.
+- fi never asks for permission, as on the command line.
+- stdout belongs to the protocol. Nothing else may write to it.
+
+## pi sessions
+
+SQLite is the only store. JSONL is a file format at the edge, pi session version 3:
+
+```text
+fi import session.jsonl     new fi session with the same tree
+fi export 42 > out.jsonl    opens with `pi --session out.jsonl`
+```
+
+- **Import:** each pi assistant message is stored with the provider id `pi`, so the replay rule already covers it. Images become a text placeholder.
+- **Export:** written from `parts`. Reasoning is left out, because its signature is bound to fi's prompt and tools.
+
+## pi extensions
+
+`fi-piext` runs pi extensions unmodified, as many as possible. It needs Bun and pi's npm package (126 MB) at run time, so it is separate from `fi-pi`, and fi starts Bun only when an extension is installed.
+
+Bun runs a small host script embedded in the crate. The host does not imitate pi: it uses pi's own loader and `ExtensionRunner`, from `@earendil-works/pi-coding-agent` pinned to 1.12.0. fi supplies what the runner calls, over JSON lines. The host reports the mode `rpc`, which pi already defines for running without a terminal UI, so extensions know what is missing.
+
+| Part of pi's API | In fi |
+|---|---|
+| `registerTool`, `setActiveTools` | ordinary tools, `deferred` when there are many |
+| `registerCommand` | `fi "/name arguments"` |
+| Session, agent, turn, tool and `input` events | sent by `fi-runtime`; `tool_call` can block or change a call, `tool_result` can change a result before it is stored |
+| `before_agent_start` | its message becomes a `User` entry, its prompt change a `System` entry |
+| `sendMessage`, `sendUserMessage`, `appendEntry` | `User` and `Custom` entries |
+| `select`, `confirm`, `input`, `notify` | asked and shown in the terminal, the TUI, or the editor if its ACP client supports it |
+| `ctx.sessionManager` | a read-only copy in pi's format, built by `fi-pi` |
+| `registerMcpServer` | passed to `fi-mcp` |
+| `ctx.modelRegistry` | last: requests go through fi's provider, and extensions never receive its credentials |
+| `ctx.ui.custom()` and other components | nothing is drawn, as in pi's own `rpc` mode |
+| `context`, `before_provider_request` | run, but their changes are ignored with a warning, because they rewrite [earlier messages](#append-only) |
+| `registerProvider` | not supported: providers are crates |
+
+- An unsupported call returns an error that names it. fi lists what an extension uses and does not get when it is installed.
+- Extensions live in fi's own directory, installed by pi's package manager. fi never touches pi's directory.
+- The output limit applies to their results.
+- An extension runs with the user's rights, as in pi.
+
+## Interface
+
+The user's shell is the UI:
+
+```text
+fi "fix the failing test"      new session in this directory
+fi -c "now add a test for it"  continue the latest one
+fi -c                          resume a prompt that was interrupted or reached `max_turns`
+fi rm 42                       delete a session
+fi acp                         serve an editor
+```
+
+fi prints the session's number when it starts.
+
+Text goes to stdout, one line per tool call to stderr. `fi-core` reports through a channel of events, so a TUI can read the same channel later.
+
+fi runs commands with the user's rights and does not ask. Isolation belongs to a container or VM around it.
+
+## Build order
+
+Each step is done when its check passes. API tests use the SDK's mock client. A crate is created by the step that first needs it, never empty.
+
+1. **Skeleton.** Workspace with `fi-core` and its types, lints, `justfile`, `deny.toml`, CI, `AGENTS.md`. Checks: `just check` passes in CI on Linux and macOS; a line breaking each rule above fails it.
+2. **Loop, `fi-store`, `fi-anthropic` with an API key, `fi-runtime`.** No real tool yet. Checks: `fi-core` tests run the loop with a fake provider, fake tools and an in-memory journal, without building Nushell, SQLite or the SDK; a mock conversation with two tool calls produces the expected entries; the loop stops at `max_turns`, and a compaction does not reset the count; the data directory has mode 0700; live, `fi "…"` answers a question.
+3. **`fi-nu`.** Checks: a table holding an error, a closure and a duration still prints; a cancelled `^sh -c 'sleep 60 & sleep 60'` returns at once and leaves no process; `^sh -c 'echo out; echo err >&2; exit 3'` reports `out`, `err` and 3; a variable set in one call is readable in the next; two sessions in different directories run at once and each sees its own; every example in the guide runs; with `ANTHROPIC_API_KEY` set, `$env` and `^env` do not show it; live, the second request of a prompt reports `cache_read_input_tokens > 0`.
+4. **`config.toml` and observability.** Checks: a misspelled key is reported by name; after a prompt, the log holds its spans and metrics, and a marker string placed in the prompt, a command and its output appears nowhere in it, even at `trace`.
+5. **`fi login`.** `hyper` serves the callback; it is already in the tree. Checks: a session started with an API key continues with a login, and back; on the mock client, the headers, betas, `system` blocks and tool names equal those pi sends for the same conversation, and each beta appears once; both login methods work; a live request works with a subscription token; two fi processes started with an expired token both succeed; `auth.json` has mode 0600.
+6. **`fi-tools` and `AGENTS.md`.** fi puts the project's `AGENTS.md` in the system prompt. Checks: the prompt is stored once and stays the same after the file changes; `read` on a PDF lets the model quote it; `edit` rejects zero, multiple and overlapping matches and leaves the file untouched; a 1 MB output is cut and its full copy is readable. From here, fi is used to build fi.
+7. **Continue, branch, delete.** Checks: `kill -9` during a tool call, then `-c`, gives a request the API accepts; a second process on a busy session fails and changes nothing; `fi -c` alone continues after `max_turns`; `fi rm` leaves no row and no file; replayed requests are byte-identical up to the new entry.
+8. **`fi-vcc` and `recall`.** Checks: `view` runs over every local pi session, stays within its limit, and its size is recorded in THINKING.md; `just gungraun` reports the cost of `view` and of building the context; live, a session compacted between tool calls finishes its task; compacting twice gives the same text as compacting once at the later point; `recall` finds a tool output that the view dropped.
+9. **Skills.** Their names, descriptions and paths go in the system prompt; the model opens the file with `read`. Check: the model opens a skill when a task matches its description.
+
+**Pause here.** Use fi for real work, then run the same ten tasks with fi and with pi, on the same model and effort. Compare success, cost, time and the rate of Nushell errors, and record them in THINKING.md. If fi makes more Nushell errors than pi, extend the guide. Then decide which of the next steps are still wanted.
+
+10. **Web tools.** Checks: live, a question that needs a search is answered with its source; a long page is cut and its full copy is readable; the side request's tokens appear under `purpose = "web"`; both work with `web.model` set to Haiku 5.5 and to Sonnet 5.6.
+11. **`fi-mcp`.** Checks: the official `server-everything` lists its tools and `echo` answers; a remote server works after an OAuth login; live, Claude finds and calls a deferred tool, and the next request reads the cache; on the mock client, a turn that ends with `Pause` continues; a session resumes after a server has added and lost a tool; a server that never answers does not block the start.
+12. **`fi-acp`.** Checks: in Zed, a prompt streams text and tool calls, cancel stops a running command, and a session started on the command line loads; two sessions run at once and cancelling one leaves the other running; every line on stdout is valid JSON-RPC, even when a command prints.
+13. **`fi-pi`.** Checks: a real pi session imports and continues; an exported one opens in pi 1.12.
+14. **`fi-piext`.** One row of its table at a time, starting with tools, then events, commands and dialogs. Checks: `git-clone` from pi-ext clones a repository, and cancelling it leaves no process; an extension that blocks a `tool_call` stops the command; the most downloaded extensions are run in a container, and the result of each is recorded in THINKING.md; without an installed extension, Bun is not started.
+15. **`compaction.method = "provider"`.** Check: the same live test as step 8. Drop this step if the view turns out to be enough.
+16. **`fi-tui`.** `ratatui` with `Viewport::Inline`: finished text goes to the terminal's own scrollback through `insert_before`, and only the prompt and the running tool are redrawn. Check: scrolling, selecting and copying old output work as in a plain terminal.
+
+A second provider comes when one is wanted. It is a new crate beside `fi-anthropic`. Try one built on `genai` or `rig-core` before writing a wire format by hand.
