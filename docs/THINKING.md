@@ -1,0 +1,421 @@
+# Why fi is shaped this way
+
+Evidence behind [ARCHITECTURE.md](../ARCHITECTURE.md), gathered 2026-12-27 from source code and throwaway spikes on macOS. Where this disagrees with `architecture_notes_minimalistic_rust_nushell_coding_agent.md`, this is newer.
+
+## Where the code goes in existing agents
+
+| Project | Part | Lines |
+|---|---|---|
+| pi | agent loop (`agent-loop.ts`) | 952 |
+| pi | whole `agent` package | 2,562 |
+| pi | `ai` (providers) | 31,897 |
+| pi | `tui` | 21,074 |
+| pi | `coding-agent` | 82,037 |
+| rig | `rig-core` | ~107,000 |
+
+The loop is small. Providers, UI and extensions are where size comes from, so those are what fi postpones.
+
+## Nushell runs inside fi
+
+An earlier version of this document said to spawn `nu`, because cancelling an external command did not work in the embedded engine. That was wrong: it works once the call runs as a Nushell background job.
+
+Same source text, cancelled after 1 s:
+
+| Command | Plain embedding | As a job, `job.kill()` | As a job, group kill first |
+|---|---|---|---|
+| `^sleep 6` | ran 6 s | 1.0 s | 1.0 s |
+| `^sh -c 'sleep 6; echo done'` | ran 6 s | 6.2 s | 1.0 s |
+| `^sh -c 'sleep 6 & sleep 6; …'` | not tried | 6.2 s | 1.0 s, no survivors |
+| `loop { }` | not tried | 1.0 s | 1.0 s |
+
+`job.kill()` kills only the direct child. A grandchild then holds the output pipe open, and the call waits for it. Background jobs give each external its own process group, so killing the group fixes it.
+
+| | Embedded | `nu -c` per call |
+|---|---|---|
+| Runtime dependency | none | `nu` on `PATH`, any version |
+| State between calls | kept | lost |
+| Cost per call | under 1 ms, plus the command | ~13 ms, plus the command |
+| fi's own commands (`recall`) | defined in the engine | need a config file |
+| Unique crates | 470 | 129 |
+| Binary, SDK and SQLite included | 42 MB | 6.5 MB |
+| Clean release build | 2 min 53 s | 58 s |
+| Debug rebuild after an edit | 2 s | not measured |
+| Upgrades | internal APIs change between Nushell releases | the command line is stable |
+
+The price is build size and upgrade work, not behaviour. `fi-nu` is the only crate that touches Nushell's, which keeps an upgrade in one place and leaves spawning as a fallback.
+
+### Traps found
+
+| Trap | Fix |
+|---|---|
+| In a job, output of every statement but the last goes to `/dev/null` | send the stack's stdout and stderr to a file |
+| The last external's stderr bypasses that file | add `collect_value()` |
+| `print` is in `nu-cli`, so it is missing | define it; write to the log directly, not to `stack.stdout()`, which loses `print` inside `catch` |
+| `rusqlite` 0.44 does not build beside `nu-command` 0.118 | use 0.43 |
+| `EngineState::merge_env` changes the directory of the whole process | do not call it: `fi acp` runs several sessions at once |
+| `http get` is missing without the `network` feature | leave it out; `^curl` works |
+
+Also checked: `exit 3` returns an error and does not end fi; endless recursion stops at Nushell's limit of 50; `input` and `^cat` do not wait on the terminal. **Not checked:** a builtin that blocks and ignores the cancel signal. The 2 s rule in the design is there for that case.
+
+`nu --mcp`, also tried: a command that exited 3 came back as `isError: false` with no exit code, so a failing `cargo test` would look fine.
+
+## Does Claude write Nushell well?
+
+Replacing bash rests on it, so it was measured on 2026-12-27, on your pi sessions, where the `bash` tool runs Nushell:
+
+| Model | Shell calls | Syntax errors | Runtime errors |
+|---|---|---|---|
+| Opus 5.6 | 2,389 | 1.0% | 1.9% |
+| Opus 5.5 | 68,847 | 1.3% | 2.2% |
+| Fable 5.2 | 1,512 | 1.5% | 3.0% |
+| Sonnet 5.5 | 8,453 | 4.1% | 1.9% |
+
+Yes for the models fi targets. Read the table with these limits:
+
+- Runtime errors include ordinary failures, such as a missing file.
+- Any call made with real bash lowers the rates.
+- 930 failures are left out: the rtk extension had put a bash `export` before the command, so the model did not cause them.
+- pi's tool comes with a long guide. fi's is shorter and untested, so its rates may be higher. The pause after step 9 compares them.
+
+**The guide is built from these errors**, not from a general introduction. The most frequent ones a guide can prevent:
+
+| Error | Count |
+|---|---|
+| Backslash in a double-quoted string, as in `"\."` | 455 |
+| `2>&1` | 211 |
+| Missing column | 154 |
+| `o+e>\|` after a builtin | 73 |
+| `ls` with a pattern that matches nothing | 41 |
+
+One trap never shows up as an error: `'text' > file` compares, prints `false` and writes nothing. The guide's claims were run on Nushell 0.118.
+
+Left out on purpose: Polars and `http`, which fi's build does not include, and the rules for writing scripts in your `INSTRUCTIONS.md`, which suit a skill.
+
+**`max_turns = 200`** comes from the same sessions: of 7,956 prompts, half took 7 turns or fewer, 99% took 119 or fewer, and 18 went over 200.
+
+## NUON rather than TOON
+
+Confirmed by you on 2026-12-27. Token counts for nine real Nushell results:
+
+| Sample | JSON | NUON | TOON |
+|---|---|---|---|
+| `ls` | 1,099 | 866 | **857** |
+| `ls \| select name size` | 285 | 219 | **196** |
+| 100 `.rs` files | 4,536 | 3,939 | **3,842** |
+| `ps \| first 50` | 2,658 | **1,593** | 1,832 |
+| git log, 50 rows | 1,862 | 1,616 | **1,573** |
+| `open Cargo.toml` | 4,519 | **4,335** | 5,459 |
+| its `workspace` key | 3,302 | **3,222** | 3,984 |
+| list of names | 106 | 106 | **105** |
+| `sys host` | 82 | **76** | 83 |
+| **Total** | 18,449 | **15,972** | 17,931 |
+
+- TOON wins slightly on most tables and loses clearly on nested data. Picking the smaller of TOON and JSON per result gives 16,308, still above NUON.
+- NUON was never larger than JSON, needs no routing rule and no dependency, and keeps types such as `139158b`.
+- TOON's own README says compact JSON often wins on nested data. rtk reached the same conclusion: it uses TOON only for uniform flat arrays, and only when the result is shorter than minified JSON.
+
+Limits: counted with the `o200k` tokenizer, not Claude's, because no API key was available. TOON publishes accuracy benchmarks (72.2% ±2.8 against 69.0% ±2.9 for compact JSON, overlapping); I found none for NUON. To settle it, run these samples through `/v1/messages/count_tokens`.
+
+**Encoding is a small lever either way.** On Opus 5.6, 1,000 tokens of tool output cost $0.005 to cache, then $0.0002 per later turn. Saving 13% of that is worth far less than not sending 60 KB of log, so the output limit comes first.
+
+### Settings, checked against `nuon` 0.118
+
+Your Gemini notes, tested:
+
+| Claim | Result |
+|---|---|
+| Durations come out in nanoseconds | True. But Nushell's own exact form (`2ms 234µs 567ns`) costs more tokens: 891 against 693 on a 40-row table. So fi rounds, for readability rather than savings |
+| Closures, blocks, globs and errors fail without `serialize_types` | True for closures. Globs always work. **Errors and custom values fail even with it on**, so fi rewrites them first |
+| Keep the commas | Agreed for readability. Not measured |
+| Raw strings save more than dropping commas | They save nothing here: 0% to 2% more tokens. fi uses them so that text copied into `edit` is not escaped |
+| Keep tool input in JSON | Yes |
+
+What does save tokens is `ToStyle::Raw`, which removes spaces: 3% to 13% on six samples. `o200k` tokenizer again.
+
+## Lessons from rtk
+
+rtk (1.4.0) filters command output with a hand-written filter per command. On the Nushell repo:
+
+| Command | Raw bytes | With rtk |
+|---|---|---|
+| `git log -20` | 69,310 | 5,005 |
+| `git status` | 63 | 55 |
+| `ls crates` | 655 | 655 |
+
+**Taken:** filter once, before output enters the conversation, so the cache holds; never send more than the original; always say where the full output is.
+
+**Not integrated.** Its rewriter, `rtk rewrite`, leaves Nushell pipelines and `^` commands alone, but it does not know Nushell's builtins:
+
+- `find foo` becomes `rtk find foo`: a text filter turned into a file search.
+- `ls` becomes `rtk ls`: a table turned into text.
+
+To use rtk with fi, add a line to `AGENTS.md` such as "run `git`, `cargo` and test commands through `rtk`". No code in fi, and the model still chooses. If that proves unreliable, the next step is calling `rtk rewrite` only when the first word is not a Nushell builtin.
+
+`rtk-engine` is under the Business Source License, so do not link it. The CLI itself is Apache-2.0.
+
+## Lessons from rig
+
+**Taken, the replay rule.** `rig-core` puts all history conversion in one function (`completion/history.rs`, `adapt`): a turn from the same model keeps its original provider items, any other turn is rebuilt from neutral fields. rig stores both forms and a fingerprint to detect drift. fi also stores both, but writes them once from the same response and never changes them, so it needs no fingerprint.
+
+**Taken, shell details.** No editor, no pager, and long output saved to a file the model can read. rig's default tools are also `read`, `edit`, `write` and a shell, the same four as pi.
+
+**Not used as the Claude layer.** `rig-core` alone brings 102 crates, and I found no use of on-demand compaction or per-message effort in its Rust code. The official SDK covers both. An assistant message with an unknown block type and signed thinking came through SDK parse, store and replay unchanged.
+
+**Kept in mind for the second provider.** One crate built on rig could cover many providers at once. So could [genai](#other-projects-reviewed).
+
+## Compaction: VCC by default
+
+The first design used Claude's own compaction, for two reasons:
+
+- It is one request parameter, with no code to maintain.
+- A summary written by the client invalidates the thinking in any turns kept after it.
+
+The second reason disappears because fi keeps no turns. The first still holds, but a view over SQLite entries is a small function, and it brings what the API cannot: no cost, no wait, the same result every time, and it works with every provider.
+
+[pi-vcc](https://github.com/sting8k/pi-vcc) reports a median of 1 ms and a 97.6% size reduction over 1,884 sessions (its own figures).
+
+**What the view should contain.** [A study](https://arxiv.org/pdf/2611.38421) resumed one real session many times and counted how often the agent kept the direction it had already chosen:
+
+| Compaction | Kept direction |
+|---|---|
+| none | 15 of 15 |
+| transparent-compact-pi | 24 of 35 |
+| pi's model-written summary | 13 of 35 |
+| pi-vcc | 12 of 35 |
+
+All of the last three lose something, and pi-vcc did no better than a summary. The best one keeps user messages and visible assistant text verbatim and in order, reduces tool calls to one line, and says what was removed. fi's view follows that. It is also less code than pi-vcc's sections and ranking. From pi-vcc, fi takes numbered entries and recall.
+
+Limits of that study: one session, mostly one local model (Qwen3.8-27B), written by the authors of the winning tool. Claude's API compaction was not tested, so `compaction.method = "provider"` stays available for comparison.
+
+**billion-context.** [It](https://github.com/ranxianglei/billion-context) is a proxy that lets the model fold parts of the conversation into summaries and unfold them later.
+
+- **Not built in.** It replaces ranges in the middle of the history. fi never edits history, because on recent Claude models a thinking block is tied to everything before it. Its docs insist on keeping thinking blocks byte for byte; I found nothing in them about that tie.
+- **Usable without code.** The SDK reads `ANTHROPIC_BASE_URL`, so fi can be pointed at the proxy. Not tested.
+- **What its numbers suggest.** In a 1,500-question evaluation in its repository (DeepSeek V4.1 Flash, not Claude), code search was slightly better than with full history (F1 0.310 against 0.293) at 58% less cost, but exact lookups fell from 69% to 27%. Summaries lose details, which is why fi has `recall`.
+- **What its paper adds.** Most of the drop in repeated reads (62% of 63%) also appeared with instructions and message numbers alone, without any compression. So the view's header and entry numbers deserve as much testing as its content.
+
+**Why its own crate.** `fi-vcc` takes borrowed items and returns text. It needs no dependency, so it can be run over the 494 pi sessions on this machine in a build of seconds instead of minutes. That matters because the view's format is the part most likely to need tuning. Recall stays in `fi`: it is a query on the database, not part of the view.
+
+It shares an idea with pi-vcc, not code or format, and it is not published until something else uses it.
+
+**Expected size.** In 12 of your large pi sessions, user and assistant text is 1% to 15% of the conversation (median about 7%), tool output most of the rest. A 200k-token session should give a view of roughly 25k tokens. This is an estimate; step 8 measures it.
+
+**Lost either way:** reasoning. A decision that Claude made only in its thinking does not survive.
+
+**API compaction, unverified:** what must follow its block when compacting between tool calls. The documented examples continue with a user message.
+
+## Claude subscription
+
+Decided by you on 2026-12-27: a subscription login is mandatory, next to API keys, and it does exactly what pi does. The details are in `ARCHITECTURE.md`, under Credentials.
+
+**Correction.** An earlier version of this section said pi sends its own system prompt. It does not: with a subscription token, pi puts "You are Claude Code, Anthropic's official CLI for Claude." first, with the comment "we MUST include Claude Code identity", and renames its tools to Claude Code's casing.
+
+**What was tested.** One request with pi's token, sent as `fi/0.0.0` without that identity, got a 429 `rate_limit_error` with no rate-limit headers. It says nothing about requests shaped like pi's. No request of that shape has been sent from fi or from the Rust SDK; step 5 does it.
+
+**What it implies:**
+
+- fi presents itself as Claude Code on this path. cloclo's `AGENTS.md` forbids that ("No request disguise"); fi differs from cloclo here by your decision.
+- [Claude Code's legal page](https://code.claude.com/docs/en/legal-and-compliance) says third-party developers may not offer Claude.ai login in their own applications or store those credentials, and that Anthropic may enforce this without notice. [The help center](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan) says "third-party app usage still draw[s] from your subscription limits".
+- Cost: pi warns its users that this usage is billed per token as extra usage, not against plan limits. fi shows the same warning at login.
+- The path can break whenever Anthropic changes its checks. API keys keep working.
+
+**Not included: pi-claude-max's billing header.** You asked for it on 2026-12-27; Claude declined to design it. The `x-anthropic-billing-header` carries a computed fingerprint whose only purpose is to make Anthropic bill another program's usage as Claude Code's.
+
+**It may not be needed.** pi's warning and the help center disagree: the help center's page, dated 2026-10-30, says third-party app usage still draws from the subscription limits. To find out which is true for your account, compare extra usage in the billing settings before and after a pi session.
+
+**Certain to use the plan:** `claude -p` and the Claude Agent SDK, according to the same page. They run their own loop, so they would replace fi's rather than serve as a provider.
+
+**Alternative:** Max includes [$100 of API credits a month](https://support.claude.com/en/articles/17154008-monthly-api-credits-for-max-ultra-and-team-plans), Ultra $200, Team $20 to $100 per seat. They work with a normal API key, once claimed in the billing settings. Pro has none.
+
+## Crates
+
+Decided by you on 2026-12-27: several reusable crates with a tiny `fi-core`. This replaces the earlier plan of one crate plus `fi-vcc`.
+
+How pi splits the same parts (`aa64e75f30`, TypeScript under `src`):
+
+| pi package | Files | Lines | In fi |
+|---|---|---|---|
+| `pi-ai`: types, every provider, login | 234 | 31,897 | types in `fi-core`, one crate per provider |
+| `pi-agent-core`: the loop | 6 | 2,562 | `fi-core` |
+| `pi-coding-agent`: tools, sessions, compaction, CLI, UI | 269 | 81,995 | `fi-tools`, `fi-nu`, `fi-store`, `fi-vcc`, `fi-runtime`, `fi` |
+| `pi-tui` | 47 | 21,074 | `fi-tui`, later |
+
+What fi takes: the loop as its own small package, apart from the application.
+
+What fi changes:
+
+- **Direction.** `pi-agent-core` depends on `pi-ai`, so using the loop installs the Anthropic, OpenAI, Google and AWS SDKs. In fi, `fi-core` owns the types and providers depend on it.
+- **Sessions.** The session files that `pi` writes are handled inside `pi-coding-agent`, the application. In fi they are a crate.
+
+Three consequences:
+
+- **`Provider` is a trait, no longer an enum.** A crate cannot list providers it does not know. The enum moves to `fi`, where the list is closed.
+- **Turns are stored in neutral form too.** Before, the neutral form was computed from `native` when needed, which requires the code of the provider that wrote it. The price is storing the text twice.
+- **Three crates do not use `fi-core` at all** (`fi-nu`, `fi-tools`, `fi-vcc`), so they work in a program that is not an agent.
+
+No crate is published until someone outside fi wants one: publishing means keeping an API stable.
+
+**`fi-runtime`**, your suggestion, holds what the command line and the TUI would otherwise both need: prompt, tools, recall and compaction. `fi` keeps arguments, paths, provider choice and printing. Another program can embed a full session without fi's command line.
+
+## pi extensions
+
+You asked on 2026-12-27 to support as much of pi's ecosystem as possible. The earlier plan ran tools only and came last.
+
+**What extensions use.** npm lists 16,055 packages tagged `pi-package`. Of the 150 most downloaded, 86 contain extensions. A text search of their code, without running it:
+
+| Used by | Packages, of 86 |
+|---|---|
+| `session_start` event | 64 |
+| `registerCommand` | 60 |
+| `registerTool` | 52 |
+| `ctx.sessionManager` | 50 |
+| `before_agent_start` event | 47 |
+| `ctx.modelRegistry` | 36 |
+| `ctx.ui.custom` | 29 |
+| `select` dialog, `tool_call` event | 28 each |
+| Changing the context or the request | 23 |
+| `registerProvider` | 20 |
+
+Tools alone would cover little. 44 of the 86 neither draw their own components nor change the context, so they are the realistic first target. The count is an estimate, since a text search can miss or misread a use.
+
+**Reuse pi's runner.** pi exports its `ExtensionRunner`. A short Bun script loaded `git-clone`, `nushell`, `cloclo`, `pi-vcc` and `pi-notion` through it, outside pi and without errors, in 3.3 s the first time. It listed their tools and commands, sent events, and ran the `nushell` tool. Writing our own copy of the API would mean following every pi release by hand.
+
+**What stays out.** Extensions that rewrite earlier messages break [append-only](../ARCHITECTURE.md#append-only): the cache is lost, and recent Claude models can reject the request. Extensions that draw their own screens need pi's TUI.
+
+## MCP
+
+The official Rust SDK fits. A test program with `rmcp` 3.17.0 listed the 16 tools of `server-everything` and called one. The start took 3.5 s, most likely spent in `npx`.
+
+**Deferred tools.** Those 16 definitions are 25,694 bytes, sent with every session that never uses them. Anthropic's tool search loads a definition only when Claude looks for it, and keeps the cache. The alternative was to make servers Nushell commands (`mcp call docs search …`). That works with every provider, but images do not survive as text, and Claude needs an extra call to read each schema.
+
+## Web and PDF tools
+
+Decided by you on 2026-12-27: the web tools use a cheaper, configurable model. fi does it as cloclo does, with a side request. An earlier version of this document put Anthropic's web tools in the main request, which needs less code.
+
+| Per million tokens | Input | Output |
+|---|---|---|
+| Opus 5.6 | $4 | $20 |
+| Sonnet 5.6 | $2 | $10 |
+| Haiku 5.5, prompts up to 100,000 tokens | $0.10 | $0.50 |
+| Haiku 5.5, longer prompts | $0.50 | $2.50 |
+
+A search also costs $0.01, whatever the model.
+
+**Correction.** That earlier version said cloclo's cheap model reads the pages. It does for a search, which returns a summary. For a fetch, cloclo returns the page itself, and the main model pays for it. fi's output limit is what keeps that small: beyond 16 KiB, the page goes to a file.
+
+**Forced tool choice.** cloclo forces the side model to call the web tool. Anthropic's pricing table gives no token count for a forced choice on Opus 5.5 and 5.6 or Sonnet 5.5 and 5.6, which suggests they do not accept one. Since the model is configurable, fi asks instead of forcing. Not tested.
+
+`read_pdf` disappears: a tool result can hold a PDF, so `read` returns it.
+
+## ACP
+
+You asked for it on 2026-12-27. The official SDK, 5.10.0, adds 15 crates to the 497 that the Anthropic SDK, Nushell, SQLite and `rmcp` bring.
+
+**Tried:** a 50-line agent with two sessions. A cancel sent during a prompt arrived at once and stopped only its own session, provided the prompt runs through `ConnectionTo::spawn`; a handler that waits blocks every other message.
+
+zerostack's ACP module is 2,939 lines, partly because it drives the agent itself. In fi, `fi-runtime` does that, so `fi-acp` only translates.
+
+## Observability
+
+You asked for `tracing` and `metrics` on 2026-12-27. Both cost little: Nushell already brings `tracing` and most of `tracing-subscriber`, and `metrics` with `metrics-util` adds about 6 crates.
+
+**A file, not an endpoint.** `fi "…"` ends after a few seconds or minutes, so a Prometheus server would rarely find it running. Lines that hold the change since the last prompt also work for `fi acp`, which runs for hours.
+
+**`DebuggingRecorder` in production.** Its name says tests, but it does what is needed: a snapshot returns the values and resets them, so memory stays bounded. Tested with `tracing-subscriber`'s JSON output, in one file.
+
+**OpenTelemetry waits.** Exporting traces takes `opentelemetry-otlp` (11 crates) and `tracing-opentelemetry` (2). Metrics cannot follow yet: both exporters on crates.io, `metrics-exporter-opentelemetry` 0.2.2 and `metrics-exporter-otel` 0.3.1, need `metrics` 0.24. Because only `fi` installs the outputs, adding this later touches one crate.
+
+The Anthropic SDK emits only warnings, so fi writes the request spans itself.
+
+## Other projects reviewed
+
+You listed these on 2026-12-27. "In the tree" means that Nushell or an SDK already compiles it.
+
+| Project | In the tree | Verdict |
+|---|---|---|
+| [hyper](https://github.com/hyperium/hyper) | yes | used for the login callback; `reqwest` uses it for the rest |
+| [gungraun](https://github.com/gungraun/gungraun) | no, development only | used for benchmarks, in a container |
+| [rayon](https://github.com/rayon-rs/rayon) | yes | no use: fi waits for the API and for commands. Nushell's `par-each` already uses it |
+| [crossbeam](https://github.com/crossbeam-rs/crossbeam) | in part | no use: `tokio` and `std` channels are enough |
+| [zerocopy](https://github.com/google/zerocopy) | yes | no use: fi reads JSON and text, no binary format |
+| [flate2](https://github.com/rust-lang/flate2-rs) | yes | not now, see below |
+| [tokenizers](https://github.com/huggingface/tokenizers) | no, 30 crates | no use: Claude's tokenizer is not public, and each response reports its exact token counts |
+| [fastembed](https://github.com/anush008/fastembed-rs) | no, 106 crates and ONNX Runtime | no use: `recall` searches one session with a regex. Come back to it for a search by meaning across sessions |
+| [genai](https://github.com/jeremychone/rust-genai) | no, 9 crates | candidate for the second provider, next to rig (13 crates). It keeps reasoning signatures, and can return the raw response |
+| [zerostack](https://github.com/gi-dellav/zerostack) | - | same idea as fi, inspired by pi. GPL-3.0, so its code cannot be copied into fi. About 30,000 lines by its own count |
+| [blessed.rs](https://blessed.rs/crates) | - | confirms `thiserror`, `tracing`, `toml`, `rustix`, `rusqlite`. Taken from it: `clap` for arguments (its `derive` adds one crate) and `tempfile` for atomic writes |
+
+**Compressing stored JSON.** Measured on your 495 pi sessions:
+
+| Method | Size |
+|---|---|
+| none | 988 MB |
+| gzip, each entry | 464 MB |
+| zstd, each entry | 471 MB |
+| zstd, each whole session | 301 MB |
+
+Compression halves the size and is fast enough (6.8 s for everything). fi still stores plain JSON, because `open fi.db | query db` could no longer search the text. Reconsider when the database's size bothers you; `user_version` allows the migration.
+
+## tree-sitter
+
+Not in `fi-tools`. The obvious use is reporting a syntax error right after an edit. Measured:
+
+| Question | Result |
+|---|---|
+| Do edits often break syntax? | in 494 pi sessions, 2,069 edits to code files, and 39 failed commands whose output mentions a syntax error, whatever the cause |
+| Would outlines save tokens on large files? | whole reads of code files over 16 kB: 18 calls, 0.17% of all tool output |
+| Is it reliable? | it reported errors in 4 of 1,903 Rust files of Nushell's own source, and none in 1,153 TypeScript files |
+| Is it fast? | yes, under 1.5 ms per file on average |
+| Cost | 6 MB for five grammar crates, each to keep up to date |
+
+The compiler reports the same errors without false alarms. For structural search and rewriting, the model runs `ast-grep` through `nu`, and fi needs no code. You installed it, and `AGENTS.md` mentions it.
+
+Reconsider if fi's own sessions show many turns lost to syntax errors.
+
+## Rust rules and CI
+
+**From foulwaf:** the `justfile` as the only entry point, the shared workflows of `foulsystem/.github`, one `required` job, a pinned toolchain, `#[expect]` with a reason, `cargo deny`, and adding CI as the code grows.
+
+**Left out for now:**
+
+| foulwaf has | Why fi waits |
+|---|---|
+| Fuzzing, mutation tests, Kani, Shuttle, Valgrind, cargo-careful | they pay off on a parser facing attackers; fi has no `unsafe` and no such parser |
+| `cargo vet` | about 470 crates to exempt by hand; `cargo deny` covers advisories, licences and sources |
+| MSRV job | fi is a program: the pinned toolchain is the only one that matters |
+| Coverage floor | add it when the design stops moving |
+| `cargo-shear` | Cargo 1.100 finds most unused dependencies itself; it misses one that another dependency also uses |
+| `cargo-nextest` | see below |
+
+**Message format.** `--message-format=oneline` does not exist; Cargo's name for it is `short`. A borrow error takes 217 characters instead of 862. The lost part is the explanation, which is why the full form stays one command away.
+
+nextest accepts `--cargo-message-format short`, but documents it as an alias of `human`, and prints the long form. `cargo test -q` honours it, and reports one failure in 425 characters against 873. Come back to nextest if tests need a timeout or a process each.
+
+**Lints.** All were run on a sample file with one violation each. Code using `serde`, `thiserror`, `#[tokio::main]` and `tokio::select!` passes them. Two limits:
+
+- No lint demands a type on every `let`. The nearest ones cover `let _`, bare numbers and `as`.
+- Method calls still dereference by themselves (`name.len()` on a `&String`). No lint forbids it, and Clippy's defaults ask for that style.
+
+**Static Linux.** The shared workflows release Linux binaries for musl only. Nushell, SQLite and the SDK build and run there: a 42 MB static binary, tested on arm64 in Alpine. A clean build took 7 min 35 s in Docker on this Mac.
+
+## Terminal UI
+
+[ratatui](https://github.com/ratatui/ratatui) fits, once the command line is no longer enough:
+
+- `Viewport::Inline` draws only a few lines at the bottom, and `insert_before` pushes finished text into the terminal's own scrollback. Scrolling, search and copy stay the terminal's job, which is where much of a full-screen UI's code goes.
+- It adds 19 crates to the 470, because Nushell already brings part of the same tree.
+- Tool output already goes to a file, and commands have no terminal, so nothing can draw over the UI.
+
+If all you want is a prompt with history, `reedline` is already compiled in as part of `nu-command`.
+
+## Dropped from the earlier notes
+
+| Idea | Why not now |
+|---|---|
+| Hash-anchored edits | extra tokens on every line read; exact unique match works in pi |
+| Command gating by syntax tree, worktree snapshots | not a security boundary; a container is, and git already has history |
+| zstd and MessagePack payloads | plain JSON can be queried by hand, see [Other projects reviewed](#other-projects-reviewed) |
+| Full-text index for recall | a regex over one session's entries is enough; add an index when it is slow |
+| `.nu` modules as tools | the model can already `use` a module inside `nu` |
+| Rewriting earlier messages from a pi extension | breaks append-only, see [pi extensions](#pi-extensions) |
+| Four manual cache breakpoints | automatic caching handles an append-only history |
