@@ -28,7 +28,6 @@ jobs:
       coverage-recipe: ""
       upload-coverage: false
       msrv-recipe: ""
-      musl-recipe: ""
 
   macos:
     runs-on: macos-26

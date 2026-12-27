@@ -1,0 +1,508 @@
+use std::{error::Error, future, iter};
+
+use anthropic::{
+    ErrorType,
+    transport::mock::{MockHttpClient, RecordedRequest},
+    types::beta::messages::BetaMessage,
+};
+use fi_core::{
+    Call, CallId, Cancel, Content, Effort, Entry, Event, Journal, Limits, Origin, Outcome, Part,
+    Preamble, Provider, ProviderId, Request, Stop, ToolOutput, ToolResult, ToolSpec, Tools, Usage,
+};
+use serde_json::{Value, json, value::RawValue};
+use tokio::sync::{mpsc, watch};
+
+use crate::{Anthropic, AnthropicError, DEFAULT_MODEL, ID, request, response};
+
+/// Keeps the entries as JSON, as the store does, so that what is lost on the way shows.
+#[derive(Default)]
+struct Memory(Vec<String>);
+
+impl Journal for Memory {
+    type Error = serde_json::Error;
+
+    fn context(&self) -> Result<Vec<Entry>, serde_json::Error> {
+        self.0
+            .iter()
+            .map(|line| serde_json::from_str(line))
+            .collect()
+    }
+
+    fn append(&mut self, entry: &Entry) -> Result<(), serde_json::Error> {
+        self.0.push(serde_json::to_string(entry)?);
+        Ok(())
+    }
+}
+
+/// Answers every call with its input.
+struct Echo(Vec<ToolSpec>);
+
+impl Tools for Echo {
+    fn specs(&self) -> &[ToolSpec] {
+        &self.0
+    }
+
+    fn run(&self, call: &Call, _: &Cancel) -> impl Future<Output = ToolOutput> + Send {
+        future::ready(ToolOutput {
+            content: vec![Content::Text(call.input.get().to_owned())],
+            failed: false,
+        })
+    }
+}
+
+fn raw(json: &str) -> Box<RawValue> {
+    RawValue::from_string(json.to_owned()).unwrap()
+}
+
+fn echo() -> Echo {
+    Echo(vec![ToolSpec {
+        name: "echo".to_owned(),
+        description: "Says it back.".to_owned(),
+        input: raw(r#"{"type":"object","properties":{"n":{"type":"integer"}}}"#),
+    }])
+}
+
+fn reply(id: &str, content: &Value, stop_reason: &str) -> BetaMessage {
+    serde_json::from_value(json!({
+        "id": id,
+        "type": "message",
+        "role": "assistant",
+        "model": DEFAULT_MODEL,
+        "content": content,
+        "stop_reason": stop_reason,
+        "stop_sequence": null,
+        "usage": {"input_tokens": 10, "output_tokens": 5},
+    }))
+    .unwrap()
+}
+
+fn text(id: &str) -> BetaMessage {
+    reply(id, &json!([{"type": "text", "text": "done"}]), "end_turn")
+}
+
+/// Runs the loop on a new user message. Returns what it showed.
+async fn converse(
+    provider: &Anthropic,
+    system: &str,
+    tools: &Echo,
+    journal: &mut Memory,
+    message: &str,
+) -> Vec<Event> {
+    let preamble = Preamble {
+        system,
+        tools: tools.specs(),
+    };
+    let (events, mut shown) = mpsc::unbounded_channel::<Event>();
+    let (_cancel, cancelled) = watch::channel(false);
+    let mut limits = Limits {
+        turns: 9,
+        context: u64::MAX,
+    };
+    journal
+        .append(&Entry::User(vec![Content::Text(message.to_owned())]))
+        .unwrap();
+    let outcome = fi_core::run(
+        provider,
+        tools,
+        journal,
+        preamble,
+        &mut limits,
+        &events,
+        &cancelled,
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome, Outcome::Done);
+    iter::from_fn(|| shown.try_recv().ok()).collect()
+}
+
+/// `converse` with the mock.
+async fn say(
+    mock: &MockHttpClient,
+    tools: &Echo,
+    journal: &mut Memory,
+    message: &str,
+) -> Vec<Event> {
+    let provider = Anthropic::new(mock.client(), DEFAULT_MODEL);
+    converse(&provider, "Be brief.", tools, journal, message).await
+}
+
+/// A journal that starts with its effort.
+fn session() -> Memory {
+    let mut journal = Memory::default();
+    journal.append(&Entry::Effort(Effort::High)).unwrap();
+    journal
+}
+
+/// Two calls, their results, then an answer.
+async fn two_calls(mock: &MockHttpClient, journal: &mut Memory) -> Vec<Event> {
+    let calls = json!([
+        {"type": "tool_use", "id": "t1", "name": "echo", "input": {"n": 1_i32}},
+        {"type": "tool_use", "id": "t2", "name": "echo", "input": {"n": 2_i32}},
+    ]);
+    mock.push_message_stream(reply("msg_1", &calls, "tool_use"));
+    mock.push_message_stream(text("msg_2"));
+    say(mock, &echo(), journal, "go").await
+}
+
+fn bodies(mock: &MockHttpClient) -> Vec<Value> {
+    mock.requests().iter().map(RecordedRequest::json).collect()
+}
+
+/// The messages of a request made from these entries.
+fn messages(entries: &[Entry]) -> Result<Value, AnthropicError> {
+    let preamble = Preamble {
+        system: "",
+        tools: &[],
+    };
+    let params = request::params(DEFAULT_MODEL, Request { preamble, entries })?;
+    Ok(serde_json::to_value(params).unwrap()["messages"].take())
+}
+
+fn assistant(provider: &str, parts: Vec<Part>, native: &str) -> Entry {
+    Entry::Assistant {
+        origin: Origin {
+            provider: ProviderId::new(provider),
+            model: "m".to_owned(),
+        },
+        parts,
+        native: raw(native),
+        usage: Usage::default(),
+    }
+}
+
+#[tokio::test]
+async fn a_conversation_with_two_calls_stores_its_entries() {
+    let mock = MockHttpClient::new();
+    let mut journal = session();
+    let shown = two_calls(&mock, &mut journal).await;
+    assert!(
+        shown
+            .iter()
+            .any(|event| matches!(*event, Event::Text(ref text) if text == "done"))
+    );
+    let entries: Vec<Value> = journal
+        .0
+        .iter()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(entries.len(), 5);
+    assert_eq!(entries[0], json!({"effort": "high"}));
+    assert_eq!(entries[1], json!({"user": [{"text": "go"}]}));
+    let first = &entries[2]["assistant"];
+    assert_eq!(
+        first["origin"],
+        json!({"provider": "anthropic", "model": DEFAULT_MODEL})
+    );
+    assert_eq!(
+        first["parts"],
+        json!([
+            {"call": {"id": "t1", "name": "echo", "input": {"n": 1_i32}}},
+            {"call": {"id": "t2", "name": "echo", "input": {"n": 2_i32}}},
+        ])
+    );
+    assert_eq!(first["native"]["id"], "msg_1");
+    assert_eq!(
+        first["usage"],
+        json!({"input": 10_i32, "output": 5_i32, "cache_read": 0_i32, "cache_write": 0_i32})
+    );
+    assert_eq!(
+        entries[3],
+        json!({"results": [
+            {"call": "t1", "content": [{"text": r#"{"n":1}"#}], "failed": false},
+            {"call": "t2", "content": [{"text": r#"{"n":2}"#}], "failed": false},
+        ]})
+    );
+    assert_eq!(entries[4]["assistant"]["parts"], json!([{"text": "done"}]));
+}
+
+#[tokio::test]
+async fn every_request_starts_with_the_one_before() {
+    let mock = MockHttpClient::new();
+    let mut journal = session();
+    two_calls(&mock, &mut journal).await;
+    journal.append(&Entry::Effort(Effort::Low)).unwrap();
+    mock.push_message_stream(text("msg_3"));
+    say(&mock, &echo(), &mut journal, "again").await;
+
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 3);
+    for pair in requests.windows(2) {
+        let (mut before, mut after) = (pair[0].json(), pair[1].json());
+        let (old, new) = (before["messages"].take(), after["messages"].take());
+        let old = old.as_array().unwrap();
+        assert_eq!(new.as_array().unwrap()[..old.len()], old[..]);
+        before["diagnostics"].take();
+        after["diagnostics"].take();
+        assert_eq!(before.to_string(), after.to_string());
+        assert_eq!(
+            pair[0].header("anthropic-beta"),
+            pair[1].header("anthropic-beta")
+        );
+    }
+    let last = &requests[2];
+    assert_eq!(
+        last.header("anthropic-beta"),
+        Some("mid-conversation-output-config-2026-07-01")
+    );
+    let body = last.json();
+    assert_eq!(body["model"], DEFAULT_MODEL);
+    assert_eq!(body["max_tokens"], 128_000_i64);
+    assert_eq!(
+        body["cache_control"],
+        json!({"type": "ephemeral", "ttl": "1h"})
+    );
+    assert_eq!(body["output_config"], json!({"effort": "high"}));
+    assert_eq!(body.get("thinking"), None);
+    assert_eq!(
+        body["messages"][4],
+        json!({"role": "system", "content": [], "output_config": {"effort": "low"}})
+    );
+}
+
+#[tokio::test]
+async fn a_response_is_replayed_as_it_came() {
+    let mock = MockHttpClient::new();
+    let start = |index: u8, block: Value| {
+        (
+            "content_block_start",
+            json!({"type": "content_block_start", "index": index, "content_block": block}),
+        )
+    };
+    let delta = |index: u8, delta: Value| {
+        (
+            "content_block_delta",
+            json!({"type": "content_block_delta", "index": index, "delta": delta}),
+        )
+    };
+    let stop = |index: u8| {
+        (
+            "content_block_stop",
+            json!({"type": "content_block_stop", "index": index}),
+        )
+    };
+    mock.push_events([
+        (
+            "message_start",
+            json!({"type": "message_start", "message": {
+                "id": "msg_1", "type": "message", "role": "assistant", "model": DEFAULT_MODEL,
+                "content": [], "stop_reason": null, "stop_sequence": null,
+                "usage": {"input_tokens": 10_i32, "output_tokens": 1_i32},
+            }}),
+        ),
+        start(
+            0,
+            json!({"type": "thinking", "thinking": "", "signature": ""}),
+        ),
+        delta(0, json!({"type": "signature_delta", "signature": "signed"})),
+        stop(0),
+        start(1, json!({"type": "from_the_future", "x": 1_i32})),
+        stop(1),
+        start(
+            2,
+            json!({"type": "tool_use", "id": "t1", "name": "echo", "input": {}}),
+        ),
+        delta(
+            2,
+            json!({"type": "input_json_delta", "partial_json": r#"{"z":1.0,"a":1e2}"#}),
+        ),
+        stop(2),
+        (
+            "message_delta",
+            json!({"type": "message_delta",
+                "delta": {"stop_reason": "tool_use", "stop_sequence": null},
+                "usage": {"output_tokens": 5_i32}}),
+        ),
+        ("message_stop", json!({"type": "message_stop"})),
+    ]);
+    mock.push_message_stream(text("msg_2"));
+    mock.push_message_stream(text("msg_3"));
+    let mut journal = session();
+    say(&mock, &echo(), &mut journal, "go").await;
+    say(&mock, &echo(), &mut journal, "again").await;
+
+    let replays: Vec<String> = bodies(&mock)
+        .iter()
+        .skip(1)
+        .map(|body| body["messages"][1].to_string())
+        .collect();
+    assert_eq!(replays.len(), 2);
+    assert_eq!(replays[0], replays[1]);
+    // The SDK orders the fields of its own types; a value it only holds keeps its order.
+    assert_eq!(
+        replays[0],
+        concat!(
+            r#"{"role":"assistant","content":["#,
+            r#"{"type":"thinking","signature":"signed","thinking":""},"#,
+            r#"{"type":"from_the_future","x":1},"#,
+            r#"{"type":"tool_use","id":"t1","input":{"z":1.0,"a":100.0},"name":"echo"}]}"#,
+        )
+    );
+}
+
+#[tokio::test]
+async fn diagnostics_name_the_previous_response() {
+    let mock = MockHttpClient::new();
+    let mut lost = text("msg_2");
+    lost.diagnostics = serde_json::from_value(json!({
+        "cache_miss_reason": {"type": "tools_changed", "cache_missed_input_tokens": 1200_i32}
+    }))
+    .unwrap();
+    mock.push_message_stream(text("msg_1"));
+    mock.push_message_stream(lost);
+    let mut journal = session();
+    say(&mock, &echo(), &mut journal, "go").await;
+    let shown = say(&mock, &echo(), &mut journal, "again").await;
+
+    let bodies = bodies(&mock);
+    assert_eq!(
+        bodies[0]["diagnostics"],
+        json!({"previous_message_id": null})
+    );
+    assert_eq!(
+        bodies[1]["diagnostics"],
+        json!({"previous_message_id": "msg_1"})
+    );
+    assert!(shown.iter().any(|event| matches!(
+        *event,
+        Event::CacheMiss { ref reason, tokens: 1200 } if reason == "tools_changed"
+    )));
+}
+
+#[test]
+fn every_stop_reason_has_its_stop() {
+    let table: [(&str, Stop); 8] = [
+        ("end_turn", Stop::Done),
+        ("stop_sequence", Stop::Done),
+        ("tool_use", Stop::Tools),
+        ("pause_turn", Stop::Pause),
+        ("max_tokens", Stop::Length),
+        ("model_context_window_exceeded", Stop::Length),
+        ("server_timeout", Stop::Length),
+        ("refusal", Stop::Refusal),
+    ];
+    for (reason, stop) in table {
+        assert_eq!(response::stop(Some(reason)).unwrap(), stop, "{reason}");
+    }
+    let unknown = response::stop(Some("compaction")).unwrap_err();
+    assert!(unknown.to_string().contains("compaction"));
+    assert!(matches!(
+        response::stop(None),
+        Err(AnthropicError::NoStopReason)
+    ));
+}
+
+#[test]
+fn every_media_type_has_its_block() {
+    let table: [(&str, Option<&str>); 3] = [
+        ("image/png", Some("image")),
+        ("application/pdf", Some("document")),
+        ("text/html", None),
+    ];
+    for (mime, block) in table {
+        let media = Content::Media {
+            mime: mime.to_owned(),
+            data: "aGk=".to_owned(),
+        };
+        let sent = messages(&[Entry::User(vec![media])]);
+        match block {
+            Some(block) => assert_eq!(
+                sent.unwrap()[0]["content"][0],
+                json!({
+                    "type": block,
+                    "source": {"type": "base64", "media_type": mime, "data": "aGk="},
+                })
+            ),
+            None => assert!(sent.unwrap_err().to_string().contains(mime)),
+        }
+    }
+}
+
+#[test]
+fn empty_texts_and_messages_are_left_out() {
+    let call = Part::Call(Call {
+        id: CallId::new("t1"),
+        name: "echo".to_owned(),
+        input: raw(r#"{"n":1}"#),
+    });
+    let silent = serde_json::to_string(&reply(
+        "msg_1",
+        &json!([{"type": "text", "text": ""}]),
+        "end_turn",
+    ))
+    .unwrap();
+    let entries = [
+        Entry::User(vec![Content::Text("go".to_owned())]),
+        assistant(ID, Vec::new(), &silent),
+        assistant("other", vec![Part::Text(String::new()), call], "{}"),
+        Entry::Results(vec![ToolResult {
+            call: CallId::new("t1"),
+            content: vec![Content::Text(String::new())],
+            failed: false,
+        }]),
+    ];
+    assert_eq!(
+        messages(&entries).unwrap(),
+        json!([
+            {"role": "user", "content": [{"type": "text", "text": "go"}]},
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "t1", "name": "echo", "input": {"n": 1_i32}},
+            ]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1"}]},
+        ])
+    );
+}
+
+#[tokio::test]
+#[ignore = "calls the real API, which costs money: `just live`"]
+async fn live_a_change_of_effort_keeps_the_cache() {
+    let provider = Anthropic::from_env("claude-haiku-5-5").unwrap();
+    // Well over 1,000 tokens: a shorter prompt may not be cached.
+    let system = "Answer every question with one short sentence. ".repeat(200);
+    let tools = Echo(Vec::new());
+    let mut journal = session();
+    converse(&provider, &system, &tools, &mut journal, "What is 2+2?").await;
+    journal.append(&Entry::Effort(Effort::Low)).unwrap();
+    let shown = converse(&provider, &system, &tools, &mut journal, "And 3+3?").await;
+
+    assert!(
+        !shown
+            .iter()
+            .any(|event| matches!(*event, Event::CacheMiss { .. })),
+        "{shown:?}"
+    );
+    let second = journal.context().unwrap().pop();
+    assert!(
+        matches!(second, Some(Entry::Assistant { usage, .. }) if usage.cache_read > 0),
+        "{:?}",
+        journal.0.last()
+    );
+}
+
+#[tokio::test]
+async fn an_api_error_shows_the_message_of_the_api() {
+    let mock = MockHttpClient::new();
+    mock.push_api_error(400, ErrorType::InvalidRequest, "prompt is too long");
+    let provider = Anthropic::new(mock.client(), DEFAULT_MODEL);
+    let preamble = Preamble {
+        system: "",
+        tools: &[],
+    };
+    let entries = [Entry::User(vec![Content::Text("go".to_owned())])];
+    let (events, _shown) = mpsc::unbounded_channel::<Event>();
+    let error = provider
+        .turn(
+            Request {
+                preamble,
+                entries: &entries,
+            },
+            &events,
+        )
+        .await
+        .unwrap_err();
+    let chain: Vec<String> =
+        iter::successors(Some::<&dyn Error>(&error), |error| (*error).source())
+            .map(ToString::to_string)
+            .collect();
+    assert!(chain.join("\n").contains("prompt is too long"), "{chain:?}");
+}

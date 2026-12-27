@@ -2,11 +2,11 @@
 
 A minimal coding agent: a loop, four tools, Nushell built in as the shell, SQLite as the memory, Claude as the first provider.
 
-Status: step 1 of the build order is done. Read [docs/THINKING.md](docs/THINKING.md) before reversing a decision here: it holds the measurements and the options already rejected.
+Status: steps 1 and 2 of the build order are in place; the live checks of step 2 run with step 3. Read [docs/THINKING.md](docs/THINKING.md) before reversing a decision here: it holds the measurements and the options already rejected.
 
 ## Shape
 
-One binary, no runtime dependency, built from a workspace of small crates:
+One binary, no required runtime dependency, built from a workspace of small crates. Libraries are in `crates/`, programs in `apps/`, and each folder has the name of its package: `crates/fi-core`, `apps/fi`.
 
 | Crate | Owns | Uses from fi | Main external dependencies |
 |---|---|---|---|
@@ -17,7 +17,7 @@ One binary, no runtime dependency, built from a workspace of small crates:
 | `fi-tools` | `read`, `edit`, `write`, the output limit | nothing | none |
 | `fi-compaction` | the compacted view, one module per algorithm | nothing | none |
 | `fi-runtime` | a working session: system prompt, built-in tools, `recall`, when to compact | all above except `fi-anthropic` | none of its own |
-| `fi` | the binary: arguments, paths, choice of provider, printing | `fi-runtime`, `fi-anthropic` | |
+| `fi` | the binary: arguments, paths, choice of provider, printing | `fi-core`, `fi-store`, `fi-runtime`, `fi-anthropic` | `clap` |
 
 Later: `fi-mcp` (MCP servers), `fi-acp` (editors, through the Agent Client Protocol), `fi-pi` (pi session files), `fi-piext` (pi extensions) and `fi-tui`.
 
@@ -122,6 +122,9 @@ model = "claude-haiku-5-5"   # runs web_search and web_fetch
 method = "vcc"               # or "provider"
 limit = 200000               # tokens
 idle_limit = 100000          # tokens, once the cache has expired
+
+[nu]
+rtk = true                   # filter command output, when rtk is installed
 
 [anthropic]
 cache = "1h"                 # or "5m", cheaper for short sessions
@@ -322,7 +325,7 @@ The measurements: [Prompt cache](docs/THINKING.md#prompt-cache).
 | Credential | How |
 |---|---|
 | Claude subscription | `fi login`, removed by `fi logout` |
-| API key | `ANTHROPIC_API_KEY`, or anything else the SDK reads |
+| API key | `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` |
 
 A stored login wins over the environment, as in pi, and a failed refresh is an error, not a fallback to the key. fi prints which one it uses when a session starts.
 
@@ -448,6 +451,18 @@ Settings: `is_mcp = true` (externals get no stdin and no terminal, so `sudo` and
 
 `print` lives in `nu-cli`, which fi does not use, so `fi-nu` defines its own that writes to the log.
 
+#### rtk
+
+[rtk](https://github.com/rtk-ai/rtk) shortens the output of `git`, `cargo`, `rg` and many other commands. When it is on the `PATH`, fi puts it in front of the commands it knows, so `git log -20` runs as `rtk git log -20`.
+
+rtk expects bash, so fi never gives it a whole script. Nushell's parser finds the commands, and rtk only sees one at a time:
+
+- **Considered:** a top-level pipeline made of one external command, without redirection. `^` is removed first.
+- **Left alone:** Nushell's own commands (`ls`, `find`), pipelines, `let x = (…)`, `| complete` and code inside blocks. Their output is data for the script, and a filter would change it.
+- **Accepted:** only an answer of `rtk rewrite -- "<command>"` that is exactly `rtk` followed by the same command. Anything else, an error, or no answer within 2 s runs the original.
+
+`fi-nu` does the parsing and takes the rewriter as a function; `fi-runtime` supplies the one that calls rtk. The entry keeps the command as the model wrote it. rtk stores the full output of what it cuts and prints the `rtk recall <hash>` that reads it.
+
 #### NUON
 
 Only tool output uses NUON. Tool input stays JSON, as the API requires, and `body` in the database stays JSON.
@@ -466,7 +481,7 @@ File sizes stay in exact bytes.
 
 #### Guide for the model
 
-The description of the `nu` tool. Each line answers a frequent error in real sessions or a silent trap, see [the measurements](docs/THINKING.md#does-claude-write-nushell-well). It moves to `crates/nu/src/guide.md` in step 3; the `recall` line is added in step 8.
+The description of the `nu` tool. Each line answers a frequent error in real sessions or a silent trap, see [the measurements](docs/THINKING.md#does-claude-write-nushell-well). It moves to `crates/fi-nu/src/guide.md` in step 4; the `recall` line is added in step 8.
 
 ```text
 Runs a Nushell command. This is not bash. Variables, `def`, `$env` and `cd` persist
@@ -616,9 +631,9 @@ Each step is done when its check passes. API tests use the SDK's mock client. A 
 
 1. **Skeleton.** Workspace with `fi-core` and its types, lints, `justfile`, `deny.toml`, CI, `AGENTS.md`. Checks: in CI, `just check` passes on Linux and `just test` on macOS; a line breaking each rule above fails it.
 2. **Loop, `fi-store`, `fi-anthropic` with an API key, `fi-runtime`.** No real tool yet. Checks: `fi-core` tests run the loop with a fake provider, fake tools and an in-memory journal, without building Nushell, SQLite or the SDK; a mock conversation with two tool calls produces the expected entries; the loop stops at `max_turns`, and a compaction does not reset the count; the data directory has mode 0700; each request of a mock conversation starts with the whole previous one; the static Linux binaries build in CI; live, `fi "…"` answers a question, and a second turn reads the cache after a change of effort.
-3. **`fi-nu`.** Checks: a table holding an error, a closure and a duration still prints; a cancelled `^sh -c 'sleep 60 & sleep 60'` returns at once and leaves no process; `^sh -c 'echo out; echo err >&2; exit 3'` reports `out`, `err` and 3; a variable set in one call is readable in the next; two sessions in different directories run at once and each sees its own; every example in the guide runs; with `ANTHROPIC_API_KEY` set, `$env` and `^env` do not show it; live, the second request of a prompt reports `cache_read_input_tokens > 0`.
-4. **`config.toml` and observability.** Checks: a misspelled key is reported by name; after a prompt, the log holds its spans and metrics, and a marker string placed in the prompt, a command and its output appears nowhere in it, even at `trace`.
-5. **`fi login`.** `hyper` serves the callback; it is already in the tree. Checks: a session started with an API key continues with a login, and back; on the mock client, the headers, betas, `system` blocks and tool names equal those pi sends for the same conversation, and each beta appears once; both login methods work; a live request works with a subscription token; two fi processes started with an expired token both succeed; `auth.json` has mode 0600.
+3. **`fi login`.** `hyper` serves the callback; it is already in the tree. Checks: a session started with an API key continues with a login, and back; on the mock client, the headers, betas, `system` blocks and tool names equal those pi sends for the same conversation, and each beta appears once; both login methods work; live, with a subscription token, `fi "…"` answers and the cache check of step 2 passes; two fi processes started with an expired token both succeed; `auth.json` has mode 0600.
+4. **`fi-nu`.** Checks: a table holding an error, a closure and a duration still prints; a cancelled `^sh -c 'sleep 60 & sleep 60'` returns at once and leaves no process; `^sh -c 'echo out; echo err >&2; exit 3'` reports `out`, `err` and 3; a variable set in one call is readable in the next; two sessions in different directories run at once and each sees its own; every example in the guide runs; `^git log` goes through rtk, while `ls`, `find foo` and `git log | lines` do not, and all of them still work without rtk on the `PATH`; with `ANTHROPIC_API_KEY` set, `$env` and `^env` do not show it; live, the second request of a prompt reports `cache_read_input_tokens > 0`.
+5. **`config.toml` and observability.** Checks: a misspelled key is reported by name; after a prompt, the log holds its spans and metrics, and a marker string placed in the prompt, a command and its output appears nowhere in it, even at `trace`.
 6. **`fi-tools` and `AGENTS.md`.** fi puts the project's `AGENTS.md` in the system prompt. Checks: the prompt is stored once and stays the same after the file changes; `read` on a PDF lets the model quote it; `edit` rejects zero, multiple and overlapping matches and leaves the file untouched; a 1 MB output is cut and its full copy is readable. From here, fi is used to build fi.
 7. **Continue, branch, delete.** Checks: `kill -9` during a tool call, then `-c`, gives a request the API accepts; a second process on a busy session fails and changes nothing; `fi -c` alone continues after `max_turns`; `fi rm` leaves no row and no file; replayed requests are byte-identical up to the new entry.
 8. **`fi-compaction` and `recall`.** Checks: `view` runs over every local pi session, stays within its limit, and its size is recorded in THINKING.md; `just gungraun` reports the cost of `view` and of building the context; live, a session compacted between tool calls finishes its task; compacting twice gives the same text as compacting once at the later point; a prompt sent after the cache has expired compacts from `idle_limit`; `recall` finds a tool output that the view dropped.

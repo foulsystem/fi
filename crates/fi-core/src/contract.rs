@@ -1,0 +1,189 @@
+//! The loop's contracts: what a provider, a set of tools and a journal must do.
+
+use std::{error::Error, future::Future};
+
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
+use tokio::sync::{mpsc, watch};
+
+use crate::entry::{Call, Content, Entry, Part, ProviderId, Usage};
+
+/// A model behind an API.
+pub trait Provider {
+    /// Why a turn failed.
+    type Error: Error + Send + Sync + 'static;
+
+    /// Names the format of `native`.
+    fn id(&self) -> ProviderId;
+
+    /// The model that answers, as the provider names it.
+    fn model(&self) -> &str;
+
+    /// Asks for one response. Dropping the future cancels the request.
+    fn turn(
+        &self,
+        request: Request<'_>,
+        events: &Events,
+    ) -> impl Future<Output = Result<Turn, Self::Error>> + Send;
+}
+
+/// The tools a model may call.
+pub trait Tools {
+    /// What the model is told about them, always in the same order.
+    fn specs(&self) -> &[ToolSpec];
+
+    /// Runs a call. Never fails: a failure is an output the model reads.
+    fn run(&self, call: &Call, cancel: &Cancel) -> impl Future<Output = ToolOutput> + Send;
+}
+
+/// The entries of one session.
+pub trait Journal {
+    /// Why the entries could not be read or stored.
+    type Error: Error + Send + Sync + 'static;
+
+    /// The entries the model sees, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// When they cannot be read.
+    fn context(&self) -> Result<Vec<Entry>, Self::Error>;
+
+    /// Stores an entry at the end, durably.
+    ///
+    /// # Errors
+    ///
+    /// When it cannot be stored.
+    fn append(&mut self, entry: &Entry) -> Result<(), Self::Error>;
+}
+
+/// What starts every request of a session, unchanged from the first to the last.
+#[derive(Debug, Clone, Copy)]
+pub struct Preamble<'a> {
+    /// The system prompt.
+    pub system: &'a str,
+    /// The tools, in the order they were stored.
+    pub tools: &'a [ToolSpec],
+}
+
+/// What a provider needs for one response.
+#[derive(Debug, Clone, Copy)]
+pub struct Request<'a> {
+    /// The start of the request.
+    pub preamble: Preamble<'a>,
+    /// The conversation. Every call in it has its result.
+    pub entries: &'a [Entry],
+}
+
+/// What the model knows about a tool.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolSpec {
+    /// Its name.
+    pub name: String,
+    /// When and how to use it.
+    pub description: String,
+    /// The JSON Schema of its input.
+    pub input: Box<RawValue>,
+}
+
+/// What a tool returned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolOutput {
+    /// What the model reads.
+    pub content: Vec<Content>,
+    /// Whether the tool failed.
+    pub failed: bool,
+}
+
+/// One response.
+#[derive(Debug)]
+pub struct Turn {
+    /// The response in neutral form, without reasoning.
+    pub parts: Vec<Part>,
+    /// The response as the provider wants it back.
+    pub native: Box<RawValue>,
+    /// Why it ended.
+    pub stop: Stop,
+    /// What it cost.
+    pub usage: Usage,
+}
+
+/// Why a response ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stop {
+    /// The model is done.
+    Done,
+    /// It wants the calls in `parts` run.
+    Tools,
+    /// It stopped partway through the provider's own tools. Send the turn back to continue.
+    Pause,
+    /// It reached the output limit.
+    Length,
+    /// It declined.
+    Refusal,
+}
+
+/// Something to show while the loop runs.
+#[derive(Debug, Clone)]
+pub enum Event {
+    /// A piece of visible text.
+    Text(String),
+    /// A call is about to run.
+    Call(Call),
+    /// The last call ended.
+    Ran {
+        /// Whether it failed.
+        failed: bool,
+    },
+    /// A response ended.
+    Usage(Usage),
+    /// The provider says the start of the request changed, so the cache was lost.
+    CacheMiss {
+        /// What changed, in the provider's words.
+        reason: String,
+        /// About how many tokens were sent again.
+        tokens: u64,
+    },
+}
+
+/// Where events go.
+pub type Events = mpsc::UnboundedSender<Event>;
+
+/// Turns true when the user cancels, and stays so. Dropping the sender cancels too.
+pub type Cancel = watch::Receiver<bool>;
+
+/// Why the loop returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// The model is done.
+    Done,
+    /// It reached the output limit.
+    Length,
+    /// It declined.
+    Refusal,
+    /// The user cancelled.
+    Cancelled,
+    /// The context passed the limit. Compact it, then call the loop again.
+    ContextFull,
+    /// No turns are left.
+    MaxTurns,
+}
+
+/// Why the loop failed.
+#[derive(Debug, thiserror::Error)]
+pub enum LoopError<P: Error + 'static, J: Error + 'static> {
+    /// The provider gave no response.
+    #[error("the model did not answer")]
+    Provider(#[source] P),
+    /// The journal failed.
+    #[error("the session could not be saved")]
+    Journal(#[source] J),
+}
+
+/// How far one call of the loop may go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// Turns left for this prompt. The loop counts it down.
+    pub turns: u32,
+    /// The context size, in tokens, above which the loop returns `ContextFull`.
+    pub context: u64,
+}

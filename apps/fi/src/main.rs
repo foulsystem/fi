@@ -1,0 +1,165 @@
+//! `fi "<prompt>"`: one prompt, answered in a new session.
+
+mod screen;
+
+use std::{env, error::Error, future, io, iter, path::PathBuf, process, process::ExitCode};
+
+use clap::Parser;
+use fi_anthropic::{Anthropic, AnthropicError, DEFAULT_MODEL};
+use fi_core::{
+    Call, Cancel, Content, Effort, Event, Limits, LoopError, Outcome, ToolOutput, ToolSpec, Tools,
+};
+use fi_store::{Store, StoreError};
+use tokio::sync::{mpsc, watch};
+
+use crate::screen::Screen;
+
+/// The effort of a session.
+const EFFORT: Effort = Effort::High;
+/// The turns one prompt may take.
+const TURNS: u32 = 200;
+/// The context size that stops the loop: none, since nothing compacts yet.
+const CONTEXT: u64 = u64::MAX;
+/// The exit code of a prompt stopped by a limit or a refusal.
+const STOPPED: u8 = 3;
+/// The exit code of a cancelled prompt.
+const CANCELLED: u8 = 130;
+
+/// A minimal coding agent.
+#[derive(Debug, Parser)]
+struct Args {
+    /// What to ask.
+    prompt: String,
+}
+
+/// Why `fi` failed.
+#[derive(Debug, thiserror::Error)]
+enum FiError {
+    #[error("cannot find the home directory: set HOME or XDG_DATA_HOME")]
+    Home,
+    #[error("cannot read the working directory")]
+    Cwd(#[source] io::Error),
+    #[error(transparent)]
+    Provider(#[from] AnthropicError),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error(transparent)]
+    Loop(#[from] LoopError<AnthropicError, StoreError>),
+    #[error("cannot write the answer")]
+    Write(#[source] io::Error),
+}
+
+/// No tool yet.
+struct NoTools;
+
+impl Tools for NoTools {
+    fn specs(&self) -> &[ToolSpec] {
+        &[]
+    }
+
+    fn run(&self, call: &Call, _: &Cancel) -> impl Future<Output = ToolOutput> + Send {
+        future::ready(ToolOutput {
+            content: vec![Content::Text(format!("unknown tool {}", call.name))],
+            failed: true,
+        })
+    }
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> ExitCode {
+    let args = Args::parse();
+    match ask(args.prompt).await {
+        Ok(outcome) => report(outcome),
+        Err(error) => {
+            let first: &dyn Error = &error;
+            eprintln!("error: {first}");
+            for cause in iter::successors(first.source(), |cause| (*cause).source()) {
+                eprintln!("caused by: {cause}");
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Answers a prompt in a new session.
+async fn ask(prompt: String) -> Result<Outcome, FiError> {
+    // First, so that a missing key leaves no empty session.
+    let provider = Anthropic::from_env(DEFAULT_MODEL)?;
+    let store = Store::open(&data_dir()?)?;
+    let cwd: PathBuf = env::current_dir().map_err(FiError::Cwd)?;
+    let mut session = fi_runtime::start(store, &cwd, &NoTools, EFFORT)?;
+    eprintln!("session {}", session.id());
+
+    let (cancel, cancelled) = watch::channel(false);
+    tokio::spawn(interrupt(cancel));
+    let (events, mut shown) = mpsc::unbounded_channel::<Event>();
+    let mut limits = Limits {
+        turns: TURNS,
+        context: CONTEXT,
+    };
+    let mut screen = Screen::default();
+    let answer = async {
+        let outcome = fi_runtime::prompt(
+            &provider,
+            &NoTools,
+            &mut session,
+            prompt,
+            &mut limits,
+            &events,
+            &cancelled,
+        )
+        .await;
+        // Ends the display.
+        drop(events);
+        outcome
+    };
+    let display = async {
+        while let Some(event) = shown.recv().await {
+            screen.show(event)?;
+        }
+        Ok(())
+    };
+    let (outcome, displayed): (_, io::Result<()>) = tokio::join!(answer, display);
+    let ended = screen.end();
+    displayed.and(ended).map_err(FiError::Write)?;
+    Ok(outcome?)
+}
+
+/// The first Ctrl-C cancels, the second exits at once.
+async fn interrupt(cancel: watch::Sender<bool>) {
+    if tokio::signal::ctrl_c().await.is_ok() {
+        cancel.send_replace(true);
+        if tokio::signal::ctrl_c().await.is_ok() {
+            process::exit(i32::from(CANCELLED));
+        }
+    }
+    // Dropping the sender would cancel.
+    future::pending::<()>().await;
+}
+
+/// `$XDG_DATA_HOME/fi`, else `~/.local/share/fi`.
+fn data_dir() -> Result<PathBuf, FiError> {
+    let xdg: Option<PathBuf> = env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        // The XDG specification ignores an empty or relative path.
+        .filter(|path| path.is_absolute());
+    let base: PathBuf = match xdg {
+        Some(base) => base,
+        None => env::home_dir().ok_or(FiError::Home)?.join(".local/share"),
+    };
+    Ok(base.join("fi"))
+}
+
+/// Says why the loop stopped, when the model was not done.
+fn report(outcome: Outcome) -> ExitCode {
+    let (code, why): (u8, &str) = match outcome {
+        Outcome::Done => return ExitCode::SUCCESS,
+        Outcome::Cancelled => (CANCELLED, "cancelled"),
+        Outcome::Length => (STOPPED, "stopped: the response reached the output limit"),
+        Outcome::Refusal => (STOPPED, "stopped: the model declined"),
+        Outcome::ContextFull => (STOPPED, "stopped: the context is full"),
+        Outcome::MaxTurns => (STOPPED, "stopped: no turns are left"),
+    };
+    eprintln!("{why}");
+    ExitCode::from(code)
+}

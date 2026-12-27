@@ -1,0 +1,68 @@
+//! What a prompt shows: the answer on stdout, everything else on stderr.
+
+use std::io::{self, Write};
+
+use fi_core::{Event, Usage};
+
+/// The display of one prompt.
+#[derive(Debug, Default)]
+pub(crate) struct Screen {
+    /// Whether stdout is in the middle of a line.
+    open: bool,
+    total: Usage,
+}
+
+impl Screen {
+    pub(crate) fn show(&mut self, event: Event) -> io::Result<()> {
+        match event {
+            Event::Text(text) => {
+                let mut out = io::stdout().lock();
+                out.write_all(text.as_bytes())?;
+                out.flush()?;
+                if !text.is_empty() {
+                    self.open = !text.ends_with('\n');
+                }
+            }
+            Event::Call(call) => {
+                self.end_line()?;
+                eprintln!("{} {}", call.name, call.input.get());
+            }
+            Event::Ran { .. } => {}
+            Event::Usage(usage) => {
+                let total = &mut self.total;
+                total.input = total.input.saturating_add(usage.input);
+                total.output = total.output.saturating_add(usage.output);
+                total.cache_read = total.cache_read.saturating_add(usage.cache_read);
+                total.cache_write = total.cache_write.saturating_add(usage.cache_write);
+            }
+            Event::CacheMiss { reason, tokens } => {
+                self.end_line()?;
+                eprintln!("cache lost: {reason}, about {tokens} tokens");
+            }
+        }
+        Ok(())
+    }
+
+    /// Ends the answer and shows the totals of the prompt.
+    pub(crate) fn end(&mut self) -> io::Result<()> {
+        self.end_line()?;
+        let Usage {
+            input,
+            output,
+            cache_read,
+            cache_write,
+        } = self.total;
+        eprintln!(
+            "tokens: {input} new, {cache_read} cached, {cache_write} written to cache, {output} out"
+        );
+        Ok(())
+    }
+
+    fn end_line(&mut self) -> io::Result<()> {
+        if self.open {
+            writeln!(io::stdout())?;
+            self.open = false;
+        }
+        Ok(())
+    }
+}

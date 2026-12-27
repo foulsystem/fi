@@ -144,12 +144,25 @@ rtk (1.4.0) filters command output with a hand-written filter per command. On th
 
 **Taken:** filter once, before output enters the conversation, so the cache holds; never send more than the original; always say where the full output is.
 
-**Not integrated.** Its rewriter, `rtk rewrite`, leaves Nushell pipelines and `^` commands alone, but it does not know Nushell's builtins:
+**Integrated in `fi-nu`**, decided by you on 2026-12-27. An earlier version of this document left it to a line in `AGENTS.md`, because `rtk rewrite` reads bash and does not know Nushell's builtins:
 
 - `find foo` becomes `rtk find foo`: a text filter turned into a file search.
 - `ls` becomes `rtk ls`: a table turned into text.
 
-To use rtk with fi, add a line to `AGENTS.md` such as "run `git`, `cargo` and test commands through `rtk`". No code in fi, and the model still chooses. If that proves unreliable, the next step is calling `rtk rewrite` only when the first word is not a Nushell builtin.
+The 930 failures above have the same origin: the rtk extension put a bash `export` before the command. Nushell's parser removes the problem, because it knows which words are external commands. Tried with rtk 1.4.0:
+
+| Command | Runs as |
+|---|---|
+| `^git log -20` | `rtk git log -20` |
+| `cd /tmp; git status` | `cd /tmp; rtk git status` |
+| `git commit -m "a; b"` | `rtk git commit -m "a; b"` |
+| `ls`, `find foo`, `git log --oneline \| lines`, `git diff o> d.txt`, `let r = (git status \| complete); $r` | unchanged |
+
+Exit codes and stderr come through, and killing the process group leaves nothing behind. Asking rtk adds 13 to 18 ms per command.
+
+**What to expect:** in a sample of 2,931 shell calls from your pi sessions, 20% contain a command that would go through rtk, and those calls hold 13% of the shell output. That is the most it can act on, not what it saves: `git log -3 -p` came out unchanged. Output piped into Nushell is left alone.
+
+**Why a process and not a library:** the `rtk` crate exposes only its command line entry point, and says it is "an application, not a library API".
 
 `rtk-engine` is under the Business Source License, so do not link it. The CLI itself is Apache-2.0.
 
@@ -237,7 +250,7 @@ This table is not comparable with the first: it replaces your real compactions w
 
 **Replaying through the SDK is stable.** A stored response, including an unknown block type and unusual numbers, gave the same JSON on every replay, and each request started with the whole previous one. The SDK does rewrite numbers once (`1e2` becomes `100.0`), before the response is stored.
 
-**Not verified:** no request has reached the API. `just live` in step 2 checks the cache there.
+**Not verified:** no request has reached the API. `just live` checks the cache there, in step 3, since there is no API key.
 
 ## Claude subscription
 
@@ -245,7 +258,7 @@ Decided by you on 2026-12-27: a subscription login is mandatory, next to API key
 
 **Correction.** An earlier version of this section said pi sends its own system prompt. It does not: with a subscription token, pi puts "You are Claude Code, Anthropic's official CLI for Claude." first, with the comment "we MUST include Claude Code identity", and renames its tools to Claude Code's casing.
 
-**What was tested.** One request with pi's token, sent as `fi/0.0.0` without that identity, got a 429 `rate_limit_error` with no rate-limit headers. It says nothing about requests shaped like pi's. No request of that shape has been sent from fi or from the Rust SDK; step 5 does it.
+**What was tested.** One request with pi's token, sent as `fi/0.0.0` without that identity, got a 429 `rate_limit_error` with no rate-limit headers. It says nothing about requests shaped like pi's. No request of that shape has been sent from fi or from the Rust SDK; step 3 does it.
 
 **What it implies:**
 
