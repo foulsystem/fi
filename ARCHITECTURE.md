@@ -2,7 +2,7 @@
 
 A minimal coding agent: a loop, four tools, Nushell built in as the shell, SQLite as the memory, Claude as the first provider.
 
-Status: steps 1 and 2 of the build order are in place; the live checks of step 2 run with step 3. Read [docs/THINKING.md](docs/THINKING.md) before reversing a decision here: it holds the measurements and the options already rejected.
+Status: steps 1 to 3 of the build order are in place; the live checks of steps 2 and 3 have not run yet. Read [docs/THINKING.md](docs/THINKING.md) before reversing a decision here: it holds the measurements and the options already rejected.
 
 ## Shape
 
@@ -329,7 +329,7 @@ The measurements: [Prompt cache](docs/THINKING.md#prompt-cache).
 
 A stored login wins over the environment, as in pi, and a failed refresh is an error, not a fallback to the key. fi prints which one it uses when a session starts.
 
-`fi-anthropic` receives the path of `auth.json` and a callback that shows the URL and asks for the code. It never prints.
+`fi-anthropic` receives the directory of `auth.json` and a callback that shows the URL and asks for the code. It never prints.
 
 **The subscription path copies pi.** The references are `packages/ai/src/auth/oauth/anthropic.ts` and `packages/ai/src/api/anthropic-messages.ts`, read at `aa64e75f30`. When pi changes them, fi follows. Do not add to it or leave parts out.
 

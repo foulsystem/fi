@@ -1,17 +1,39 @@
 //! Claude, through the Messages API.
 
+mod claude_code;
+mod login;
 mod request;
 mod response;
 #[cfg(test)]
 mod tests;
 
-use fi_core::{Event, Events, Provider, ProviderId, Request, Turn};
+use fi_core::{Event, Events, Provider, ProviderId, Request, ToolSpec, Turn};
+
+pub use crate::login::{Login, LoginError, Method};
 
 /// The model asked when none is chosen.
 pub const DEFAULT_MODEL: &str = "claude-opus-5-6";
 
-/// Names the format of `native`: a response of the Messages API.
+/// The provider with a key. It names the format of `native`: a response of the Messages API.
 const ID: &str = "anthropic";
+/// The provider with a subscription. `native` is not sent back across the two.
+const LOGIN_ID: &str = "anthropic-login";
+
+/// What the requests are sent with, which decides what they look like.
+#[derive(Clone, Copy, Debug)]
+enum Credential {
+    Key,
+    Login,
+}
+
+impl Credential {
+    const fn id(self) -> &'static str {
+        match self {
+            Self::Key => ID,
+            Self::Login => LOGIN_ID,
+        }
+    }
+}
 
 /// Why Claude gave no response.
 #[derive(Debug, thiserror::Error)]
@@ -71,6 +93,7 @@ pub enum AnthropicError {
 pub struct Anthropic {
     client: anthropic::Client,
     model: String,
+    credential: Credential,
 }
 
 impl Anthropic {
@@ -93,7 +116,32 @@ impl Anthropic {
         Self {
             client,
             model: model.into(),
+            credential: Credential::Key,
         }
+    }
+
+    /// Uses a subscription login. Nothing is read from the environment.
+    ///
+    /// # Errors
+    ///
+    /// When the client cannot be created.
+    pub fn from_login(login: Login, model: impl Into<String>) -> Result<Self, AnthropicError> {
+        Self::with_login(anthropic::Client::builder(), login, model)
+    }
+
+    fn with_login(
+        builder: anthropic::ClientBuilder,
+        login: Login,
+        model: impl Into<String>,
+    ) -> Result<Self, AnthropicError> {
+        let client = builder
+            .credentials(login)
+            .build()
+            .map_err(AnthropicError::Client)?;
+        Ok(Self {
+            credential: Credential::Login,
+            ..Self::new(client, model)
+        })
     }
 }
 
@@ -101,7 +149,7 @@ impl Provider for Anthropic {
     type Error = AnthropicError;
 
     fn id(&self) -> ProviderId {
-        ProviderId::new(ID)
+        ProviderId::new(self.credential.id())
     }
 
     fn model(&self) -> &str {
@@ -109,15 +157,20 @@ impl Provider for Anthropic {
     }
 
     async fn turn(&self, request: Request<'_>, events: &Events) -> Result<Turn, AnthropicError> {
-        let params = request::params(&self.model, request)?;
-        let mut stream = self
-            .client
-            .beta()
-            .messages()
-            .create_stream(params)
-            .accumulate()
-            .await
-            .map_err(AnthropicError::Request)?;
+        // The headers, and the tools whose names the request changes.
+        let (params, headers, renamed): (_, &[(&str, &str)], &[ToolSpec]) = match self.credential {
+            Credential::Key => (request::params(&self.model, request)?, &[], &[]),
+            Credential::Login => (
+                request::login_params(&self.model, request)?,
+                &claude_code::HEADERS,
+                request.preamble.tools,
+            ),
+        };
+        let mut call = self.client.beta().messages().create_stream(params);
+        for &(name, value) in headers {
+            call = call.header(name, value);
+        }
+        let mut stream = call.accumulate().await.map_err(AnthropicError::Request)?;
         while let Some(event) = stream.try_next().await.map_err(AnthropicError::Stream)? {
             if let Some(text) = event.text_delta() {
                 // Nobody listening is not a reason to stop.
@@ -128,6 +181,6 @@ impl Provider for Anthropic {
             .final_message()
             .await
             .map_err(AnthropicError::Stream)?;
-        response::turn(&message, events)
+        response::turn(&message, events, renamed)
     }
 }

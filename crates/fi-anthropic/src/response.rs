@@ -1,13 +1,18 @@
 //! What fi keeps of a response.
 
 use anthropic::types::beta::messages::{BetaContentBlock, BetaMessage, BetaStopReason};
-use fi_core::{Call, CallId, Event, Events, Part, Stop, Turn, Usage};
+use fi_core::{Call, CallId, Event, Events, Part, Stop, ToolSpec, Turn, Usage};
 use serde_json::value::to_raw_value;
 
 use crate::AnthropicError;
 
-/// The turn of a complete response. Reports a lost cache.
-pub(crate) fn turn(message: &BetaMessage, events: &Events) -> Result<Turn, AnthropicError> {
+/// The turn of a complete response. Reports a lost cache. A call of one of `renamed` gets back the
+/// name of the tool, whatever its case in the response.
+pub(crate) fn turn(
+    message: &BetaMessage,
+    events: &Events,
+    renamed: &[ToolSpec],
+) -> Result<Turn, AnthropicError> {
     if let Some(reason) = message
         .diagnostics
         .as_ref()
@@ -26,9 +31,13 @@ pub(crate) fn turn(message: &BetaMessage, events: &Events) -> Result<Turn, Anthr
         if let BetaContentBlock::Text(ref text) = *block {
             parts.push(Part::Text(text.text.clone()));
         } else if let BetaContentBlock::ToolUse(ref call) = *block {
+            let name = renamed
+                .iter()
+                .find(|tool| tool.name.eq_ignore_ascii_case(&call.name))
+                .map_or(&call.name, |tool| &tool.name);
             parts.push(Part::Call(Call {
                 id: CallId::new(&call.id),
-                name: call.name.clone(),
+                name: name.clone(),
                 input: to_raw_value(&call.input).map_err(AnthropicError::Encode)?,
             }));
         }

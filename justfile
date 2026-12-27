@@ -35,9 +35,9 @@ test:
 deny *checks="licenses bans sources":
     cargo deny check {{ checks }}
 
-# Run the tests that call the real API. They cost money, so `check` leaves them out.
+# Run the tests that call the real API, with the login of fi when there is one. They cost money, so `check` leaves them out.
 live:
-    cargo test -q --workspace --locked --message-format=short -- --ignored
+    FI_DATA="${XDG_DATA_HOME:-$HOME/.local/share}/fi" cargo test -q --workspace --locked --message-format=short -- --ignored
 
 # Build the static release binary in Alpine, which needs Docker. `target` must have the architecture of the host.
 musl target:

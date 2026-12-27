@@ -1,11 +1,12 @@
-//! `fi "<prompt>"`: one prompt, answered in a new session.
+//! `fi "<prompt>"`: one prompt, answered in a new session. `fi login` and `fi logout`.
 
+mod login;
 mod screen;
 
 use std::{env, error::Error, future, io, iter, path::PathBuf, process, process::ExitCode};
 
-use clap::Parser;
-use fi_anthropic::{Anthropic, AnthropicError, DEFAULT_MODEL};
+use clap::{CommandFactory as _, Parser, Subcommand, error::ErrorKind};
+use fi_anthropic::{Anthropic, AnthropicError, DEFAULT_MODEL, Login, LoginError, Method};
 use fi_core::{
     Call, Cancel, Content, Effort, Event, Limits, LoopError, Outcome, ToolOutput, ToolSpec, Tools,
 };
@@ -27,9 +28,24 @@ const CANCELLED: u8 = 130;
 
 /// A minimal coding agent.
 #[derive(Debug, Parser)]
+#[command(args_conflicts_with_subcommands = true, disable_help_subcommand = true)]
 struct Args {
+    #[command(subcommand)]
+    command: Option<Command>,
     /// What to ask.
-    prompt: String,
+    prompt: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Sign in with a Claude subscription.
+    Login {
+        /// Paste a code from a page of Claude, for a machine without a browser.
+        #[arg(long)]
+        code: bool,
+    },
+    /// Forget the sign-in.
+    Logout,
 }
 
 /// Why `fi` failed.
@@ -39,6 +55,10 @@ enum FiError {
     Home,
     #[error("cannot read the working directory")]
     Cwd(#[source] io::Error),
+    #[error("no credential: run fi login, or set ANTHROPIC_API_KEY")]
+    NoCredential,
+    #[error(transparent)]
+    Login(#[from] LoginError),
     #[error(transparent)]
     Provider(#[from] AnthropicError),
     #[error(transparent)]
@@ -67,9 +87,8 @@ impl Tools for NoTools {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
-    let args = Args::parse();
-    match ask(args.prompt).await {
-        Ok(outcome) => report(outcome),
+    match run(Args::parse()).await {
+        Ok(code) => code,
         Err(error) => {
             let first: &dyn Error = &error;
             eprintln!("error: {first}");
@@ -81,14 +100,45 @@ async fn main() -> ExitCode {
     }
 }
 
+/// Does what the arguments ask for.
+async fn run(args: Args) -> Result<ExitCode, FiError> {
+    match (args.command, args.prompt) {
+        (Some(Command::Login { code }), _) => {
+            let method = if code { Method::Code } else { Method::Browser };
+            login::sign_in(&Login::at(&data_dir()?), method).await?;
+        }
+        (Some(Command::Logout), _) => login::sign_out(&Login::at(&data_dir()?))?,
+        (None, Some(prompt)) => return ask(prompt).await.map(report),
+        (None, None) => Args::command()
+            .error(ErrorKind::MissingRequiredArgument, "a prompt is required")
+            .exit(),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// The provider of the stored login, else of the key in the environment, and what the session
+/// line calls it.
+fn provider(login: Login) -> Result<(Anthropic, &'static str), FiError> {
+    if login.is_stored()? {
+        let provider = Anthropic::from_login(login, DEFAULT_MODEL)?;
+        return Ok((provider, "Claude subscription"));
+    }
+    match Anthropic::from_env(DEFAULT_MODEL) {
+        Ok(provider) => Ok((provider, "API key")),
+        Err(AnthropicError::MissingKey) => Err(FiError::NoCredential),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Answers a prompt in a new session.
 async fn ask(prompt: String) -> Result<Outcome, FiError> {
-    // First, so that a missing key leaves no empty session.
-    let provider = Anthropic::from_env(DEFAULT_MODEL)?;
-    let store = Store::open(&data_dir()?)?;
+    let data = data_dir()?;
+    // Before the store, so that a missing credential leaves no empty session.
+    let (provider, credential) = provider(Login::at(&data))?;
+    let store = Store::open(&data)?;
     let cwd: PathBuf = env::current_dir().map_err(FiError::Cwd)?;
     let mut session = fi_runtime::start(store, &cwd, &NoTools, EFFORT)?;
-    eprintln!("session {}", session.id());
+    eprintln!("session {}, {credential}", session.id());
 
     let (cancel, cancelled) = watch::channel(false);
     tokio::spawn(interrupt(cancel));

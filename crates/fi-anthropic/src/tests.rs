@@ -1,4 +1,6 @@
-use std::{error::Error, future, iter};
+mod claude_code;
+
+use std::{env, error::Error, future, iter, path::Path};
 
 use anthropic::{
     ErrorType,
@@ -7,12 +9,13 @@ use anthropic::{
 };
 use fi_core::{
     Call, CallId, Cancel, Content, Effort, Entry, Event, Journal, Limits, Origin, Outcome, Part,
-    Preamble, Provider, ProviderId, Request, Stop, ToolOutput, ToolResult, ToolSpec, Tools, Usage,
+    Preamble, Provider, ProviderId, Request, Stop, ToolOutput, ToolResult, ToolSpec, Tools, Turn,
+    Usage,
 };
 use serde_json::{Value, json, value::RawValue};
 use tokio::sync::{mpsc, watch};
 
-use crate::{Anthropic, AnthropicError, DEFAULT_MODEL, ID, request, response};
+use crate::{Anthropic, AnthropicError, DEFAULT_MODEL, ID, Login, request, response};
 
 /// Keeps the entries as JSON, as the store does, so that what is lost on the way shows.
 #[derive(Default)]
@@ -453,10 +456,23 @@ fn empty_texts_and_messages_are_left_out() {
     );
 }
 
+/// The provider of the login in the directory `FI_DATA`, when there is one, else that of the
+/// environment.
+fn live_provider(model: &str) -> Anthropic {
+    let login = env::var_os("FI_DATA")
+        .map(|data| Login::at(Path::new(&data)))
+        .filter(|login| login.is_stored().unwrap());
+    match login {
+        Some(login) => Anthropic::from_login(login, model),
+        None => Anthropic::from_env(model),
+    }
+    .unwrap()
+}
+
 #[tokio::test]
 #[ignore = "calls the real API, which costs money: `just live`"]
 async fn live_a_change_of_effort_keeps_the_cache() {
-    let provider = Anthropic::from_env("claude-haiku-5-5").unwrap();
+    let provider = live_provider("claude-haiku-5-5");
     // Well over 1,000 tokens: a shorter prompt may not be cached.
     let system = "Answer every question with one short sentence. ".repeat(200);
     let tools = Echo(Vec::new());

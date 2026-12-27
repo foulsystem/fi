@@ -439,10 +439,18 @@ name = "fi-anthropic"
 version = "0.0.0"
 dependencies = [
  "anthropic",
+ "base64",
  "fi-core",
+ "getrandom 0.4.4",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "serde",
  "serde_json",
+ "sha2",
  "thiserror",
  "tokio",
+ "url",
 ]
 
 [[package]]
@@ -685,6 +693,7 @@ dependencies = [
  "http",
  "http-body",
  "httparse",
+ "httpdate",
  "itoa",
  "pin-project-lite",
  "smallvec",

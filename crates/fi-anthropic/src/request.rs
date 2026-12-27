@@ -1,5 +1,6 @@
 //! What fi sends. Everything but `messages` and `diagnostics` is the same all session, so that
-//! each request finds the previous one in the prompt cache.
+//! each request finds the previous one in the prompt cache. What a subscription changes is in
+//! `claude_code`.
 
 use anthropic::{
     Nullable,
@@ -13,19 +14,35 @@ use anthropic::{
             BetaRequestDocumentBlock, BetaSystemMessageOutputConfig, BetaSystemMessageParam,
             BetaSystemMessageParamContentBlock, BetaTextBlockParam, BetaTool, BetaToolInputSchema,
             BetaToolResultBlockParam, BetaToolResultBlockParamContentItem, BetaToolUnion,
-            BetaToolUseBlockParam, MessageCreateParams,
+            BetaToolUseBlockParam, MessageCreateParams, MessageCreateSystem,
         },
     },
 };
 use fi_core::{Compaction, Content, Effort, Entry, Part, Request, ToolResult, ToolSpec};
 
-use crate::{AnthropicError, ID};
+use crate::{AnthropicError, Credential, claude_code};
 
 /// The longest response asked for.
 const MAX_TOKENS: i64 = 128_000;
 
-/// The request for the next response of a conversation.
+/// The request for the next response of a conversation, with a key.
 pub(crate) fn params(
+    model: &str,
+    request: Request<'_>,
+) -> Result<MessageCreateParams, AnthropicError> {
+    build(Credential::Key, model, request)
+}
+
+/// The same with a subscription.
+pub(crate) fn login_params(
+    model: &str,
+    request: Request<'_>,
+) -> Result<MessageCreateParams, AnthropicError> {
+    build(Credential::Login, model, request)
+}
+
+fn build(
+    credential: Credential,
     model: &str,
     request: Request<'_>,
 ) -> Result<MessageCreateParams, AnthropicError> {
@@ -41,7 +58,7 @@ pub(crate) fn params(
                 ref native,
                 ..
             } => {
-                if origin.provider.as_str() == ID {
+                if origin.provider.as_str() == credential.id() {
                     let mut message: BetaMessage =
                         serde_json::from_str(native.get()).map_err(AnthropicError::Native)?;
                     previous = Nullable::Some(message.id.clone());
@@ -52,7 +69,7 @@ pub(crate) fn params(
                         messages.push(message.into());
                     }
                 } else {
-                    let blocks: Vec<BetaContentBlockParam> = neutral(parts)?;
+                    let blocks: Vec<BetaContentBlockParam> = neutral(credential, parts)?;
                     if !blocks.is_empty() {
                         messages.push(BetaMessageParam::assistant(blocks));
                     }
@@ -81,20 +98,47 @@ pub(crate) fn params(
         .preamble
         .tools
         .iter()
-        .map(tool)
+        .map(|spec| tool(credential, spec))
         .collect::<Result<_, _>>()?;
+    let mut betas = match credential {
+        Credential::Key => Vec::new(),
+        Credential::Login => claude_code::betas(),
+    };
+    betas.push(AnthropicBeta::MidConversationOutputConfig2026_07_01);
     let mut params = MessageCreateParams::new(model, messages, MAX_TOKENS)
         .cache_control(BetaCacheControl::Ephemeral(
             BetaCacheControlEphemeral::new().ttl(BetaCacheControlEphemeralTtl::OneHour),
         ))
-        .system(request.preamble.system)
+        .system(system(credential, request.preamble.system))
         .tools(tools)
-        .betas(vec![AnthropicBeta::MidConversationOutputConfig2026_07_01])
+        .betas(betas)
         .diagnostics(BetaDiagnosticsParam::new().previous_message_id(previous));
     if let Some(level) = effort {
         params = params.output_config(BetaOutputConfig::new().effort(effort_level(level)));
     }
     Ok(params)
+}
+
+fn system(credential: Credential, system: &str) -> MessageCreateSystem {
+    match credential {
+        Credential::Key => system.into(),
+        Credential::Login => {
+            let mut blocks = vec![BetaTextBlockParam::new(claude_code::IDENTITY)];
+            // The API rejects an empty block.
+            if !system.is_empty() {
+                blocks.push(BetaTextBlockParam::new(system));
+            }
+            MessageCreateSystem::Blocks(blocks)
+        }
+    }
+}
+
+/// The name a tool is sent under.
+fn sent_name(credential: Credential, name: &str) -> &str {
+    match credential {
+        Credential::Key => name,
+        Credential::Login => claude_code::tool_name(name),
+    }
 }
 
 /// The API rejects a message without blocks.
@@ -132,7 +176,10 @@ where
 }
 
 /// The response of another provider, without its reasoning.
-fn neutral(parts: &[Part]) -> Result<Vec<BetaContentBlockParam>, AnthropicError> {
+fn neutral(
+    credential: Credential,
+    parts: &[Part],
+) -> Result<Vec<BetaContentBlockParam>, AnthropicError> {
     let mut blocks: Vec<BetaContentBlockParam> = Vec::with_capacity(parts.len());
     for part in parts {
         match *part {
@@ -148,7 +195,7 @@ fn neutral(parts: &[Part]) -> Result<Vec<BetaContentBlockParam>, AnthropicError>
                     })?;
                 let block = BetaToolUseBlockParam::builder()
                     .id(call.id.as_str())
-                    .name(&call.name)
+                    .name(sent_name(credential, &call.name))
                     .input(input)
                     .build();
                 blocks.push(block.into());
@@ -187,13 +234,13 @@ fn effort_level(effort: Effort) -> BetaEffortLevel {
     }
 }
 
-fn tool(spec: &ToolSpec) -> Result<BetaToolUnion, AnthropicError> {
+fn tool(credential: Credential, spec: &ToolSpec) -> Result<BetaToolUnion, AnthropicError> {
     let schema: BetaToolInputSchema =
         serde_json::from_str(spec.input.get()).map_err(|source| AnthropicError::Schema {
             name: spec.name.clone(),
             source,
         })?;
-    Ok(BetaTool::new(&spec.name, schema)
+    Ok(BetaTool::new(sent_name(credential, &spec.name), schema)
         .description(spec.description.clone())
         .into())
 }
