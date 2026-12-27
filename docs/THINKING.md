@@ -194,7 +194,7 @@ Limits of that study: one session, mostly one local model (Qwen3.8-27B), written
 - **What its numbers suggest.** In a 1,500-question evaluation in its repository (DeepSeek V4.1 Flash, not Claude), code search was slightly better than with full history (F1 0.310 against 0.293) at 58% less cost, but exact lookups fell from 69% to 27%. Summaries lose details, which is why fi has `recall`.
 - **What its paper adds.** Most of the drop in repeated reads (62% of 63%) also appeared with instructions and message numbers alone, without any compression. So the view's header and entry numbers deserve as much testing as its content.
 
-**Why its own crate.** `fi-vcc` takes borrowed items and returns text. It needs no dependency, so it can be run over the 494 pi sessions on this machine in a build of seconds instead of minutes. That matters because the view's format is the part most likely to need tuning. Recall stays in `fi`: it is a query on the database, not part of the view.
+**Why its own crate.** `fi-compaction` takes borrowed items and returns text. It needs no dependency, so it can be run over the 494 pi sessions on this machine in a build of seconds instead of minutes. That matters because the view's format is the part most likely to need tuning. It is named after the job, not after VCC, so that other algorithms can be tried beside it on the same sessions. Recall stays in `fi-runtime`: it is a query on the database, not part of the view.
 
 It shares an idea with pi-vcc, not code or format, and it is not published until something else uses it.
 
@@ -264,7 +264,7 @@ Decided by you on 2026-12-27: a subscription login is mandatory, next to API key
 
 ## Crates
 
-Decided by you on 2026-12-27: several reusable crates with a tiny `fi-core`. This replaces the earlier plan of one crate plus `fi-vcc`.
+Decided by you on 2026-12-27: several reusable crates with a tiny `fi-core`. This replaces the earlier plan of one crate plus `fi-compaction`.
 
 How pi splits the same parts (`aa64e75f30`, TypeScript under `src`):
 
@@ -272,7 +272,7 @@ How pi splits the same parts (`aa64e75f30`, TypeScript under `src`):
 |---|---|---|---|
 | `pi-ai`: types, every provider, login | 234 | 31,897 | types in `fi-core`, one crate per provider |
 | `pi-agent-core`: the loop | 6 | 2,562 | `fi-core` |
-| `pi-coding-agent`: tools, sessions, compaction, CLI, UI | 269 | 81,995 | `fi-tools`, `fi-nu`, `fi-store`, `fi-vcc`, `fi-runtime`, `fi` |
+| `pi-coding-agent`: tools, sessions, compaction, CLI, UI | 269 | 81,995 | `fi-tools`, `fi-nu`, `fi-store`, `fi-compaction`, `fi-runtime`, `fi` |
 | `pi-tui` | 47 | 21,074 | `fi-tui`, later |
 
 What fi takes: the loop as its own small package, apart from the application.
@@ -286,7 +286,7 @@ Three consequences:
 
 - **`Provider` is a trait, no longer an enum.** A crate cannot list providers it does not know. The enum moves to `fi`, where the list is closed.
 - **Turns are stored in neutral form too.** Before, the neutral form was computed from `native` when needed, which requires the code of the provider that wrote it. The price is storing the text twice.
-- **Three crates do not use `fi-core` at all** (`fi-nu`, `fi-tools`, `fi-vcc`), so they work in a program that is not an agent.
+- **Three crates do not use `fi-core` at all** (`fi-nu`, `fi-tools`, `fi-compaction`), so they work in a program that is not an agent.
 
 No crate is published until someone outside fi wants one: publishing means keeping an API stable.
 

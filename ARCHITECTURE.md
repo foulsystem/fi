@@ -15,7 +15,7 @@ One binary, no runtime dependency, built from a workspace of small crates:
 | `fi-store` | sessions and entries in SQLite | `fi-core` | `rusqlite` |
 | `fi-nu` | the embedded Nushell engine: run, cancel, NUON | nothing | `nu-*` |
 | `fi-tools` | `read`, `edit`, `write`, the output limit | nothing | none |
-| `fi-vcc` | the compacted view | nothing | none |
+| `fi-compaction` | the compacted view, one module per algorithm | nothing | none |
 | `fi-runtime` | a working session: system prompt, built-in tools, `recall`, when to compact | all above except `fi-anthropic` | none of its own |
 | `fi` | the binary: arguments, paths, choice of provider, printing | `fi-runtime`, `fi-anthropic` | |
 
@@ -26,7 +26,7 @@ fi ─┬─ fi-anthropic ────────────┐
     └─ fi-runtime ─┬─ fi-store ─┴─ fi-core
                    ├─ fi-nu
                    ├─ fi-tools
-                   └─ fi-vcc
+                   └─ fi-compaction
 ```
 
 Rules:
@@ -256,7 +256,7 @@ pub struct Origin { pub provider: ProviderId, pub model: String }
 
 Later steps add three kinds: `Tools` (tools added or removed during a session), `System` (an instruction added during a session) and `Custom` (extension data the model never sees). Entries are stored under the name of their kind, so adding one needs no migration.
 
-`native` is the provider's own JSON, verbatim. `parts` is the same turn in neutral form, without reasoning. The provider produces both from one response and neither changes afterwards. Storing `parts` lets `recall`, `fi-vcc` and any other provider read a turn without the crate that produced it.
+`native` is the provider's own JSON, verbatim. `parts` is the same turn in neutral form, without reasoning. The provider produces both from one response and neither changes afterwards. Storing `parts` lets `recall`, `fi-compaction` and any other provider read a turn without the crate that produced it.
 
 ```sql
 create table session (
@@ -378,7 +378,7 @@ Both replace everything before them. fi keeps no tail of old turns, so no thinki
 
 ### The view
 
-`fi-vcc` is one function. It knows nothing about SQLite, providers or `recall`:
+`fi-compaction` has one module per algorithm, each with one function of the same signature. `vcc.rs` is the only one for now. Another one adds a module and a value of `compaction.method`; `fi-runtime` chooses by `match`, without a trait. The crate knows nothing about SQLite, providers or `recall`:
 
 ```rust
 pub struct Item<'a> { pub id: i64, pub kind: Kind<'a> }
@@ -621,7 +621,7 @@ Each step is done when its check passes. API tests use the SDK's mock client. A 
 5. **`fi login`.** `hyper` serves the callback; it is already in the tree. Checks: a session started with an API key continues with a login, and back; on the mock client, the headers, betas, `system` blocks and tool names equal those pi sends for the same conversation, and each beta appears once; both login methods work; a live request works with a subscription token; two fi processes started with an expired token both succeed; `auth.json` has mode 0600.
 6. **`fi-tools` and `AGENTS.md`.** fi puts the project's `AGENTS.md` in the system prompt. Checks: the prompt is stored once and stays the same after the file changes; `read` on a PDF lets the model quote it; `edit` rejects zero, multiple and overlapping matches and leaves the file untouched; a 1 MB output is cut and its full copy is readable. From here, fi is used to build fi.
 7. **Continue, branch, delete.** Checks: `kill -9` during a tool call, then `-c`, gives a request the API accepts; a second process on a busy session fails and changes nothing; `fi -c` alone continues after `max_turns`; `fi rm` leaves no row and no file; replayed requests are byte-identical up to the new entry.
-8. **`fi-vcc` and `recall`.** Checks: `view` runs over every local pi session, stays within its limit, and its size is recorded in THINKING.md; `just gungraun` reports the cost of `view` and of building the context; live, a session compacted between tool calls finishes its task; compacting twice gives the same text as compacting once at the later point; a prompt sent after the cache has expired compacts from `idle_limit`; `recall` finds a tool output that the view dropped.
+8. **`fi-compaction` and `recall`.** Checks: `view` runs over every local pi session, stays within its limit, and its size is recorded in THINKING.md; `just gungraun` reports the cost of `view` and of building the context; live, a session compacted between tool calls finishes its task; compacting twice gives the same text as compacting once at the later point; a prompt sent after the cache has expired compacts from `idle_limit`; `recall` finds a tool output that the view dropped.
 9. **Skills.** Their names, descriptions and paths go in the system prompt; the model opens the file with `read`. Check: the model opens a skill when a task matches its description.
 
 **Pause here.** Use fi for real work, then run the same ten tasks with fi and with pi, on the same model and effort. Compare success, cost, time and the rate of Nushell errors, and record them in THINKING.md. If fi makes more Nushell errors than pi, extend the guide. Then decide which of the next steps are still wanted.
