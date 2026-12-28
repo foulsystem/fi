@@ -39,7 +39,7 @@ deny *checks="licenses bans sources":
 live:
     FI_DATA="${XDG_DATA_HOME:-$HOME/.local/share}/fi" cargo test -q --workspace --locked --message-format=short -- --ignored
 
-# Build the static release binary in Alpine, which needs Docker. `target` must have the architecture of the host.
+# Build the static release binary in Alpine, which needs Docker, and link it with mold. `target` must have the architecture of the host.
 musl target:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -53,14 +53,17 @@ musl target:
         -v "fi-musl-{{ arch() }}:/target" \
         -e CARGO_TARGET_DIR=/target \
         -e CARGO_BUILD_TARGET="{{ target }}" \
+        -e RUSTFLAGS="-C link-arg=-fuse-ld=mold" \
         -e RUSTUP_TOOLCHAIN="{{ toolchain }}" \
         "rust:{{ toolchain }}-alpine" sh -euc '
-            apk add -q --no-cache musl-dev gcc g++ make file binutils
+            apk add -q --no-cache musl-dev gcc g++ make file binutils mold
             cargo build --release --locked -p fi
             bin=$CARGO_TARGET_DIR/$CARGO_BUILD_TARGET/release/fi
             file "$bin"
             file "$bin" | grep -qE "static-pie linked|statically linked"
             dynamic=$(readelf -d "$bin")
             case $dynamic in *NEEDED*) echo "musl: the binary needs a shared library" >&2; exit 1 ;; esac
+            readelf -p .comment "$bin" | grep -q mold || { echo "musl: not linked with mold" >&2; exit 1; }
+            strings "$bin" | grep -q mimalloc || { echo "musl: no mimalloc in the binary" >&2; exit 1; }
             "$bin" --help
         '
