@@ -153,7 +153,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             model: DEFAULT_MODEL.to_owned(),
-            effort: Effort::High,
+            effort: Effort::Medium,
             max_turns: NonZeroU32::MIN.saturating_add(199),
             trust: Vec::new(),
             compaction: Compaction::default(),
@@ -236,7 +236,7 @@ mod tests {
     fn no_file_and_an_empty_one_give_the_defaults() {
         let defaults = Config {
             model: fi_anthropic::DEFAULT_MODEL.to_owned(),
-            effort: Effort::High,
+            effort: Effort::Medium,
             max_turns: 200.try_into().unwrap(),
             trust: Vec::new(),
             compaction: Compaction {

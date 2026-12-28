@@ -750,7 +750,7 @@ Asked by you on 2026-12-28. The repository of Claude Code (`83819c4`) holds its 
 
 The SDK is the one fi uses, 0.5.0, the latest. A stream that sends nothing for 5 minutes fails, by its documentation. A refusal comes with a category and an explanation, which fi does not show yet.
 
-**Effort.** Anthropic recommends starting with `medium` on Opus 5.6, which is also the default of the API and of Claude Code. fi asks for `high`.
+**Effort.** Anthropic recommends starting with `medium` on Opus 5.6, which is also the default of the API and of Claude Code. fi asked for `high` and now asks for `medium`, as you decided. The comparison checks that the quality holds.
 
 **[core-foundation](https://github.com/servo/core-foundation-rs):** no use. It is already in the macOS binary, because the TLS library reads the system's certificates through it. fi has no macOS code of its own.
 
