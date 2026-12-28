@@ -736,6 +736,24 @@ So pull requests run the last one (`just musl-check`): the job only checks that 
 
 If all you want is a prompt with history, `reedline` is already compiled in as part of `nu-command`.
 
+## Claude Code and its SDK
+
+Asked by you on 2026-12-28. The repository of Claude Code (`83819c4`) holds its built-in plugins and its changelog, not the program, and its licence does not allow copying. Its changelog lists bugs that fi could share:
+
+| Bug of Claude Code | fi |
+|---|---|
+| SIGTERM left the running command alive (2.1.212) | the same, also when the terminal closed: fixed |
+| After a compaction, the model went on with its old task and not with the new prompt (2.1.347) | not seen, but the header could be read that way: reworded |
+| Idle compaction repeated after every pause and freed almost nothing (2.1.353) | possible only with an `idle_limit` close to the size of the view, about 50,000 tokens. Costs no model call |
+| Skills with Windows line endings lost their header (2.1.333) | in the tests of step 9 |
+| A session killed in the middle of a call ran it again | the call gets `interrupted, outcome unknown` |
+
+The SDK is the one fi uses, 0.5.0, the latest. A stream that sends nothing for 5 minutes fails, by its documentation. A refusal comes with a category and an explanation, which fi does not show yet.
+
+**Effort.** Anthropic recommends starting with `medium` on Opus 5.6, which is also the default of the API and of Claude Code. fi asks for `high`.
+
+**[core-foundation](https://github.com/servo/core-foundation-rs):** no use. It is already in the macOS binary, because the TLS library reads the system's certificates through it. fi has no macOS code of its own.
+
 ## Dropped from the earlier notes
 
 | Idea | Why not now |
