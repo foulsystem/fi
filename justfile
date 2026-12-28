@@ -76,8 +76,9 @@ live:
     FI_DATA="${XDG_DATA_HOME:-$HOME/.local/share}/fi" cargo tests --run-ignored only
 
 # Build the static release binary in Alpine, which needs Docker, and link it with mold. `target` must have the architecture of the host.
-# rustc runs on mimalloc: musl's own allocator makes it a third slower.
-musl target profile="release":
+# rustc runs on mimalloc: musl's own allocator makes it a third slower. sccache is for CI, which keeps only the directory
+# that SCCACHE_DIR names.
+musl target:
     #!/usr/bin/env bash
     set -euo pipefail
     if [[ "{{ target }}" != "{{ arch() }}-unknown-linux-musl" ]]; then
@@ -88,14 +89,17 @@ musl target profile="release":
         -v "$(pwd):/src:ro" -w /src \
         -v fi-registry:/usr/local/cargo/registry \
         -v "fi-musl-{{ arch() }}:/target" \
+        -v "${SCCACHE_DIR:-fi-sccache-{{ arch() }}}:/sccache" \
+        -e SCCACHE_DIR=/sccache -e SCCACHE_CACHE_SIZE=700M -e RUSTC_WRAPPER=sccache \
         -e CARGO_TARGET_DIR=/target \
         -e CARGO_BUILD_TARGET="{{ target }}" \
-        -e PROFILE="{{ profile }}" \
         -e RUSTUP_TOOLCHAIN="{{ toolchain }}" \
         "rust:{{ toolchain }}-alpine" sh -euc '
-            apk add -q --no-cache musl-dev gcc g++ make file binutils mold mimalloc2
-            LD_PRELOAD=/usr/lib/libmimalloc.so.2 cargo build --profile "$PROFILE" --locked -p fi
-            bin=$CARGO_TARGET_DIR/$CARGO_BUILD_TARGET/$PROFILE/fi
+            apk add -q --no-cache musl-dev gcc g++ make file binutils mold mimalloc2 sccache
+            LD_PRELOAD=/usr/lib/libmimalloc.so.2 cargo build --release --locked -p fi
+            sccache --show-stats
+            sccache --stop-server >/dev/null
+            bin=$CARGO_TARGET_DIR/$CARGO_BUILD_TARGET/release/fi
             file "$bin"
             file "$bin" | grep -qE "static-pie linked|statically linked"
             dynamic=$(readelf -d "$bin")
@@ -104,9 +108,6 @@ musl target profile="release":
             strings "$bin" | grep -q mimalloc || { echo "musl: no mimalloc in the binary" >&2; exit 1; }
             "$bin" --help
         '
-
-# The checks of `musl` on a binary built without optimisation, which takes a third of the time. For pull requests.
-musl-check target: (musl target "musl-check")
 
 # Fail unless each dependency is audited, trusted or exempted in supply-chain/. The second run explains a failure.
 vet:
