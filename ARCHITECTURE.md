@@ -141,7 +141,6 @@ After a change of `Cargo.lock`, `just vet-exempt` records the crates that nobody
 model = "claude-opus-5-6"
 effort = "medium"
 max_turns = 200              # per prompt; `fi -c` continues
-trust = []                   # directories whose projects may add to the prompt or replace it
 
 [web]
 model = "claude-haiku-5-5"   # runs web_search and web_fetch
@@ -166,11 +165,25 @@ level = "info"
 
 An unknown key is an error that names it, so a typo cannot pass silently. A key exists from the step that uses it: until then it is unknown too. MCP servers have their own file, [`mcp.toml`](#mcp), and so does each extension: `extensions/<name>.toml`, where `enabled = false` turns it off.
 
-**Trust.** From a project, fi takes `AGENTS.md` or `CLAUDE.md`, skills and `.fi/SYSTEM.md`, and only under a directory listed in `trust`, such as `"~/src/github.com/spnngl"`. From any other project it takes nothing. The user's own files need no trust.
+**Trust.** From a project, fi takes `AGENTS.md` or `CLAUDE.md`, skills and `.fi/SYSTEM.md`, and only if the user trusts it. From any other project it takes nothing. The user's own files need no trust.
 
-An entry is absolute or starts with `~/`, and covers everything below it. It may hold wildcards: `*` and `?` within one name, `**` for any number of directories, `{a,b}` and `[ab]`; `\` makes the next one plain. Both sides are compared as real paths, so a link cannot get around the list. Entries are not regular expressions: `.` is in most paths, and a missing `^` would trust more than was meant.
+The decisions are in `~/.config/fi/trust.json`, in the format of pi's file, which can be copied as it is:
 
-fi does not ask: when it leaves files out, it says so on stderr, once, with the line to add. It never reads `config.toml`, `mcp.toml` or extensions from a project, trusted or not, because they could start commands or change where requests go. Text can still mislead the model, and only isolation protects from that.
+```json
+{
+  "~/src/github.com/spnngl": true,
+  "~/src/github.com/spnngl/untrusted-fork": false,
+  "~/worktrees/*/fi": true
+}
+```
+
+- An entry covers everything below it, and the nearest one wins. At the same directory, a plain path wins over wildcards, and `false` over `true`.
+- An entry is absolute or starts with `~/`. It may hold wildcards: `*` and `?` within one name, `**` for any number of directories, `{a,b}` and `[ab]`; `\` makes the next one plain. Entries are not regular expressions: `.` is in most paths, and a missing `^` would trust more than was meant.
+- Real paths are compared, so a link cannot get around the file.
+
+When a new session starts in a project that has something to take and no decision, fi asks: always, always for the parent directory too, this time, or never. All but "this time" are saved. Without a terminal it does not ask: it takes nothing, and says on stderr what it left out. After a `false`, it says nothing.
+
+fi never reads `config.toml`, `mcp.toml`, `trust.json` or extensions from a project, trusted or not, because they could start commands or change where requests go. Text can still mislead the model, and only isolation protects from that.
 
 ### System prompt
 
@@ -200,7 +213,7 @@ The places, in order:
 
 | Path | Holds |
 |---|---|
-| `~/.config/fi/` | `config.toml`, `mcp.toml`, `SYSTEM.md`, `AGENTS.md`, `skills/`, and `extensions/<name>.toml` |
+| `~/.config/fi/` | `config.toml`, `trust.json`, `mcp.toml`, `SYSTEM.md`, `AGENTS.md`, `skills/`, and `extensions/<name>.toml` |
 | `~/.local/share/fi/` | `fi.db`, `auth.json`, MCP tokens |
 | `~/.local/share/fi/sessions/<id>/` | `lock`, one file per tool call with its full output, and `session.jsonl` in that format |
 | `~/.local/state/fi/log/` | logs |
@@ -798,7 +811,7 @@ Each step is done when its check passes. API tests use the SDK's mock client. A 
 6. **`fi-tools`, `fi-extension`, `AGENTS.md` and retries.** The [system prompt](#system-prompt) gets the instructions, and fi's own prompt a line asking for independent calls in one response. Checks: the prompt is stored once and stays the same after the file changes; `read` on a PDF lets the model quote it; `edit` rejects zero, multiple and overlapping matches and leaves the file untouched; a 1 MB output is cut and its full copy is readable; on the mock client, a call whose input is not valid JSON gets an error result and the session continues; a reply cut in the middle is asked for again and stored once.
 7. **Continue, branch, delete, then the lines already shown**, in two pull requests. Checks of the first: `kill -9` during a tool call, then `-c`, gives a request the API accepts; a second process on a busy session fails and changes nothing; `fi -c` alone continues after `max_turns`; after `cd` in one process, the first `nu` result of the next one says that the shell is new; `fi rm` leaves nothing in the store and no file; replayed requests are byte-identical up to the new entry. From here, fi is used to build fi. Checks of the second: reading a file again after a change returns only the changed lines; the state computed from the entries equals the live one, also in a continued session; a file changed between two prompts is named in the note stored with the second one; `write` on a file changed by a command is refused; with `read.skip_shown = false`, every `read` is whole.
 8. **`fi-compaction` and `recall`.** Checks: `view` runs over every local pi session, stays within its limit, and its size is recorded in THINKING.md; `just gungraun` reports the cost of `view` and of building the context; live, a session compacted between tool calls finishes its task; compacting twice gives the same text as compacting once at the later point; a prompt sent after the cache has expired compacts from `idle_limit`; `recall` finds a tool output that the view dropped.
-9. **Skills.** Their names, descriptions and paths go in the system prompt; the model opens the file with `read`. `trust` covers all that comes from a project, and takes wildcards. Check: the model opens a skill when a task matches its description.
+9. **Skills.** Their names, descriptions and paths go in the system prompt; the model opens the file with `read`. `trust.json` replaces `trust` in `config.toml`, covers all that comes from a project, and fi asks when it has no answer. Checks: pi's `trust.json` works as it is; the model opens a skill when a task matches its description.
 
 **Pause here.** Use fi for real work, then run the same ten tasks with fi and with pi, on the same model and effort. Fix what counts as a success before the first run, alternate fi and pi on the same day, and check that the instructions were followed, not only that the task succeeded. Compare success, cost, time and the rate of Nushell errors, and record them in THINKING.md. So few tasks only show large differences. If fi makes more Nushell errors than pi, extend the guide. Run fi again with effort `high`, with `compaction.limit = 100000` and with `read.skip_shown = false`, and compare the cost of a completed task, not of a request. Then decide which of the next steps are still wanted.
 
