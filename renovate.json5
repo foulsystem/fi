@@ -5,7 +5,7 @@
     "extends": ["github>foulsystem/.github:renovate.default.json5"],
     "packageRules": [
         {
-            "description": "Every crate in one pull request a week: the nu-* crates and rusqlite only build together.",
+            "description": "Every crate in one pull request a week: the nu-* crates, libsqlite3-sys and diesel only build together.",
             "matchManagers": ["cargo"],
             "groupName": "crates",
             "schedule": ["before 6am on monday"],

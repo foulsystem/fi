@@ -34,7 +34,8 @@ nu-protocol = { version = "=0.118.0", default-features = false, features = ["os"
 nuon = "=0.118.0"
 mimalloc = "0.1.52"
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }
-rusqlite = { version = "0.43.0", features = ["bundled"] }
+diesel = { version = "2.4.1", default-features = false, features = ["returning_clauses_for_sqlite_3_35", "sqlite"] }
+libsqlite3-sys = { version = "0.40.0", features = ["bundled"] }
 rustix = { version = "1", default-features = false, features = ["process", "std"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["raw_value"] }

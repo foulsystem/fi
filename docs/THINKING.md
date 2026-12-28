@@ -429,6 +429,16 @@ The guide asks for a new index each time, and fi starts none itself, for three r
 
 `idx search` stops at 50 matches unless told otherwise, and does not say so: hence `--limit`.
 
+## Diesel
+
+You asked on 2026-12-28 for Diesel instead of `rusqlite`, because the store will also support PostgreSQL. For SQLite alone it would not pay: 11 more crates for about 15 short queries. With two databases, the queries are written once and checked against the schema when compiling.
+
+- **Same database.** The schema and `user_version` did not change, and each version opens what the other wrote. Diesel's own migrations are not used: existing databases do not have its table.
+- **Same speed**, for 600 entries of 7 kB: about 80 µs for an append and 12.5 ms to read the context, with both.
+- **Still SQL:** the recursive query of the context, which Diesel's query builder cannot write, `vacuum` and the pragmas.
+- **PostgreSQL was tried** on a small program built for musl, against PostgreSQL 18: the recursive query is the same text for both and gives the same rows, and the binary stays static. Diesel reaches PostgreSQL through `libpq`, which brings its C code and OpenSSL's, both compiled in with `pq-sys/bundled` and `openssl-sys/vendored`. `diesel-async` would avoid them, but the store would have to become async.
+- **To decide then:** what replaces the lock file, the saved outputs and `fi rm`'s `VACUUM` when sessions are on a server, and whether PostgreSQL is a build option, so that others do not carry OpenSSL.
+
 ## Deleting a session
 
 Measured on 2026-12-28 on a database of 490 MB, 200 sessions of 600 entries: deleting one session takes 63 s with foreign keys on, and 0.4 s with them off. `entry.parent` has no index, so SQLite looks for children in the whole table for each deleted entry. An index would cost space and time on every append, for something done rarely. The deletion removes every entry of the session, and an entry never has a parent in another session, so nothing is left dangling: `pragma foreign_key_check` finds nothing.

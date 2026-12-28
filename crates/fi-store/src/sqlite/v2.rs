@@ -1,20 +1,24 @@
 //! A session has a UUID.
 
-use rusqlite::{Connection, params};
+use diesel::{
+    QueryResult, RunQueryDsl as _, SqliteConnection,
+    connection::SimpleConnection as _,
+    dsl::sql,
+    sql_query,
+    sql_types::{BigInt, Text},
+};
 use uuid::Uuid;
 
-pub(super) fn upgrade(connection: &Connection) -> Result<(), rusqlite::Error> {
+pub(super) fn upgrade(connection: &mut SqliteConnection) -> QueryResult<()> {
     // SQLite wants a default to add the column. The index refuses a second session that has it.
-    connection.execute_batch("alter table session add column uuid text not null default '';")?;
-    let sessions: Vec<i64> = connection
-        .prepare("select id from session")?
-        .query_map([], |row| row.get(0))?
-        .collect::<Result<_, _>>()?;
+    connection.batch_execute("alter table session add column uuid text not null default '';")?;
+    // Not `super::schema`, which follows the last version.
+    let sessions: Vec<i64> = sql::<BigInt>("select id from session").load(connection)?;
     for id in sessions {
-        connection.execute(
-            "update session set uuid = ?2 where id = ?1",
-            params![id, Uuid::new_v4().to_string()],
-        )?;
+        sql_query("update session set uuid = ? where id = ?")
+            .bind::<Text, _>(Uuid::new_v4().to_string())
+            .bind::<BigInt, _>(id)
+            .execute(connection)?;
     }
-    connection.execute_batch("create unique index session_uuid on session(uuid);")
+    connection.batch_execute("create unique index session_uuid on session(uuid);")
 }
