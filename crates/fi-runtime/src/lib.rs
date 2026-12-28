@@ -1,5 +1,6 @@
 //! A session: how it starts, and how a prompt is answered.
 
+mod extended;
 mod input;
 mod output;
 #[cfg(test)]
@@ -13,9 +14,11 @@ use fi_core::{
     Cancel, Content, Effort, Entry, Events, Journal, Limits, LoopError, Outcome, Preamble,
     Provider, ToolSpec, Tools,
 };
+use fi_extension::Extensions;
 use fi_store::{Format, Session, Store, StoreError};
 use tracing::{Instrument as _, field, info_span};
 
+pub use extended::Extended;
 pub use fi_nu::NuError;
 pub use system::{SystemError, Untrusted};
 pub use toolbox::{Toolbox, specs};
@@ -31,26 +34,39 @@ pub enum StartError {
     Store(#[from] StoreError),
 }
 
-/// Creates a session, stored in `format`: its system prompt, its tools, its effort as the first
-/// entry. `user` is the user's directory, and `trust` the directories whose projects may replace
-/// the prompt, all absolute. Also returns the `SYSTEM.md` left out of the prompt.
+/// What a new session is made of.
+#[derive(Debug, Clone, Copy)]
+pub struct NewSession<'a> {
+    /// How it is stored.
+    pub format: Format,
+    /// Its working directory, absolute.
+    pub cwd: &'a Path,
+    /// The directory of the user's own files, absolute.
+    pub user: &'a Path,
+    /// The directories whose projects may replace the system prompt, absolute.
+    pub trust: &'a [PathBuf],
+    /// Its tools.
+    pub specs: &'a [ToolSpec],
+    /// Its effort, stored as the first entry.
+    pub effort: Effort,
+}
+
+/// Creates a session and stores its system prompt, which goes through `extensions`. Also returns
+/// the `SYSTEM.md` left out of the prompt.
 ///
 /// # Errors
 ///
 /// When a file of the prompt cannot be read, or the session cannot be stored.
-pub fn start(
+pub async fn start(
     store: Store,
-    format: Format,
-    cwd: &Path,
-    user: &Path,
-    trust: &[PathBuf],
-    specs: &[ToolSpec],
-    effort: Effort,
+    new: NewSession<'_>,
+    extensions: &Extensions,
 ) -> Result<(Session, Option<Untrusted>), StartError> {
     // Before the session, so that a file that cannot be read leaves none.
-    let (system, untrusted) = system::prompt(cwd, user, trust)?;
-    let mut session = store.create(format, cwd, &system, specs)?;
-    session.append(&Entry::Effort(effort))?;
+    let (system, untrusted) = system::prompt(new.cwd, new.user, new.trust)?;
+    let system = extensions.system(system).await;
+    let mut session = store.create(new.format, new.cwd, &system, new.specs)?;
+    session.append(&Entry::Effort(new.effort))?;
     Ok((session, untrusted))
 }
 
@@ -59,9 +75,9 @@ pub fn start(
 /// # Errors
 ///
 /// When the provider or the store fails. What was stored before stays valid.
-pub async fn prompt<P: Provider, T: Tools>(
+pub async fn prompt<P: Provider, T: Tools + Sync>(
     provider: &P,
-    tools: &T,
+    tools: &Extended<'_, T>,
     session: &mut Session,
     text: String,
     limits: &mut Limits,
@@ -70,6 +86,12 @@ pub async fn prompt<P: Provider, T: Tools>(
 ) -> Result<Outcome, LoopError<P::Error, StoreError>> {
     let span = info_span!("prompt", session = session.id(), outcome = field::Empty);
     let answer = async {
+        let text = tokio::select! {
+            biased;
+            // The loop stops at once.
+            () = toolbox::cancelled(cancel) => text.clone(),
+            changed = tools.extensions.input(text.clone()) => changed,
+        };
         session
             .append(&Entry::User(vec![Content::Text(text)]))
             .map_err(LoopError::Journal)?;
@@ -89,6 +111,7 @@ pub async fn prompt<P: Provider, T: Tools>(
         // Never the text of an error: the API may quote the request in it.
         Err(_) => span.record("outcome", "Failed"),
     };
+    tools.extensions.end(ended.as_ref().ok().copied()).await;
     ended
 }
 
@@ -97,14 +120,15 @@ mod tests {
     use std::{convert::Infallible, fs, future, process};
 
     use fi_core::{
-        Call, Cancel, Effort, Entry, Events, Journal, Limits, Outcome, Part, Provider, ProviderId,
-        Request, Stop, ToolOutput, ToolSpec, Tools, Turn, Usage,
+        Call, Cancel, Content, Effort, Entry, Events, Journal, Limits, Outcome, Part, Provider,
+        ProviderId, Request, Stop, ToolOutput, ToolSpec, Tools, Turn, Usage,
     };
+    use fi_extension::{Extension, Extensions, hook};
     use fi_store::{Format, Store};
     use serde_json::value::RawValue;
     use tokio::sync::{mpsc, watch};
 
-    use super::{prompt, start};
+    use super::{Extended, NewSession, prompt, start};
 
     /// Answers once, without a call.
     struct Hello;
@@ -151,8 +175,25 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("fi-runtime-{}", process::id()));
         let store = Store::open(&dir).unwrap();
         let user = dir.join("user");
-        let (mut session, _) =
-            start(store, Format::Sqlite, &dir, &user, &[], &[], Effort::High).unwrap();
+        let new = NewSession {
+            format: Format::Sqlite,
+            cwd: &dir,
+            user: &user,
+            trust: &[],
+            specs: &[],
+            effort: Effort::High,
+        };
+        let (ends, mut ended) = mpsc::unbounded_channel();
+        let extensions = Extensions(vec![Extension {
+            system: hook(|system: String| async { system + " (extended)" }),
+            input: hook(|text: String| async { text + " there" }),
+            end: hook(move |outcome| {
+                ends.send(outcome).unwrap();
+                future::ready(())
+            }),
+            ..Extension::default()
+        }]);
+        let (mut session, _) = start(store, new, &extensions).await.unwrap();
         let (events, _shown) = mpsc::unbounded_channel();
         let (_cancel, cancelled) = watch::channel(false);
         let mut limits = Limits {
@@ -161,7 +202,10 @@ mod tests {
         };
         let outcome = prompt(
             &Hello,
-            &NoTools,
+            &Extended {
+                tools: &NoTools,
+                extensions: &extensions,
+            },
             &mut session,
             "hi".to_owned(),
             &mut limits,
@@ -171,15 +215,18 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(outcome, Outcome::Done);
-        assert!(matches!(
-            session.context().unwrap()[..],
-            [
-                Entry::Effort(Effort::High),
-                Entry::User(_),
-                Entry::Assistant { .. }
-            ]
-        ));
-        let directory = format!("Working directory: {}", dir.display());
+        assert_eq!(ended.recv().await, Some(Some(Outcome::Done)));
+        let entries = session.context().unwrap();
+        let [
+            Entry::Effort(Effort::High),
+            Entry::User(ref sent),
+            Entry::Assistant { .. },
+        ] = entries[..]
+        else {
+            panic!("unexpected entries: {entries:?}");
+        };
+        assert_eq!(*sent, [Content::Text("hi there".to_owned())]);
+        let directory = format!("Working directory: {} (extended)", dir.display());
         assert!(session.preamble().system.ends_with(&directory));
         fs::remove_dir_all(&dir).unwrap();
     }

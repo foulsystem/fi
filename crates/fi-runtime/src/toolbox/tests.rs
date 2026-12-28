@@ -7,7 +7,7 @@ use std::{
     os::unix::fs::PermissionsExt as _,
     path::PathBuf,
     process::{self, Command},
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -15,6 +15,7 @@ use fi_core::{
     Call, CallId, Cancel, Content, Effort, Entry, Events, Journal, Limits, Outcome, Part, Provider,
     ProviderId, Request, Stop, ToolResult, Tools, Turn, Usage,
 };
+use fi_extension::{Extension, Extensions, hook};
 use fi_store::{Format, Store};
 use serde_json::{Value, json, value::RawValue};
 use tokio::{
@@ -23,27 +24,10 @@ use tokio::{
 };
 
 use super::{Toolbox, overflows};
+use crate::{Extended, NewSession};
 
-/// Where the tools of these tests look for programs: not where rtk is installed.
+/// Where the tools of these tests look for programs.
 const PATH: &str = "/usr/bin:/bin";
-
-/// A `rtk` that answers `rewrite` as a test needs, notes what it was asked in `asked`, and says
-/// so when it runs a command.
-const RTK: &str = r#"#!/bin/sh
-if [ "$1" != rewrite ]; then
-    echo "ran by rtk: $*"
-    exit 0
-fi
-echo "$3" >> "${0%/*}/asked"
-case "$3" in
-    'echo asked') printf 'rtk %s' "$3"; exit 3 ;;
-    'echo allowed') printf 'rtk %s' "$3"; exit 0 ;;
-    'echo other') printf 'rtk ls'; exit 0 ;;
-    'echo refused') printf 'rtk %s' "$3"; exit 1 ;;
-    'echo slow') exec sleep 10 ;;
-esac
-exit 1
-"#;
 
 /// A directory with a working directory and a session directory, removed when dropped.
 struct Scratch(PathBuf);
@@ -57,31 +41,16 @@ impl Scratch {
         Self(path)
     }
 
-    /// Puts the fake `rtk` in `bin`, and gives the `PATH` that finds it.
-    fn rtk(&self) -> String {
-        let bin = self.0.join("bin");
-        fs::create_dir_all(&bin).unwrap();
-        fs::write(self.0.join("rtk.sh"), RTK).unwrap();
-        // Another process writes the program: a test that forks while it is open for writing
-        // here would make running it fail.
-        let installed = Command::new("install")
-            .args(["-m", "755"])
-            .arg(self.0.join("rtk.sh"))
-            .arg(bin.join("rtk"))
-            .status()
-            .unwrap();
-        assert!(installed.success());
-        self.path_with_rtk()
+    /// A toolbox without extensions.
+    fn tools(&self) -> Toolbox {
+        self.extended(Extension::default())
     }
 
-    fn path_with_rtk(&self) -> String {
-        format!("{}:{PATH}", self.0.join("bin").display())
-    }
-
-    /// A toolbox whose commands find programs in `path`.
-    fn tools(&self, path: &str) -> Toolbox {
-        let env = [("PATH".to_owned(), path.to_owned())];
-        Toolbox::new(&self.0.join("session"), &self.0.join("cwd"), env, true).unwrap()
+    fn extended(&self, extension: Extension) -> Toolbox {
+        let env = [("PATH".to_owned(), PATH.to_owned())];
+        let extensions = Arc::new(Extensions(vec![extension]));
+        let session = self.0.join("session");
+        Toolbox::new(&session, &self.0.join("cwd"), env, extensions).unwrap()
     }
 }
 
@@ -163,21 +132,21 @@ async fn a_prompt_runs_nu_and_keeps_its_variables() {
     let specs = crate::specs().unwrap();
     let store = Store::open(&scratch.0.join("data")).unwrap();
     let user = scratch.0.join("user");
-    let (mut session, _) = crate::start(
-        store,
-        Format::Sqlite,
-        &cwd,
-        &user,
-        &[],
-        &specs,
-        Effort::High,
-    )
-    .unwrap();
+    let new = NewSession {
+        format: Format::Sqlite,
+        cwd: &cwd,
+        user: &user,
+        trust: &[],
+        specs: &specs,
+        effort: Effort::High,
+    };
+    let extensions = Arc::new(Extensions::default());
+    let (mut session, _) = crate::start(store, new, &extensions).await.unwrap();
     let tools = Toolbox::new(
         session.directory(),
         &cwd,
         [("PATH".to_owned(), PATH.to_owned())],
-        true,
+        Arc::clone(&extensions),
     )
     .unwrap();
     let names: Vec<&str> = tools
@@ -210,7 +179,10 @@ async fn a_prompt_runs_nu_and_keeps_its_variables() {
     };
     let outcome = crate::prompt(
         &provider,
-        &tools,
+        &Extended {
+            tools: &tools,
+            extensions: &extensions,
+        },
         &mut session,
         "hi".to_owned(),
         &mut limits,
@@ -252,11 +224,7 @@ async fn a_prompt_runs_nu_and_keeps_its_variables() {
 #[tokio::test]
 async fn a_failed_command_says_what_it_printed_and_its_code() {
     let scratch = Scratch::new("exit");
-    let (failed, text) = nu(
-        &scratch.tools(PATH),
-        "^sh -c 'echo out; echo err >&2; exit 3'",
-    )
-    .await;
+    let (failed, text) = nu(&scratch.tools(), "^sh -c 'echo out; echo err >&2; exit 3'").await;
     assert!(failed);
     assert!(text.starts_with("out\nerr\n"), "{text}");
     assert!(text.contains("exited with code 3"), "{text}");
@@ -265,7 +233,7 @@ async fn a_failed_command_says_what_it_printed_and_its_code() {
 #[tokio::test]
 async fn a_cancel_stops_the_command_and_its_processes() {
     let scratch = Scratch::new("cancel");
-    let tools = scratch.tools(PATH);
+    let tools = scratch.tools();
     let (sender, cancel) = watch::channel(false);
     let input = r#"{"command":"^sh -c 'sleep 60.721 & sleep 60.721'"}"#;
     let start = Instant::now();
@@ -287,7 +255,7 @@ async fn a_command_stops_at_its_timeout() {
     let (_sender, cancel) = watch::channel(false);
     let input = r#"{"command":"^sleep 60","timeout_secs":1}"#;
     let start = Instant::now();
-    let (failed, text) = answer(&scratch.tools(PATH), &call("c", "nu", input), &cancel).await;
+    let (failed, text) = answer(&scratch.tools(), &call("c", "nu", input), &cancel).await;
     assert!(start.elapsed() < Duration::from_secs(3));
     assert!(failed);
     assert!(text.ends_with("\ntimed out after 1 s"), "{text}");
@@ -298,7 +266,7 @@ async fn the_reason_of_a_stop_shows_after_a_long_output() {
     let scratch = Scratch::new("long");
     let (_sender, cancel) = watch::channel(false);
     let input = r#"{"command":"^sh -c 'seq 1 10000; sleep 60'","timeout_secs":1}"#;
-    let (_, text) = answer(&scratch.tools(PATH), &call("c", "nu", input), &cancel).await;
+    let (_, text) = answer(&scratch.tools(), &call("c", "nu", input), &cancel).await;
     assert!(text.starts_with("1\n2\n"), "{text}");
     assert!(text.contains(" bytes left out, all of it is in "), "{text}");
     assert!(text.contains("\n10000\n"), "{text}");
@@ -310,14 +278,14 @@ async fn the_reason_of_a_stop_has_its_own_line() {
     let scratch = Scratch::new("silent");
     let (_sender, cancel) = watch::channel(false);
     let input = r#"{"command":"try { ^sleep 60 }","timeout_secs":1}"#;
-    let (_, text) = answer(&scratch.tools(PATH), &call("c", "nu", input), &cancel).await;
+    let (_, text) = answer(&scratch.tools(), &call("c", "nu", input), &cancel).await;
     assert_eq!(text, "(no output)\ntimed out after 1 s");
 }
 
 #[tokio::test]
 async fn a_missing_session_directory_is_an_error() {
     let scratch = Scratch::new("missing");
-    let tools = scratch.tools(PATH);
+    let tools = scratch.tools();
     fs::remove_dir(scratch.0.join("session")).unwrap();
     let (failed, text) = nu(&tools, "1").await;
     assert!(failed);
@@ -338,7 +306,7 @@ async fn more_than_1_gib_of_output_stops() {
 #[tokio::test]
 async fn a_wrong_call_says_what_is_wrong() {
     let scratch = Scratch::new("wrong");
-    let tools = scratch.tools(PATH);
+    let tools = scratch.tools();
     let (_sender, cancel) = watch::channel(false);
     for (name, input, said) in [
         ("nu", "{}", "`command`"),
@@ -397,7 +365,7 @@ async fn a_wrong_call_says_what_is_wrong() {
 #[tokio::test]
 async fn each_call_saves_its_output_in_its_own_file() {
     let scratch = Scratch::new("files");
-    let tools = scratch.tools(PATH);
+    let tools = scratch.tools();
     nu(&tools, "'first'").await;
     nu(&tools, "'second'").await;
     for (file, written) in [("1.txt", "first\n"), ("2.txt", "second\n")] {
@@ -409,86 +377,49 @@ async fn each_call_saves_its_output_in_its_own_file() {
 }
 
 #[tokio::test]
-async fn rtk_takes_the_commands_it_answers_for() {
-    let scratch = Scratch::new("rtk");
-    let tools = scratch.tools(&scratch.rtk());
-    for (command, printed) in [
-        ("^echo asked", "ran by rtk: echo asked\n"),
-        ("^echo allowed", "ran by rtk: echo allowed\n"),
-        ("^echo other", "other\n"),
-        ("^echo refused", "refused\n"),
-        (
-            "^echo asked; ^echo other; ^echo allowed",
-            "ran by rtk: echo asked\nother\nran by rtk: echo allowed\n",
-        ),
-    ] {
-        assert_eq!(nu(&tools, command).await, (false, printed.to_owned()));
-    }
-}
-
-#[tokio::test]
-async fn a_command_runs_as_written_when_rtk_does_not_answer() {
-    let scratch = Scratch::new("slow-rtk");
-    let tools = scratch.tools(&scratch.rtk());
-    let start = Instant::now();
-    assert_eq!(nu(&tools, "^echo slow").await, (false, "slow\n".to_owned()));
-    assert!(start.elapsed() >= Duration::from_secs(2));
-    assert!(start.elapsed() < Duration::from_secs(4));
-}
-
-#[tokio::test]
-async fn a_cancel_stops_the_wait_for_rtk() {
-    let scratch = Scratch::new("cancel-rtk");
-    let tools = scratch.tools(&scratch.rtk());
-    let (sender, cancel) = watch::channel(false);
-    let slow = call("c", "nu", r#"{"command":"^echo slow"}"#);
-    let start = Instant::now();
-    let (answered, ()) = tokio::join!(answer(&tools, &slow, &cancel), async {
-        time::sleep(Duration::from_millis(300)).await;
-        sender.send_replace(true);
+async fn an_extension_changes_external_commands_and_sees_no_other() {
+    let scratch = Scratch::new("command");
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let log = Arc::clone(&seen);
+    let tools = scratch.extended(Extension {
+        command: hook(move |command: String| {
+            log.lock().unwrap().push(command.clone());
+            // Nushell has its own `ls`, which knows no `-1`.
+            future::ready(if command == "echo a" {
+                "ls -1 /usr/bin/env".to_owned()
+            } else {
+                command
+            })
+        }),
+        ..Extension::default()
     });
-    assert!(start.elapsed() < Duration::from_millis(1500));
+    for command in ["ls", "find foo", "git log | lines"] {
+        nu(&tools, command).await;
+    }
+    assert!(seen.lock().unwrap().is_empty());
+    let printed = "/usr/bin/env\nb\n/usr/bin/env\n".to_owned();
+    let answered = nu(&tools, "^echo a; ^echo b; ^echo a").await;
+    assert_eq!(answered, (false, printed));
+    assert_eq!(seen.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn a_cancel_stops_the_wait_for_an_extension() {
+    let scratch = Scratch::new("cancel-command");
+    let tools = scratch.extended(Extension {
+        command: hook(|_: String| future::pending()),
+        ..Extension::default()
+    });
+    let (_sender, cancel) = watch::channel(true);
+    let call = call("c", "nu", r#"{"command":"^echo a"}"#);
+    let answered = answer(&tools, &call, &cancel).await;
     assert_eq!(answered, (true, "cancelled by user".to_owned()));
 }
 
 #[tokio::test]
-async fn rtk_is_not_asked_about_nushell_commands() {
-    let scratch = Scratch::new("builtins");
-    let tools = scratch.tools(&scratch.rtk());
-    for command in ["ls", "find foo", "git log | lines"] {
-        nu(&tools, command).await;
-    }
-    assert!(!scratch.0.join("bin/asked").exists());
-    nu(&tools, "^echo asked").await;
-    let asked = fs::read_to_string(scratch.0.join("bin/asked")).unwrap();
-    assert_eq!(asked, "echo asked\n");
-}
-
-#[tokio::test]
-async fn with_rtk_off_it_is_never_started() {
-    let scratch = Scratch::new("rtk-off");
-    let env = [("PATH".to_owned(), scratch.rtk())];
-    let (session, cwd) = (scratch.0.join("session"), scratch.0.join("cwd"));
-    let tools = Toolbox::new(&session, &cwd, env, false).unwrap();
-    let ran = nu(&tools, "^echo asked").await;
-    assert_eq!(ran, (false, "asked\n".to_owned()));
-    assert!(!scratch.0.join("bin/asked").exists());
-}
-
-#[tokio::test]
-async fn without_rtk_commands_run_and_it_is_not_looked_for_again() {
-    let scratch = Scratch::new("no-rtk");
-    let tools = scratch.tools(&scratch.path_with_rtk());
-    let ran = (false, "asked\n".to_owned());
-    assert_eq!(nu(&tools, "^echo asked").await, ran);
-    scratch.rtk();
-    assert_eq!(nu(&tools, "^echo asked").await, ran);
-}
-
-#[tokio::test]
 async fn the_file_tools_take_paths_from_the_directory_of_the_session() {
-    let scratch = Scratch::new("files");
-    let tools = scratch.tools(PATH);
+    let scratch = Scratch::new("file-tools");
+    let tools = scratch.tools();
     let cwd = scratch.0.join("cwd");
     // What `cd` did in `nu` does not move the other tools.
     assert!(!nu(&tools, "mkdir elsewhere; cd elsewhere").await.0);

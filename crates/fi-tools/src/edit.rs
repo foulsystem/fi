@@ -149,8 +149,9 @@ fn find(text: &str, number: usize, edit: &Edit) -> Result<Span, EditError> {
     let mut old = edit.old.clone();
     let mut new = edit.new.clone();
     let mut found = places(text, &old);
-    // A model writes `\n` for the line ends of a file that has `\r\n`.
-    if found.is_empty() && text.contains("\r\n") {
+    // A model writes `\n` for the line ends of a file that has `\r\n`. An `old` of one line is
+    // found all the same, and says nothing of the line ends in `new`.
+    if text.contains("\r\n") && (found.is_empty() || !old.contains('\n')) {
         old = crlf(&old);
         new = crlf(&new);
         found = places(text, &old);

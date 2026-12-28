@@ -1290,6 +1290,7 @@ dependencies = [
  "clap",
  "fi-anthropic",
  "fi-core",
+ "fi-extension",
  "fi-runtime",
  "fi-store",
  "metrics-util",
@@ -1345,7 +1346,8 @@ dependencies = [
 name = "fi-extension"
 version = "0.0.0"
 dependencies = [
- "proptest",
+ "fi-core",
+ "serde_json",
  "tokio",
 ]
 
