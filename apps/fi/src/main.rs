@@ -4,6 +4,7 @@
 mod config;
 mod login;
 mod screen;
+mod trust;
 
 use std::{
     env,
@@ -12,7 +13,7 @@ use std::{
     future,
     io::{self, IsTerminal as _},
     iter,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process,
     process::ExitCode,
     sync::Arc,
@@ -25,7 +26,7 @@ use fi_anthropic::{Anthropic, AnthropicError, Login, LoginError, Method};
 use fi_core::{Event, Journal as _, LoopError, Outcome};
 use fi_extension::{Extensions, rtk};
 use fi_runtime::{
-    Extended, Limits, NewSession, NuError, ResumeError, StartError, Toolbox, Untrusted,
+    Extended, LeftOut, Limits, NewSession, NuError, ResumeError, StartError, Toolbox, Trust,
 };
 use fi_store::{Session, Store, StoreError};
 use mimalloc::MiMalloc;
@@ -35,8 +36,9 @@ use tokio::{
 };
 
 use crate::{
-    config::{Config, ConfigError, Trusted},
+    config::{Config, ConfigError},
     screen::Screen,
+    trust::TrustFileError,
 };
 
 /// Faster than the system's on large tables and JSON, and much faster than musl's on threads.
@@ -115,6 +117,10 @@ enum FiError {
     Home(&'static str),
     #[error(transparent)]
     Config(#[from] ConfigError),
+    #[error(transparent)]
+    Trust(#[from] TrustFileError),
+    #[error("cannot ask whether to trust the project")]
+    Ask(#[source] io::Error),
     #[error("FI_LOG is not a log level")]
     Level(#[source] serde::de::value::Error),
     #[error(transparent)]
@@ -229,10 +235,14 @@ fn provider(login: Login, model: String) -> Result<(Anthropic, &'static str), Fi
 async fn ask(target: Target) -> Result<Outcome, FiError> {
     // First, so that a broken file leaves no session and sends no request.
     let user = xdg_dir("XDG_CONFIG_HOME", ".config")?;
-    let settings = user.join("config.toml");
-    let config: Config = config::read(&settings)?;
+    let config: Config = config::read(&user.join("config.toml"))?;
     let rtk: config::Extension = config::read(&user.join("extensions/rtk.toml"))?;
     let level = log_level(env::var_os("FI_LOG"), config.log.level)?;
+    // A stored session has its system prompt already.
+    let mut trust: Trust = match target {
+        Target::New(_) => trust::load(&user.join(trust::FILE), config::home().as_deref())?,
+        Target::Latest(_) | Target::Numbered { .. } => Trust::default(),
+    };
     let data = data_dir()?;
     // Before the store, so that a missing credential leaves no empty session.
     let (provider, credential) = provider(Login::at(&data), config.model)?;
@@ -264,23 +274,26 @@ async fn ask(target: Target) -> Result<Outcome, FiError> {
     }
     let extensions = Arc::new(extensions);
     let resumed = matches!(opened, Opened::Stored(_));
-    let (mut session, untrusted) = match opened {
+    let (mut session, left) = match opened {
         Opened::New(store) => {
             let specs = fi_runtime::specs()
                 .map_err(io::Error::from)
                 .map_err(FiError::Specs)?;
-            let trust: Vec<PathBuf> = config.trust.into_iter().map(|Trusted(path)| path).collect();
+            // Before the session, so that Ctrl-C at the question leaves none.
+            let skills = skill_places(&user);
+            decide(&cwd, &user, &skills, &mut trust)?;
             let new = NewSession {
                 format: config.store.format,
                 cwd: &cwd,
                 user: &user,
+                skills: &skills,
                 trust: &trust,
                 specs: &specs,
                 effort: config.effort,
             };
             fi_runtime::start(store, new, &extensions).await?
         }
-        Opened::Stored(session) => (session, None),
+        Opened::Stored(session) => (session, Vec::new()),
     };
     let elsewhere: String = if cwd == here {
         String::new()
@@ -288,13 +301,8 @@ async fn ask(target: Target) -> Result<Outcome, FiError> {
         format!(" in {}", cwd.display())
     };
     eprintln!("session {}, {credential}{elsewhere}", session.id());
-    if let Some(Untrusted { file, root }) = untrusted {
-        eprintln!(
-            "not used: {}; to use it, add \"{}\" to trust in {}",
-            file.display(),
-            root.display(),
-            settings.display(),
-        );
+    for left_out in left {
+        tell(left_out);
     }
     let shared = Arc::clone(&extensions);
     let skip_shown = config.read.skip_shown;
@@ -322,6 +330,48 @@ async fn ask(target: Target) -> Result<Outcome, FiError> {
         log.write_metrics();
     }
     outcome
+}
+
+/// The user's places of skills, the one that wins first. `user` is fi's directory.
+fn skill_places(user: &Path) -> Vec<PathBuf> {
+    let shared = config::home().map(|home| home.join(".agents/skills"));
+    iter::once(user.join("skills")).chain(shared).collect()
+}
+
+/// Asks whether to trust the project of `cwd`, when there is no decision about it and it would
+/// give something. Without a terminal, says what it does not give.
+fn decide(cwd: &Path, user: &Path, skills: &[PathBuf], trust: &mut Trust) -> Result<(), FiError> {
+    let Some(undecided) = fi_runtime::undecided(cwd, skills, trust) else {
+        return Ok(());
+    };
+    let terminal = io::stdin().is_terminal() && io::stderr().is_terminal();
+    let failed = trust::settle(
+        trust,
+        &undecided,
+        &user.join(trust::FILE),
+        config::home().as_deref(),
+        terminal.then(|| io::stdin().lock()),
+        io::stderr().lock(),
+    )
+    .map_err(FiError::Ask)?;
+    if let Some(error) = failed {
+        explain("warning", &error);
+    }
+    Ok(())
+}
+
+/// Says what a new session left out of its prompt.
+fn tell(left: LeftOut) {
+    match left {
+        LeftOut::Link { file, real } => eprintln!(
+            "not used: {}: it links to {}, which is not trusted",
+            file.display(),
+            real.display(),
+        ),
+        LeftOut::Skill { path, reason } => {
+            eprintln!("skill not used: {}: {reason}", path.display());
+        }
+    }
 }
 
 /// Runs the loop, showing what it does. A signal of [`stops`] cancels it.

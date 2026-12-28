@@ -2,7 +2,7 @@
 
 A minimal coding agent: a loop, four tools, Nushell built in as the shell, SQLite as the default memory, Claude as the first provider.
 
-Status: steps 1 to 8 of the build order are in place. The live checks of steps 2 and 3 passed on 2026-12-27, those of steps 4 to 8 on 2026-12-28. Read [docs/THINKING.md](docs/THINKING.md) before reversing a decision here: it holds the measurements and the options already rejected.
+Status: steps 1 to 9 of the build order are in place. The live checks of steps 2 and 3 passed on 2026-12-27, those of steps 4 to 8 on 2026-12-28. Read [docs/THINKING.md](docs/THINKING.md) before reversing a decision here: it holds the measurements and the options already rejected.
 
 ## Shape
 
@@ -17,8 +17,8 @@ One binary, no required runtime dependency, built from a workspace of small crat
 | `fi-tools` | `read`, `edit`, `write`, and which lines of a file the model has seen | nothing | `similar`, `tempfile`, `base64` |
 | `fi-extension` | the [hooks](#extensions) of an extension, and fi's own extensions, one module each; the first is `rtk` | `fi-core` | `tokio` (`process`) |
 | `fi-compaction` | the compacted view, one module per algorithm | nothing | none |
-| `fi-runtime` | a working session: system prompt, built-in tools, `recall`, when to compact | all above except `fi-anthropic` | none of its own |
-| `fi` | the binary: arguments, paths, choice of provider, printing | `fi-core`, `fi-store`, `fi-extension`, `fi-runtime`, `fi-anthropic` | `clap` |
+| `fi-runtime` | a working session: system prompt, built-in tools, `recall`, when to compact | all above except `fi-anthropic` | `globset`, `serde-saphyr` |
+| `fi` | the binary: arguments, paths, choice of provider, printing | `fi-core`, `fi-store`, `fi-extension`, `fi-runtime`, `fi-anthropic` | `clap`, `toml`, `tempfile` |
 
 Later: `fi-mcp` (MCP servers), `fi-acp` (editors, through the Agent Client Protocol), `fi-pi` (pi session files), `fi-piext` (pi extensions) and `fi-tui`.
 
@@ -207,6 +207,7 @@ The places, in order:
 - The first skill of a name wins, so a project cannot replace one of the user's.
 - They are found up to 8 levels down, through links too, so a whole collection can be linked. Nothing is looked for below a skill, in `node_modules`, or in names that start with `.`.
 - `disable-model-invocation: true` hides a skill from the model.
+- A link of a project that leads to what is not trusted is not followed: it could lead to a whole disk.
 - A broken `SKILL.md` is left out and reported on stderr. It never stops a session.
 
 ## Files

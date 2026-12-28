@@ -231,7 +231,8 @@ async fn session(scratch: &Scratch, extensions: &Arc<Extensions>) -> (Session, T
         format: Format::Sqlite,
         cwd: &cwd,
         user: &user,
-        trust: &[],
+        skills: &[],
+        trust: &crate::Trust::default(),
         specs: &specs,
         effort: Effort::High,
     };

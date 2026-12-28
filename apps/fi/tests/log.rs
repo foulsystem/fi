@@ -19,7 +19,7 @@ use fi_core::{
     Call, CallId, Effort, Events, Outcome, Part, Provider, ProviderId, Request, Stop, Turn, Usage,
 };
 use fi_extension::Extensions;
-use fi_runtime::{Extended, Limits, NewSession, Toolbox};
+use fi_runtime::{Extended, Limits, NewSession, Toolbox, Trust};
 use fi_store::{Format, Store};
 use serde_json::{Value, json, value::RawValue};
 use tokio::sync::{mpsc, watch};
@@ -123,7 +123,8 @@ async fn answer_two_prompts(log: &Log, scratch: &Path, cwd: &Path) -> Vec<i64> {
             format: Format::Sqlite,
             cwd,
             user: &user,
-            trust: &[],
+            skills: &[],
+            trust: &Trust::default(),
             specs: &specs,
             effort: Effort::High,
         };

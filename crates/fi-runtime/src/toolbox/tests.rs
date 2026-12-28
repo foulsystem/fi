@@ -145,7 +145,8 @@ async fn a_prompt_runs_nu_and_keeps_its_variables() {
         format: Format::Sqlite,
         cwd: &cwd,
         user: &user,
-        trust: &[],
+        skills: &[],
+        trust: &crate::Trust::default(),
         specs: &specs,
         effort: Effort::High,
     };

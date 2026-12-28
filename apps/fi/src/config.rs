@@ -27,10 +27,6 @@ pub(crate) enum ConfigError {
         #[source]
         source: Box<toml::de::Error>,
     },
-    #[error("`{0}` is neither absolute nor starts with ~/")]
-    Relative(String),
-    #[error("cannot find the home directory for `{0}`")]
-    NoHome(String),
     #[error("a limit is at least {LEAST_TOKENS} tokens, not {0}")]
     FewTokens(u64),
 }
@@ -45,33 +41,11 @@ pub(crate) struct Config {
     pub(crate) model: String,
     pub(crate) effort: Effort,
     pub(crate) max_turns: NonZeroU32,
-    pub(crate) trust: Vec<Trusted>,
     pub(crate) compaction: Compaction,
     pub(crate) store: Store,
     pub(crate) read: Read,
     pub(crate) anthropic: Anthropic,
     pub(crate) log: Log,
-}
-
-/// An entry of `trust`, with its leading `~/` replaced.
-#[derive(Debug, PartialEq, Deserialize)]
-#[serde(try_from = "String")]
-pub(crate) struct Trusted(pub(crate) PathBuf);
-
-impl TryFrom<String> for Trusted {
-    type Error = ConfigError;
-
-    fn try_from(entry: String) -> Result<Self, ConfigError> {
-        let path = Path::new(&entry);
-        match path.strip_prefix("~") {
-            Ok(below) if entry.starts_with("~/") => match home() {
-                Some(home) => Ok(Self(home.join(below))),
-                None => Err(ConfigError::NoHome(entry)),
-            },
-            _ if path.is_absolute() => Ok(Self(path.to_owned())),
-            _ => Err(ConfigError::Relative(entry)),
-        }
-    }
 }
 
 /// The home directory, when it is an absolute path.
@@ -155,7 +129,6 @@ impl Default for Config {
             model: DEFAULT_MODEL.to_owned(),
             effort: Effort::Medium,
             max_turns: NonZeroU32::MIN.saturating_add(199),
-            trust: Vec::new(),
             compaction: Compaction::default(),
             store: Store::default(),
             read: Read::default(),
@@ -203,7 +176,7 @@ pub(crate) fn read<T: DeserializeOwned + Default>(path: &Path) -> Result<T, Conf
 
 #[cfg(test)]
 mod tests {
-    use std::{env, error::Error as _, fs, process};
+    use std::{error::Error as _, fs, process};
 
     use fi::log::Level;
     use fi_anthropic::CacheLifetime;
@@ -212,9 +185,7 @@ mod tests {
 
     use serde::de::DeserializeOwned;
 
-    use super::{
-        Anthropic, Compaction, Config, ConfigError, Extension, Log, Read, Store, Tokens, Trusted,
-    };
+    use super::{Anthropic, Compaction, Config, ConfigError, Extension, Log, Read, Store, Tokens};
 
     /// Reads a `config.toml` that holds `text`, or none at all.
     fn read<T: DeserializeOwned + Default>(
@@ -238,7 +209,6 @@ mod tests {
             model: fi_anthropic::DEFAULT_MODEL.to_owned(),
             effort: Effort::Medium,
             max_turns: 200.try_into().unwrap(),
-            trust: Vec::new(),
             compaction: Compaction {
                 limit: Tokens(200_000),
                 idle_limit: Tokens(100_000),
@@ -262,7 +232,6 @@ mod tests {
             model = "m"
             effort = "low"
             max_turns = 1
-            trust = ["/a/b", "~/src/c"]
             [compaction]
             limit = 20000
             idle_limit = 30000
@@ -279,10 +248,6 @@ mod tests {
             model: "m".to_owned(),
             effort: Effort::Low,
             max_turns: 1.try_into().unwrap(),
-            trust: vec![
-                Trusted("/a/b".into()),
-                Trusted(env::home_dir().unwrap().join("src/c")),
-            ],
             compaction: Compaction {
                 limit: Tokens(20_000),
                 idle_limit: Tokens(30_000),
@@ -321,9 +286,7 @@ mod tests {
             ("[compaction]\nidle_limit = 19999", "idle_limit = 19999"),
             ("[compaction]\nmethod = \"vcc\"", "method"),
             ("max_turns = -1", "max_turns = -1"),
-            (r#"trust = ["src/a"]"#, "`src/a`"),
-            (r#"trust = ["~"]"#, "`~`"),
-            (r#"trust = ["~other/a"]"#, "`~other/a`"),
+            (r#"trust = ["/a"]"#, "trust"),
         ] {
             let error = read::<Config>("wrong", Some(text)).unwrap_err();
             let outer = error.to_string();

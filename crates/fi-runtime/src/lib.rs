@@ -6,8 +6,12 @@ mod input;
 mod output;
 #[cfg(test)]
 mod properties;
+#[cfg(test)]
+mod scratch;
+mod skills;
 mod system;
 mod toolbox;
+mod trust;
 
 use std::path::{Path, PathBuf};
 
@@ -22,8 +26,10 @@ use tracing::{Instrument as _, field, info_span};
 pub use compact::Limits;
 pub use extended::Extended;
 pub use fi_nu::NuError;
-pub use system::{SystemError, Untrusted};
+pub use skills::SkillError;
+pub use system::{LeftOut, SystemError};
 pub use toolbox::{Toolbox, specs};
+pub use trust::{Trust, TrustError, Undecided, undecided};
 
 /// Why a session could not be created.
 #[derive(Debug, thiserror::Error)]
@@ -45,8 +51,10 @@ pub struct NewSession<'a> {
     pub cwd: &'a Path,
     /// The directory of the user's own files, absolute.
     pub user: &'a Path,
-    /// The directories whose projects may replace the system prompt, absolute.
-    pub trust: &'a [PathBuf],
+    /// The user's places of skills, absolute, the one that wins first.
+    pub skills: &'a [PathBuf],
+    /// What says which files of the project go into the system prompt.
+    pub trust: &'a Trust,
     /// Its tools.
     pub specs: &'a [ToolSpec],
     /// Its effort, stored as the first entry.
@@ -54,7 +62,7 @@ pub struct NewSession<'a> {
 }
 
 /// Creates a session and stores its system prompt, which goes through `extensions`. Also returns
-/// the `SYSTEM.md` left out of the prompt.
+/// what was left out of the prompt.
 ///
 /// # Errors
 ///
@@ -63,13 +71,13 @@ pub async fn start(
     store: Store,
     new: NewSession<'_>,
     extensions: &Extensions,
-) -> Result<(Session, Option<Untrusted>), StartError> {
+) -> Result<(Session, Vec<LeftOut>), StartError> {
     // Before the session, so that a file that cannot be read leaves none.
-    let (system, untrusted) = system::prompt(new.cwd, new.user, new.trust)?;
+    let (system, left) = system::prompt(new.cwd, new.user, new.skills, new.trust)?;
     let system = extensions.system(system).await;
     let mut session = store.create(new.format, new.cwd, &system, new.specs)?;
     session.append(&Entry::Effort(new.effort))?;
-    Ok((session, untrusted))
+    Ok((session, left))
 }
 
 /// Why a session could not be resumed.
@@ -238,7 +246,7 @@ mod tests {
     use serde_json::value::RawValue;
     use tokio::sync::{mpsc, watch};
 
-    use super::{Extended, Limits, NewSession, ResumeError, Toolbox, prompt, resume, start};
+    use super::{Extended, Limits, NewSession, ResumeError, Toolbox, Trust, prompt, resume, start};
 
     /// Nine turns, and nothing compacted.
     const LIMITS: Limits = Limits {
@@ -299,7 +307,8 @@ mod tests {
             format: Format::Sqlite,
             cwd: &dir,
             user: &user,
-            trust: &[],
+            skills: &[],
+            trust: &Trust::default(),
             specs: &[],
             effort: Effort::High,
         };
