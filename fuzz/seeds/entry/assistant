@@ -1,0 +1,1 @@
+{"assistant":{"origin":{"provider":"anthropic","model":"m"},"parts":[{"text":"hi"},{"call":{"id":"t1","name":"nu","input":{"command":"ls"}}}],"native":{"n": 1e3},"usage":{"input":1,"output":2,"cache_read":3,"cache_write":4}}}

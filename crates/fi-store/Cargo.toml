@@ -14,5 +14,13 @@ rusqlite.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 
+[dev-dependencies]
+gungraun.workspace = true
+
+# Under gungraun: `just gungraun`.
+[[bench]]
+name = "context"
+harness = false
+
 [lints]
 workspace = true

@@ -1,7 +1,7 @@
 name: ci
 
-# The required check of every pull request and push to main. rust-ci.yml of foulsystem/.github runs `just check` on
-# Linux; the macos job runs the tests on macOS, where process groups and signals differ. The ruleset names `required`.
+# The required check of every pull request and push to main. rust-ci.yml of foulsystem/.github runs `just check`,
+# `just cov`, whose report goes to code coverage, `just msrv` and `just musl` on Linux; the macos job runs the tests on macOS, where process groups and signals differ. The ruleset names `required`.
 on:
   push:
     branches:
@@ -23,11 +23,12 @@ jobs:
     uses: foulsystem/.github/.github/workflows/rust-ci.yml@main
     with:
       # One line: the shared Renovate preset bumps the `tool@version` pins.
-      tools: cargo-deny@0.22.3
-      # Empty, each skips its job.
-      coverage-recipe: ""
-      upload-coverage: false
-      msrv-recipe: ""
+      check-recipe: ci
+      tools: cargo-deny@0.22.3,cargo-vet@0.10.3
+      coverage-tools: cargo-llvm-cov@0.9.4
+      # Set, it blocks the egress of these jobs but to rust-ci.yml's own endpoints and these: Alpine's packages for the
+      # musl build, and what cargo-vet fetches.
+      allowed-endpoints: cdn.alpinelinux.org:443 crates.io:443 raw.githubusercontent.com:443
 
   macos:
     runs-on: macos-26

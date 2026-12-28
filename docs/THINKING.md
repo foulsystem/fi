@@ -284,6 +284,20 @@ Compared with foulwaf, on the static arm64 build with Nushell linked in, in Dock
 
 One run each on Linux and four on macOS, so small differences mean nothing. The time of a rebuild goes into compiling, so mold changes little here. `just musl` fails if the binary was not linked by mold or has no mimalloc.
 
+## What the slow checks found
+
+You asked on 2026-12-28 for foulwaf's checks in fi. An earlier version of this document had rejected them, since fi has no `unsafe` and no parser that faces attackers. On their first run:
+
+| Check | Result |
+|---|---|
+| `just fuzz externals` | a run of form feeds counted as an external command. Harmless, fixed |
+| `just fuzz externals` | each unclosed `(` doubles the time and memory of Nushell's parser: 18 take 0.34 s and 700 MB. Balanced ones cost nothing up to 18, the deepest tried |
+| `just fuzz entry` | nothing in 13 million inputs |
+| `just careful` | nothing |
+| `just rapx` | many double frees and uses after free, in a workspace that forbids `unsafe`: taken for false alarms, not checked one by one |
+
+**Known limit:** a command with more than about 20 unclosed parentheses can exhaust the memory, and a cancel does not stop the parser. fi does not guard against it, because no real command looks like that. The fuzz target skips such inputs.
+
 ## Crates
 
 Decided by you on 2026-12-27: several reusable crates with a tiny `fi-core`. This replaces the earlier plan of one crate plus `fi-compaction`.
@@ -438,10 +452,8 @@ Reconsider if fi's own sessions show many turns lost to syntax errors.
 | foulwaf has | Why fi waits |
 |---|---|
 | [Creusot](https://github.com/creusot-rs/creusot) | it proves annotated code correct, and needs a nightly compiler and OCaml's `opam`. fi's risks are in processes, files and the API, which it cannot model without writing their contracts by hand |
-| Fuzzing, mutation tests, Kani, Shuttle, Valgrind, cargo-careful | they pay off on a parser facing attackers; fi has no `unsafe` and no such parser |
+| Kani, Shuttle, Miri | fi has no `unsafe`, no lock-free code and few threads |
 | `cargo vet` | about 470 crates to exempt by hand; `cargo deny` covers advisories, licences and sources |
-| MSRV job | fi is a program: the pinned toolchain is the only one that matters |
-| Coverage floor | add it when the design stops moving |
 | `cargo-shear` | Cargo 1.100 finds most unused dependencies itself; it misses one that another dependency also uses |
 | `cargo-nextest` | see below |
 

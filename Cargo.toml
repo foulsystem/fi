@@ -21,6 +21,7 @@ fi-runtime = { path = "crates/fi-runtime" }
 fi-store = { path = "crates/fi-store" }
 getrandom = { version = "0.4", default-features = false }
 http-body-util = { version = "0.1", default-features = false }
+gungraun = "0.20.1"
 hyper = { version = "1", default-features = false, features = ["http1", "server"] }
 hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 nu-cmd-lang = { version = "=0.118.0", default-features = false, features = ["os"] }
@@ -42,6 +43,11 @@ url = { version = "2", default-features = false }
 
 [profile.release]
 strip = true
+
+# gungraun finds the measured functions by their symbols. Without them it counts 0 and still succeeds.
+[profile.bench]
+strip = false
+debug = "line-tables-only"
 
 [workspace.lints.cargo]
 unused_dependencies = "deny"

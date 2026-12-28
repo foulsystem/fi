@@ -1,0 +1,1 @@
+cd /tmp; git status; ls | length
