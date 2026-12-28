@@ -22,7 +22,13 @@ const ANSWER: Duration = Duration::from_secs(2);
 /// variables of `env` would find.
 #[must_use]
 pub fn extension(cwd: &Path, env: Vec<(String, String)>) -> Extension {
+    within(ANSWER, cwd, env)
+}
+
+/// [`extension`], with how long rtk may take to answer.
+fn within(limit: Duration, cwd: &Path, env: Vec<(String, String)>) -> Extension {
     let rtk = Arc::new(Rtk {
+        limit,
         cwd: cwd.to_owned(),
         env,
         missing: AtomicBool::new(false),
@@ -34,6 +40,7 @@ pub fn extension(cwd: &Path, env: Vec<(String, String)>) -> Extension {
 }
 
 struct Rtk {
+    limit: Duration,
     cwd: PathBuf,
     env: Vec<(String, String)>,
     /// rtk was not found: it is not looked for again.
@@ -58,7 +65,7 @@ impl Rtk {
             .current_dir(&self.cwd)
             .stdin(Stdio::null())
             .kill_on_drop(true);
-        match time::timeout(ANSWER, rtk.output()).await {
+        match time::timeout(self.limit, rtk.output()).await {
             // 3 is the code of an answer the user would be asked about.
             Ok(Ok(answer)) => {
                 matches!(answer.status.code(), Some(0_i32 | 3_i32))
@@ -83,8 +90,8 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    use super::extension;
-    use crate::Hook;
+    use super::{extension, within};
+    use crate::{Extension, Hook};
 
     /// A `rtk` that answers `rewrite` as a test needs.
     const RTK: &str = r#"#!/bin/sh
@@ -123,7 +130,15 @@ exit 1
             assert!(installed.success());
         }
 
+        /// The hook, with time for an answer even on a busy machine.
         fn hook(&self) -> Hook<String, String> {
+            self.hook_of(|cwd, env| within(Duration::from_secs(60), cwd, env))
+        }
+
+        fn hook_of(
+            &self,
+            extension: impl FnOnce(&Path, Vec<(String, String)>) -> Extension,
+        ) -> Hook<String, String> {
             let path = format!("{}:/usr/bin:/bin", self.0.display());
             let env = vec![("PATH".to_owned(), path)];
             extension(Path::new("/"), env).command.unwrap()
@@ -156,7 +171,7 @@ exit 1
         let bin = Bin::new("slow");
         bin.install_rtk();
         let start = Instant::now();
-        assert_eq!(bin.hook()("slow".to_owned()).await, "slow");
+        assert_eq!(bin.hook_of(extension)("slow".to_owned()).await, "slow");
         assert!(start.elapsed() >= Duration::from_secs(2));
         assert!(start.elapsed() < Duration::from_secs(4));
     }
