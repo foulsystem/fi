@@ -158,7 +158,7 @@ cache = "1h"                 # or "5m", cheaper for short sessions
 level = "info"
 ```
 
-An unknown key is an error that names it, so a typo cannot pass silently. MCP servers have their own file, [`mcp.toml`](#mcp).
+An unknown key is an error that names it, so a typo cannot pass silently. A key exists from the step that uses it: until then it is unknown too. MCP servers have their own file, [`mcp.toml`](#mcp).
 
 **No trust store.** fi takes only text from a project: `AGENTS.md` and skills. It never reads `config.toml`, `mcp.toml` or extensions from one, because a cloned repository could then start commands or change where requests go. So there is nothing to ask the user to trust. Text can still mislead the model, and only isolation protects from that.
 
@@ -181,9 +181,9 @@ The `XDG_*` variables move them. fi creates its data and state directories with 
 
 ## Observability
 
-Everything goes to one JSON Lines file per day, `~/.local/state/fi/log/`, kept for 14 days. Nushell reads it as a table with `open --raw <file> | from json --objects`.
+Everything goes to one JSON Lines file per day (UTC), `~/.local/state/fi/log/`, kept for 14 days. Several fi processes share it. Nushell reads it as a table with `open --raw <file> | from json --objects`.
 
-**Spans**, through `tracing`: `session` > `prompt` > `turn` or `tool`, plus `compaction`, `mcp_connect` and `login_refresh`. Each is written once, when it ends, with its duration and fields. A `turn` has the model, stop reason, token counts and Anthropic's request id; a `tool` has its name, whether it failed, and its output size.
+**Spans**, through `tracing`: `prompt` > `turn` or `tool`, plus `compaction`, `mcp_connect` and `login_refresh`. Each is written once, when it ends, with its duration and fields, and names the spans around it. A `prompt` has the number of its session. A `turn` has the model, stop reason and token counts; a `tool` has its name, whether it failed, and its output size. `fi-anthropic` adds a line with Anthropic's request id, inside the `turn`.
 
 **Metrics**, through `metrics`:
 
@@ -199,9 +199,9 @@ Label values come from a fixed set, never from a message or from the model: a ca
 
 After each prompt, `fi` writes the metrics that changed to the same file, one line each, and resets them. A line is therefore the change since the previous one, and they can be summed across processes.
 
-**Never logged, at any level:** prompts, responses, tool input and output, headers, credentials. A line carries the entry number instead, and the text is in the session.
+**Never logged, at any level:** prompts, responses, tool input and output, headers, credentials. `fi-store` logs the number and kind of each entry it stores instead, and the text is in the session.
 
-`FI_LOG` overrides the level for one run, in `tracing`'s filter syntax. Other crates log from `warn`.
+`FI_LOG` overrides `log.level` for one run. Both are a level, for fi's own crates only. Other crates always log from `warn`: at `trace`, Nushell's parser logs the commands it reads.
 
 ## Loop
 
@@ -686,7 +686,7 @@ Each step is done when its check passes. API tests use the SDK's mock client. A 
 2. **Loop, `fi-store`, `fi-anthropic` with an API key, `fi-runtime`.** No real tool yet. Checks: `fi-core` tests run the loop with a fake provider, fake tools and an in-memory journal, without building Nushell, SQLite or the SDK; a mock conversation with two tool calls produces the expected entries; the loop stops at `max_turns`, and a compaction does not reset the count; the data directory has mode 0700; each request of a mock conversation starts with the whole previous one; the static Linux binaries build in CI; live, `fi "…"` answers a question, and a second turn reads the cache after a change of effort.
 3. **`fi login`.** `hyper` serves the callback; it is already in the tree. Checks: a session started with an API key continues with a login, and back; on the mock client, the headers, betas, `system` blocks and tool names equal those pi sends for the same conversation, and each beta appears once; both login methods work; live, with a subscription token, `fi "…"` answers and the cache check of step 2 passes; two fi processes started with an expired token both succeed; `auth.json` has mode 0600.
 4. **`fi-nu`.** Checks: a table holding an error, a closure and a duration still prints; a cancelled `^sh -c 'sleep 60 & sleep 60'` returns at once and leaves no process; `^sh -c 'echo out; echo err >&2; exit 3'` reports `out`, `err` and 3; a variable set in one call is readable in the next; two sessions in different directories run at once and each sees its own; every example in the guide runs; `^git log` goes through rtk, while `ls`, `find foo` and `git log | lines` do not, and all of them still work without rtk on the `PATH`; with `ANTHROPIC_API_KEY` set, `$env` and `^env` do not show it; live, the second request of a prompt reports `cache_read_input_tokens > 0`.
-5. **`config.toml`, storage formats and observability.** Checks: the tests of `fi-store` pass on both formats; a JSONL file cut in the middle of its last line still opens; a misspelled key is reported by name; after a prompt, the log holds its spans and metrics, and a marker string placed in the prompt, a command and its output appears nowhere in it, even at `trace`; Clippy rejects a `tracing` span guard held across an `.await`, which would put other tasks' events in the wrong span.
+5. **`config.toml`, storage formats and observability.** Checks: the tests of `fi-store` pass on both formats; a JSONL file cut in the middle of its last line still opens; a misspelled key is reported by name; after a prompt, the log holds its spans and metrics, and a marker string placed in the prompt, a command and its output appears nowhere in it, even with `FI_LOG=trace`; two processes writing at once leave only whole lines; Clippy rejects a `tracing` span guard held across an `.await`, which would put other tasks' events in the wrong span.
 6. **`fi-tools` and `AGENTS.md`.** fi puts the project's `AGENTS.md` in the system prompt. Checks: the prompt is stored once and stays the same after the file changes; `read` on a PDF lets the model quote it; `edit` rejects zero, multiple and overlapping matches and leaves the file untouched; a 1 MB output is cut and its full copy is readable; on the mock client, a call whose input is not valid JSON gets an error result and the session continues. From here, fi is used to build fi.
 7. **Continue, branch, delete.** Checks: `kill -9` during a tool call, then `-c`, gives a request the API accepts; a second process on a busy session fails and changes nothing; `fi -c` alone continues after `max_turns`; after `cd` in one process, the first `nu` result of the next one says that the shell is new; `fi rm` leaves nothing in the store and no file; replayed requests are byte-identical up to the new entry.
 8. **`fi-compaction` and `recall`.** Checks: `view` runs over every local pi session, stays within its limit, and its size is recorded in THINKING.md; `just gungraun` reports the cost of `view` and of building the context; live, a session compacted between tool calls finishes its task; compacting twice gives the same text as compacting once at the later point; a prompt sent after the cache has expired compacts from `idle_limit`; `recall` finds a tool output that the view dropped.
