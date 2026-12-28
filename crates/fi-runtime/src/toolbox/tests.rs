@@ -16,7 +16,7 @@ use fi_core::{
     ProviderId, Request, Stop, ToolResult, Tools, Turn, Usage,
 };
 use fi_store::{Format, Store};
-use serde_json::{json, value::RawValue};
+use serde_json::{Value, json, value::RawValue};
 use tokio::{
     sync::{mpsc, watch},
     time,
@@ -162,7 +162,17 @@ async fn a_prompt_runs_nu_and_keeps_its_variables() {
     let cwd = scratch.0.join("cwd");
     let specs = crate::specs().unwrap();
     let store = Store::open(&scratch.0.join("data")).unwrap();
-    let mut session = crate::start(store, Format::Sqlite, &cwd, &specs, Effort::High).unwrap();
+    let user = scratch.0.join("user");
+    let (mut session, _) = crate::start(
+        store,
+        Format::Sqlite,
+        &cwd,
+        &user,
+        &[],
+        &specs,
+        Effort::High,
+    )
+    .unwrap();
     let tools = Toolbox::new(
         session.directory(),
         &cwd,
@@ -170,7 +180,12 @@ async fn a_prompt_runs_nu_and_keeps_its_variables() {
         true,
     )
     .unwrap();
-    assert_eq!(tools.specs().len(), 1);
+    let names: Vec<&str> = tools
+        .specs()
+        .iter()
+        .map(|spec| spec.name.as_str())
+        .collect();
+    assert_eq!(names, ["nu", "read", "edit", "write"]);
     assert_eq!(
         session.preamble().tools[0].input.get(),
         specs[0].input.get()
@@ -335,7 +350,42 @@ async fn a_wrong_call_says_what_is_wrong() {
         ),
         ("nu", r#"{"command":"1","shell":"bash"}"#, "`shell`"),
         ("nu", r#""1""#, "not a JSON object"),
-        ("read", r#"{"command":"1"}"#, "unknown tool read"),
+        ("glob", r#"{"command":"1"}"#, "unknown tool glob"),
+        (
+            "nu",
+            r#"{"INVALID_JSON":"{"}"#,
+            "not valid JSON: send the call again",
+        ),
+        (
+            "read",
+            r#"{"INVALID_JSON":"{"}"#,
+            "not valid JSON: send the call again",
+        ),
+        (
+            "edit",
+            r#"{"INVALID_JSON":"{"}"#,
+            "not valid JSON: send the call again",
+        ),
+        (
+            "write",
+            r#"{"INVALID_JSON":"{"}"#,
+            "not valid JSON: send the call again",
+        ),
+        ("write", r#"{"INVALID_JSON":"{","path":"a"}"#, "`content`"),
+        ("read", "{}", "`path`"),
+        ("read", r#"{"path":"a","offset":0}"#, "`offset`"),
+        ("read", r#"{"path":"a","limit":"1"}"#, "`limit`"),
+        ("read", r#"{"path":"a","lines":1}"#, "`lines`"),
+        ("edit", r#"{"path":"a"}"#, "`edits`"),
+        ("edit", r#"{"path":"a","edits":["a"]}"#, "`edits`"),
+        ("edit", r#"{"path":"a","edits":[{"old":"a"}]}"#, "`new`"),
+        (
+            "edit",
+            r#"{"path":"a","edits":[{"old":"a","new":"b","all":true}]}"#,
+            "`all`",
+        ),
+        ("edit", r#"{"path":"a","edits":[],"all":true}"#, "`all`"),
+        ("write", r#"{"path":"a"}"#, "`content`"),
     ] {
         let (failed, text) = answer(&tools, &call("c", name, input), &cancel).await;
         assert!(failed, "{input}");
@@ -433,4 +483,51 @@ async fn without_rtk_commands_run_and_it_is_not_looked_for_again() {
     assert_eq!(nu(&tools, "^echo asked").await, ran);
     scratch.rtk();
     assert_eq!(nu(&tools, "^echo asked").await, ran);
+}
+
+#[tokio::test]
+async fn the_file_tools_take_paths_from_the_directory_of_the_session() {
+    let scratch = Scratch::new("files");
+    let tools = scratch.tools(PATH);
+    let cwd = scratch.0.join("cwd");
+    // What `cd` did in `nu` does not move the other tools.
+    assert!(!nu(&tools, "mkdir elsewhere; cd elsewhere").await.0);
+    let (_sender, cancel) = watch::channel(false);
+    let absolute = cwd.join("dir/b").display().to_string();
+    for (file, path) in [("a", "a".to_owned()), ("dir/b", absolute)] {
+        let run = async |name: &str, input: Value| {
+            let call = call("c", name, &input.to_string());
+            let output = tools.run(&call, &cancel).await;
+            assert!(!output.failed, "{name}: {:?}", output.content);
+            output.content
+        };
+        let text = |text: &str| Content::Text(text.to_owned());
+        let written = run("write", json!({"path": path, "content": "one\ntwo\n"})).await;
+        assert_eq!(written, [text("wrote 2 lines")]);
+        let edits = json!([{"old": "two", "new": "2"}]);
+        let edited = run("edit", json!({"path": path, "edits": edits})).await;
+        assert_eq!(edited, [text("edited lines 2-2")]);
+        let read = run(
+            "read",
+            json!({"path": path, "offset": 2_u64, "limit": 1_u64}),
+        )
+        .await;
+        assert_eq!(read, [text("lines 2-2 of 2"), text("2\n")]);
+        assert_eq!(fs::read_to_string(cwd.join(file)).unwrap(), "one\n2\n");
+    }
+    fs::write(cwd.join("image"), "GIF89a").unwrap();
+    let image = tools
+        .run(&call("c", "read", r#"{"path":"image"}"#), &cancel)
+        .await;
+    assert_eq!(
+        image.content,
+        [Content::Media {
+            mime: "image/gif".to_owned(),
+            data: "R0lGODlh".to_owned()
+        }]
+    );
+    let (failed, said) = answer(&tools, &call("c", "read", r#"{"path":"none"}"#), &cancel).await;
+    assert!(failed);
+    let expected = format!("cannot read {}: ", cwd.join("none").display());
+    assert!(said.starts_with(&expected), "{said}");
 }

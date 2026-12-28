@@ -1,4 +1,5 @@
 mod claude_code;
+mod retries;
 
 use std::{env, error::Error, future, iter, path::Path};
 
@@ -94,7 +95,7 @@ fn text(id: &str) -> BetaMessage {
 async fn converse(
     provider: &Anthropic,
     system: &str,
-    tools: &Echo,
+    tools: &impl Tools,
     journal: &mut Memory,
     message: &str,
 ) -> Vec<Event> {
@@ -527,6 +528,70 @@ async fn live_a_change_of_effort_keeps_the_cache() {
         "{:?}",
         journal.0.last()
     );
+}
+
+/// Refuses every call, as the tools of fi do with an input that is not JSON.
+struct Refuse(Echo);
+
+impl Tools for Refuse {
+    fn specs(&self) -> &[ToolSpec] {
+        self.0.specs()
+    }
+
+    async fn run(&self, call: &Call, cancel: &Cancel) -> ToolOutput {
+        ToolOutput {
+            failed: true,
+            ..self.0.run(call, cancel).await
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_call_whose_input_is_not_json_is_answered_and_replayed() {
+    let mock = MockHttpClient::new();
+    let start = json!({"type": "message_start", "message": {
+        "id": "msg_1", "type": "message", "role": "assistant", "model": DEFAULT_MODEL,
+        "content": [], "stop_reason": null, "stop_sequence": null,
+        "usage": {"input_tokens": 1_i32, "output_tokens": 1_i32},
+    }});
+    mock.push_events([
+        ("message_start", start),
+        (
+            "content_block_start",
+            json!({"type": "content_block_start", "index": 0_i32, "content_block":
+                {"type": "tool_use", "id": "t1", "name": "echo", "input": {}}}),
+        ),
+        (
+            "content_block_delta",
+            json!({"type": "content_block_delta", "index": 0_i32,
+                "delta": {"type": "input_json_delta", "partial_json": "{\"n\": "}}),
+        ),
+        (
+            "content_block_stop",
+            json!({"type": "content_block_stop", "index": 0_i32}),
+        ),
+        (
+            "message_delta",
+            json!({"type": "message_delta",
+                "delta": {"stop_reason": "tool_use", "stop_sequence": null},
+                "usage": {"output_tokens": 5_i32}}),
+        ),
+        ("message_stop", json!({"type": "message_stop"})),
+    ]);
+    mock.push_message_stream(text("msg_2"));
+    let provider = Anthropic::new(mock.client(), DEFAULT_MODEL);
+    converse(&provider, "", &Refuse(echo()), &mut session(), "go").await;
+
+    let bodies = bodies(&mock);
+    let (old, new) = (&bodies[0]["messages"], &bodies[1]["messages"]);
+    let old = old.as_array().unwrap();
+    assert_eq!(new.as_array().unwrap()[..old.len()], old[..]);
+    assert_eq!(
+        new[1]["content"][0]["input"],
+        json!({"INVALID_JSON": "{\"n\": "})
+    );
+    assert_eq!(new[2]["content"][0]["tool_use_id"], "t1");
+    assert_eq!(new[2]["content"][0]["is_error"], true);
 }
 
 #[tokio::test]

@@ -1,6 +1,6 @@
 //! The loop's contracts: what a provider, a set of tools and a journal must do.
 
-use std::{error::Error, future::Future};
+use std::{error::Error, future::Future, time::Duration};
 
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -136,6 +136,14 @@ pub enum Event {
     Ran {
         /// Whether it failed.
         failed: bool,
+    },
+    /// A request failed and is about to be sent again. Nothing of the failed try is kept, not even
+    /// the text it showed.
+    Retry {
+        /// Why it failed.
+        reason: String,
+        /// How long until the next try.
+        wait: Duration,
     },
     /// A response ended.
     Usage(Usage),

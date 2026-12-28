@@ -16,9 +16,11 @@ base64 = { version = "0.23", default-features = false, features = ["alloc"] }
 clap = { version = "4.6.10", features = ["derive"] }
 fi-anthropic = { path = "crates/fi-anthropic" }
 fi-core = { path = "crates/fi-core" }
+fi-extension = { path = "crates/fi-extension" }
 fi-nu = { path = "crates/fi-nu" }
 fi-runtime = { path = "crates/fi-runtime" }
 fi-store = { path = "crates/fi-store" }
+fi-tools = { path = "crates/fi-tools" }
 getrandom = { version = "0.4", default-features = false }
 http-body-util = { version = "0.1", default-features = false }
 gungraun = "0.20.1"
@@ -39,6 +41,7 @@ serde_json = { version = "1.0.157", features = ["raw_value"] }
 metrics = { version = "0.25", default-features = false }
 metrics-util = { version = "0.21", default-features = false, features = ["debugging"] }
 sha2 = { version = "0.11", default-features = false }
+tempfile = "3.27.0"
 thiserror = "2.0.24"
 tokio = "1.55.1"
 toml = { version = "1.2", default-features = false, features = ["parse", "serde", "std"] }

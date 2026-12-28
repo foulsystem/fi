@@ -1,7 +1,7 @@
 //! `config.toml`: every key has a default, and a key that does nothing is an error.
 
 use std::{
-    fs, io,
+    env, fs, io,
     num::NonZeroU32,
     path::{Path, PathBuf},
 };
@@ -27,6 +27,10 @@ pub(crate) enum ConfigError {
         #[source]
         source: Box<toml::de::Error>,
     },
+    #[error("`{0}` is neither absolute nor starts with ~/")]
+    Relative(String),
+    #[error("cannot find the home directory for `{0}`")]
+    NoHome(String),
 }
 
 /// The settings.
@@ -36,10 +40,37 @@ pub(crate) struct Config {
     pub(crate) model: String,
     pub(crate) effort: Effort,
     pub(crate) max_turns: NonZeroU32,
+    pub(crate) trust: Vec<Trusted>,
     pub(crate) store: Store,
     pub(crate) nu: Nu,
     pub(crate) anthropic: Anthropic,
     pub(crate) log: Log,
+}
+
+/// An entry of `trust`, with its leading `~/` replaced.
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(try_from = "String")]
+pub(crate) struct Trusted(pub(crate) PathBuf);
+
+impl TryFrom<String> for Trusted {
+    type Error = ConfigError;
+
+    fn try_from(entry: String) -> Result<Self, ConfigError> {
+        let path = Path::new(&entry);
+        match path.strip_prefix("~") {
+            Ok(below) if entry.starts_with("~/") => match home() {
+                Some(home) => Ok(Self(home.join(below))),
+                None => Err(ConfigError::NoHome(entry)),
+            },
+            _ if path.is_absolute() => Ok(Self(path.to_owned())),
+            _ => Err(ConfigError::Relative(entry)),
+        }
+    }
+}
+
+/// The home directory, when it is an absolute path.
+pub(crate) fn home() -> Option<PathBuf> {
+    env::home_dir().filter(|home| home.is_absolute())
 }
 
 /// `[store]`.
@@ -85,6 +116,7 @@ impl Default for Config {
             model: DEFAULT_MODEL.to_owned(),
             effort: Effort::High,
             max_turns: NonZeroU32::MIN.saturating_add(199),
+            trust: Vec::new(),
             store: Store::default(),
             nu: Nu::default(),
             anthropic: Anthropic::default(),
@@ -125,7 +157,7 @@ mod tests {
     use fi_core::Effort;
     use fi_store::Format;
 
-    use super::{Anthropic, Config, ConfigError, Log, Nu, Store};
+    use super::{Anthropic, Config, ConfigError, Log, Nu, Store, Trusted, home};
 
     /// Reads a `config.toml` that holds `text`, or none at all.
     fn read(name: &str, text: Option<&str>) -> Result<Config, ConfigError> {
@@ -146,6 +178,7 @@ mod tests {
             model: fi_anthropic::DEFAULT_MODEL.to_owned(),
             effort: Effort::High,
             max_turns: 200.try_into().unwrap(),
+            trust: Vec::new(),
             store: Store {
                 format: Format::Sqlite,
             },
@@ -165,6 +198,7 @@ mod tests {
             model = "m"
             effort = "low"
             max_turns = 1
+            trust = ["/a/b", "~/src/c"]
             [store]
             format = "jsonl"
             [nu]
@@ -178,6 +212,10 @@ mod tests {
             model: "m".to_owned(),
             effort: Effort::Low,
             max_turns: 1.try_into().unwrap(),
+            trust: vec![
+                Trusted("/a/b".into()),
+                Trusted(home().unwrap().join("src/c")),
+            ],
             store: Store {
                 format: Format::Jsonl,
             },
@@ -201,6 +239,9 @@ mod tests {
             (r#"effort = "hihg""#, "hihg"),
             ("max_turns = 0", "max_turns = 0"),
             ("max_turns = -1", "max_turns = -1"),
+            (r#"trust = ["src/a"]"#, "`src/a`"),
+            (r#"trust = ["~"]"#, "`~`"),
+            (r#"trust = ["~other/a"]"#, "`~other/a`"),
         ] {
             let error = read("wrong", Some(text)).unwrap_err();
             let outer = error.to_string();

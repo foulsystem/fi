@@ -1,12 +1,13 @@
 //! A session: how it starts, and how a prompt is answered.
 
+mod input;
 mod output;
 #[cfg(test)]
 mod properties;
-mod rtk;
+mod system;
 mod toolbox;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use fi_core::{
     Cancel, Content, Effort, Entry, Events, Journal, Limits, LoopError, Outcome, Preamble,
@@ -16,29 +17,41 @@ use fi_store::{Format, Session, Store, StoreError};
 use tracing::{Instrument as _, field, info_span};
 
 pub use fi_nu::NuError;
+pub use system::{SystemError, Untrusted};
 pub use toolbox::{Toolbox, specs};
 
-/// The system prompt, without what differs between sessions.
-const PROMPT: &str = include_str!("prompt.md");
+/// Why a session could not be created.
+#[derive(Debug, thiserror::Error)]
+pub enum StartError {
+    /// The system prompt could not be built.
+    #[error(transparent)]
+    System(#[from] SystemError),
+    /// The session could not be stored.
+    #[error(transparent)]
+    Store(#[from] StoreError),
+}
 
 /// Creates a session, stored in `format`: its system prompt, its tools, its effort as the first
-/// entry.
+/// entry. `user` is the user's directory, and `trust` the directories whose projects may replace
+/// the prompt, all absolute. Also returns the `SYSTEM.md` left out of the prompt.
 ///
 /// # Errors
 ///
-/// When the session cannot be stored.
+/// When a file of the prompt cannot be read, or the session cannot be stored.
 pub fn start(
     store: Store,
     format: Format,
     cwd: &Path,
+    user: &Path,
+    trust: &[PathBuf],
     specs: &[ToolSpec],
     effort: Effort,
-) -> Result<Session, StoreError> {
-    // Nothing that changes, such as a date: it would cost the cache.
-    let system = format!("{PROMPT}\nWorking directory: {}", cwd.display());
+) -> Result<(Session, Option<Untrusted>), StartError> {
+    // Before the session, so that a file that cannot be read leaves none.
+    let (system, untrusted) = system::prompt(cwd, user, trust)?;
     let mut session = store.create(format, cwd, &system, specs)?;
     session.append(&Entry::Effort(effort))?;
-    Ok(session)
+    Ok((session, untrusted))
 }
 
 /// Appends the user's message and runs the loop.
@@ -137,7 +150,9 @@ mod tests {
     async fn a_prompt_stores_the_effort_the_message_and_the_answer() {
         let dir = std::env::temp_dir().join(format!("fi-runtime-{}", process::id()));
         let store = Store::open(&dir).unwrap();
-        let mut session = start(store, Format::Sqlite, &dir, &[], Effort::High).unwrap();
+        let user = dir.join("user");
+        let (mut session, _) =
+            start(store, Format::Sqlite, &dir, &user, &[], &[], Effort::High).unwrap();
         let (events, _shown) = mpsc::unbounded_channel();
         let (_cancel, cancelled) = watch::channel(false);
         let mut limits = Limits {

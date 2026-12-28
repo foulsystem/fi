@@ -261,5 +261,7 @@ fn tool(credential: Credential, spec: &ToolSpec) -> Result<BetaToolUnion, Anthro
         })?;
     Ok(BetaTool::new(sent_name(credential, &spec.name), schema)
         .description(spec.description.clone())
+        // The input of a long `write` would else only arrive once it is complete.
+        .eager_input_streaming(true)
         .into())
 }

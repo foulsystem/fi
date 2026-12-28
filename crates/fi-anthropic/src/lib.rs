@@ -7,13 +7,24 @@ mod response;
 #[cfg(test)]
 mod tests;
 
-use std::time::Instant;
+use std::{
+    error::Error,
+    iter,
+    time::{Duration, Instant},
+};
 
-use anthropic::types::beta::messages::{BetaContentBlockDelta, BetaMessageStreamEvent};
+use anthropic::{
+    CallError, StreamError,
+    types::beta::messages::{
+        BetaContentBlockDelta, BetaMessage, BetaMessageStreamEvent, MessageCreateParams,
+    },
+};
 use fi_core::{Event, Events, Provider, ProviderId, Request, ToolSpec, Turn};
 use metrics::histogram;
 use serde::Deserialize;
+use tokio::time::sleep;
 use tracing::{info, warn};
+use uuid::Uuid;
 
 pub use crate::login::{Login, LoginError, Method};
 
@@ -24,6 +35,13 @@ pub const DEFAULT_MODEL: &str = "claude-opus-5-6";
 const ID: &str = "anthropic";
 /// The provider with a subscription. `native` is not sent back across the two.
 const LOGIN_ID: &str = "anthropic-login";
+
+/// The number of times a failed request is sent again.
+const MOST_RETRIES: u32 = 8;
+/// The longest wait before it is, when the API does not ask for one.
+const LONGEST_DELAY: u64 = 30;
+/// The longest wait the API may ask for.
+const LONGEST_WAIT: Duration = Duration::from_secs(60);
 
 /// How long the API keeps the prompt cache of a request.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -95,6 +113,15 @@ pub enum AnthropicError {
     /// The response broke off.
     #[error("the response broke off")]
     Stream(#[source] anthropic::StreamError),
+    /// The API asks for a wait that is too long to sit through.
+    #[error("the API asks to wait {} before another try", spelled(*wait))]
+    Wait {
+        /// How long.
+        wait: Duration,
+        /// What the API answered.
+        #[source]
+        source: Box<AnthropicError>,
+    },
     /// A response could not be written as JSON.
     #[error("cannot encode the response as JSON")]
     Encode(#[source] serde_json::Error),
@@ -184,19 +211,63 @@ impl Provider for Anthropic {
     }
 
     async fn turn(&self, request: Request<'_>, events: &Events) -> Result<Turn, AnthropicError> {
-        let params = request::params(self.credential, &self.model, request)?
-            .cache_control(request::cache_control(self.cache));
-        let mut call = self.client.beta().messages().create_stream(params);
+        let session = request.preamble.session;
         // The tools whose names the request changes.
         let renamed: &[ToolSpec] = match self.credential {
             Credential::Key => &[],
-            Credential::Login => {
-                for (name, value) in claude_code::headers(request.preamble.session) {
-                    call = call.header(name, value);
-                }
-                request.preamble.tools
-            }
+            Credential::Login => request.preamble.tools,
         };
+        let params = request::params(self.credential, &self.model, request)?
+            .cache_control(request::cache_control(self.cache));
+        let mut retried: u32 = 0;
+        let message = loop {
+            let error = match self.message(params.clone(), session, events).await {
+                Ok(message) => break message,
+                Err(error) => error,
+            };
+            let Some((reason, asked)) = retryable(&error) else {
+                return Err(error);
+            };
+            let wait =
+                asked.unwrap_or_else(|| Duration::from_secs(LONGEST_DELAY.min(1_u64 << retried)));
+            if wait > LONGEST_WAIT {
+                return Err(AnthropicError::Wait {
+                    wait,
+                    source: Box::new(error),
+                });
+            }
+            if retried == MOST_RETRIES {
+                return Err(error);
+            }
+            // Nobody listening is not a reason to stop.
+            drop(events.send(Event::Retry { reason, wait }));
+            sleep(wait).await;
+            retried += 1;
+        };
+        response::turn(&message, events, renamed)
+    }
+}
+
+impl Anthropic {
+    /// One try: sends the request and reads the whole response.
+    async fn message(
+        &self,
+        params: MessageCreateParams,
+        session: Uuid,
+        events: &Events,
+    ) -> Result<BetaMessage, AnthropicError> {
+        // fi retries the whole turn itself: the SDK does not retry a response that broke off.
+        let mut call = self
+            .client
+            .beta()
+            .messages()
+            .create_stream(params)
+            .max_retries(0);
+        if let Credential::Login = self.credential {
+            for (name, value) in claude_code::headers(session) {
+                call = call.header(name, value);
+            }
+        }
         let mut start: Option<Instant> = Some(Instant::now());
         let mut stream = call.accumulate().await.map_err(|error| {
             let status: Option<u16> = error.status().map(|status| status.as_u16());
@@ -205,7 +276,13 @@ impl Provider for Anthropic {
             AnthropicError::Request(error)
         })?;
         info!(request_id = stream.request_id(), "response");
-        while let Some(event) = stream.try_next().await.map_err(AnthropicError::Stream)? {
+        let request_id: Option<String> = stream.request_id().map(str::to_owned);
+        let status: Option<u16> = Some(stream.status().as_u16());
+        let broken = |error: StreamError| {
+            warn!(request_id = request_id.as_deref(), status, "request failed");
+            AnthropicError::Stream(error)
+        };
+        while let Some(event) = stream.try_next().await.map_err(&broken)? {
             if (event.text_delta().is_some() || is_tool_input(&event))
                 && let Some(start) = start.take()
             {
@@ -217,11 +294,48 @@ impl Provider for Anthropic {
                 drop(events.send(Event::Text(text.to_owned())));
             }
         }
-        let message = stream
-            .final_message()
-            .await
-            .map_err(AnthropicError::Stream)?;
-        response::turn(&message, events, renamed)
+        stream.final_message().await.map_err(broken)
+    }
+}
+
+/// What the user is told and how long the API asks to wait, when sending the request again may
+/// help.
+fn retryable(error: &AnthropicError) -> Option<(String, Option<Duration>)> {
+    let (retryable, asked): (bool, Option<Duration>) =
+        if let AnthropicError::Request(ref cause) = *error {
+            let asked = if let CallError::Api(ref api) = *cause {
+                api.retry_after()
+            } else {
+                None
+            };
+            (cause.is_retryable(), asked)
+        } else if let AnthropicError::Stream(ref cause) = *error {
+            let asked = if let StreamError::Event(ref event) = *cause {
+                event.retry_after()
+            } else {
+                None
+            };
+            (cause.is_retryable(), asked)
+        } else {
+            return None;
+        };
+    if !retryable {
+        return None;
+    }
+    let reason: Vec<String> =
+        iter::successors(Some::<&dyn Error>(error), |error| (*error).source())
+            .map(ToString::to_string)
+            .collect();
+    Some((reason.join(": "), asked))
+}
+
+/// `wait` in minutes, rounded up, such as `3 h 12 min`.
+fn spelled(wait: Duration) -> String {
+    let minutes = wait.as_secs().div_ceil(60);
+    match (minutes / 60, minutes % 60) {
+        (0, minutes) => format!("{minutes} min"),
+        (hours, 0) => format!("{hours} h"),
+        (hours, minutes) => format!("{hours} h {minutes} min"),
     }
 }
 

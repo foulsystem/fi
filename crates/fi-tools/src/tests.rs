@@ -1,0 +1,315 @@
+use std::{
+    fs::{self, File, Permissions},
+    num::NonZeroUsize,
+    os::unix::fs::{PermissionsExt as _, symlink},
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+use tempfile::TempDir;
+
+use crate::{Contents, Edit, EditError, ReadError, edit, read, write};
+
+fn file(directory: &TempDir, name: &str, content: impl AsRef<[u8]>) -> PathBuf {
+    let path = directory.path().join(name);
+    fs::write(&path, content).unwrap();
+    path
+}
+
+/// The status and the text of lines of `path`.
+fn lines(path: &Path, offset: Option<usize>, limit: Option<usize>) -> (String, String) {
+    let number = |number: usize| NonZeroUsize::new(number).unwrap();
+    match read(path, offset.map(number), limit.map(number)).unwrap() {
+        Contents::Text { status, text } => (status, text),
+        Contents::Media { mime, .. } => panic!("{mime}"),
+    }
+}
+
+fn shown(status: &str, text: &str) -> (String, String) {
+    (status.to_owned(), text.to_owned())
+}
+
+fn refused(path: &Path, offset: Option<usize>) -> ReadError {
+    read(path, offset.and_then(NonZeroUsize::new), None).unwrap_err()
+}
+
+#[test]
+fn read_gives_whole_lines_and_says_which() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = file(&directory, "a", "one\ntwo\nthree\n");
+    assert_eq!(
+        lines(&path, None, None),
+        shown("lines 1-3 of 3", "one\ntwo\nthree\n")
+    );
+    assert_eq!(
+        lines(&path, Some(2), Some(1)),
+        shown("lines 2-2 of 3, continue at offset 3", "two\n")
+    );
+    assert_eq!(
+        lines(&path, Some(2), Some(9)),
+        shown("lines 2-3 of 3", "two\nthree\n")
+    );
+    let unfinished = file(&directory, "b", "one\r\ntwo");
+    assert_eq!(
+        lines(&unfinished, None, None),
+        shown("lines 1-2 of 2", "one\r\ntwo")
+    );
+    let empty = file(&directory, "c", "");
+    assert_eq!(lines(&empty, None, None), shown("empty file", ""));
+}
+
+#[test]
+fn read_stops_at_16_kib() {
+    let directory = tempfile::tempdir().unwrap();
+    let full = format!("{}\n", "a".repeat(16 * 1024 - 1));
+    let exact = file(&directory, "exact", &full);
+    assert_eq!(lines(&exact, None, None), shown("lines 1-1 of 1", &full));
+    let more = file(&directory, "more", format!("{full}b"));
+    assert_eq!(
+        lines(&more, None, None),
+        shown("lines 1-1 of 2, continue at offset 2", &full)
+    );
+    assert_eq!(lines(&more, Some(2), None), shown("lines 2-2 of 2", "b"));
+    // `é` is two bytes: the second line starts inside the limit and ends past it.
+    let start = format!("{}\n", "a".repeat(16 * 1024 - 3));
+    let multibyte = file(&directory, "multibyte", format!("{start}éé\n"));
+    assert_eq!(
+        lines(&multibyte, None, None),
+        shown("lines 1-1 of 2, continue at offset 2", &start)
+    );
+}
+
+#[test]
+fn read_says_what_to_do_instead() {
+    let directory = tempfile::tempdir().unwrap();
+    let said = |path: &Path, offset| refused(path, offset).to_string();
+    let two = file(&directory, "two", "a\nb\n");
+    assert_eq!(
+        said(&two, Some(3)),
+        "offset 3 is past the end: the file has 2 lines"
+    );
+    let empty = file(&directory, "empty", "");
+    assert!(said(&empty, Some(2)).ends_with("has 0 lines"));
+    let long = file(&directory, "long", "a".repeat(16 * 1024 + 1));
+    assert_eq!(said(&long, None), "line 1 is over 16 KiB: read it with nu");
+    let binary = file(&directory, "binary", [b'a', 0xff]);
+    assert!(said(&binary, None).ends_with("is not UTF-8 text: read it with nu"));
+    assert!(said(directory.path(), None).ends_with("is a directory: list it with nu"));
+    assert!(matches!(
+        refused(&directory.path().join("none"), None),
+        ReadError::Io { .. }
+    ));
+    for (name, head, size, end) in [
+        (
+            "text",
+            "a",
+            64 * 1024 * 1024,
+            "over 64 MiB: read it with nu",
+        ),
+        ("image", "GIF89a", 7_500_000, "over the limit of 7.5 MB"),
+        ("pdf", "%PDF-", 20_000_000, "over the limit of 20 MB"),
+    ] {
+        let large = file(&directory, name, head);
+        File::options()
+            .write(true)
+            .open(&large)
+            .unwrap()
+            .set_len(size + 1)
+            .unwrap();
+        assert!(said(&large, None).ends_with(end), "{name}");
+    }
+}
+
+#[test]
+fn read_knows_images_and_pdfs_by_their_first_bytes() {
+    let directory = tempfile::tempdir().unwrap();
+    for (bytes, mime) in [
+        (&b"\x89PNG\r\n\x1a\n\0"[..], "image/png"),
+        (b"\xff\xd8\xff\xe0", "image/jpeg"),
+        (b"GIF87a\x01", "image/gif"),
+        (b"GIF89a\x01", "image/gif"),
+        (b"RIFF\x04\0\0\0WEBPVP8 ", "image/webp"),
+        (b"%PDF-1.7\n", "application/pdf"),
+    ] {
+        let path = file(&directory, "wrong.txt", bytes);
+        let Contents::Media { mime: found, data } = read(&path, None, None).unwrap() else {
+            panic!("{mime} read as text");
+        };
+        assert_eq!(found, mime);
+        assert_ne!(data, "");
+        assert!(matches!(refused(&path, Some(1)), ReadError::Range { .. }));
+        assert!(matches!(
+            read(&path, None, NonZeroUsize::new(1)).unwrap_err(),
+            ReadError::Range { .. }
+        ));
+    }
+    let path = file(&directory, "a", "%PDF-");
+    assert_eq!(
+        read(&path, None, None).unwrap(),
+        Contents::Media {
+            mime: "application/pdf",
+            data: "JVBERi0=".to_owned()
+        }
+    );
+}
+
+#[test]
+fn a_fifo_is_refused_at_once() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("fifo");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(matches!(refused(&path, None), ReadError::Special { .. }));
+    assert!(matches!(
+        edit(&path, &[replacing("a", "b")]).unwrap_err(),
+        EditError::NotFile { .. }
+    ));
+    assert!(write(&path, "a").is_err());
+}
+
+fn replacing(old: &str, new: &str) -> Edit {
+    Edit {
+        old: old.to_owned(),
+        new: new.to_owned(),
+    }
+}
+
+/// Edits a file that holds `before`. Returns what was said and what the file holds then.
+fn edited(before: &str, edits: &[(&str, &str)]) -> (Result<String, String>, String) {
+    let directory = tempfile::tempdir().unwrap();
+    let path = file(&directory, "a", before);
+    let edits: Vec<Edit> = edits
+        .iter()
+        .map(|&(old, new)| replacing(old, new))
+        .collect();
+    let said = edit(&path, &edits).map_err(|error| error.to_string());
+    (said, fs::read_to_string(&path).unwrap())
+}
+
+#[test]
+fn edit_replaces_each_old_and_numbers_the_new_lines() {
+    let (said, after) = edited("a\nb\nc\nd\n", &[("d\n", "D\n"), ("a\n", "A\nA2\n")]);
+    assert_eq!(after, "A\nA2\nb\nc\nD\n");
+    assert_eq!(said.unwrap(), "edited lines 1-2, 5-5");
+    // Edits that touch do not overlap.
+    let (said, after) = edited("abcd\n", &[("ab", "1"), ("cd", "2")]);
+    assert_eq!(after, "12\n");
+    assert_eq!(said.unwrap(), "edited lines 1-1, 1-1");
+    let (said, after) = edited("a\nb\n", &[("b\n", "")]);
+    assert_eq!(after, "a\n");
+    assert_eq!(said.unwrap(), "edited lines 1-1");
+}
+
+#[test]
+fn a_wrong_edit_changes_nothing_and_says_why() {
+    let text = "x\ny\nx\n\nx\naaa\n";
+    for (edits, expected) in [
+        (&[][..], "`edits` is empty"),
+        (&[("y", "z"), ("", "z")], "edit 2: `old` is empty"),
+        (&[("y", "y")], "edit 1: `old` and `new` are the same"),
+        (&[("y", "z"), ("w", "z")], "edit 2: `old` was not found"),
+        (
+            &[("x", "z")],
+            "edit 1: `old` was found at lines 1, 3 and 5: it must be there once",
+        ),
+        // Found twice, though the two overlap.
+        (
+            &[("aa", "z")],
+            "edit 1: `old` was found at lines 6 and 6: it must be there once",
+        ),
+        (&[("y\nx", "z"), ("x\n\n", "z")], "edits 1 and 2 overlap"),
+    ] {
+        let (said, after) = edited(text, edits);
+        assert_eq!(said.unwrap_err(), expected);
+        assert_eq!(after, text);
+    }
+    let many = "x\n".repeat(12);
+    let (said, after) = edited(&many, &[("x", "z")]);
+    assert!(
+        said.unwrap_err()
+            .contains("lines 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 and more:")
+    );
+    assert_eq!(after, many);
+}
+
+#[test]
+fn a_missing_old_shows_the_closest_lines() {
+    let text = "fn a() {\n    one();\n}\nfn b() {\n    two();\n    three();\n}\n";
+    let (said, after) = edited(text, &[("fn b() {\ntwo();\nfour();", "")]);
+    assert_eq!(
+        said.unwrap_err(),
+        "edit 1: `old` was not found. The closest lines are 4-6:\nfn b() {\n    two();\n    three();"
+    );
+    assert_eq!(after, text);
+    // Less than half of the lines are equal.
+    let (said, _) = edited(text, &[("fn b() {\nnine();\nfour();", "")]);
+    assert_eq!(said.unwrap_err(), "edit 1: `old` was not found");
+}
+
+#[test]
+fn edit_takes_newlines_for_those_of_a_crlf_file() {
+    let (said, after) = edited("a\r\nb\r\nc\r\n", &[("a\nb\n", "1\n2\n")]);
+    assert_eq!(after, "1\r\n2\r\nc\r\n");
+    assert_eq!(said.unwrap(), "edited lines 1-2");
+}
+
+#[test]
+fn write_creates_the_directories_and_counts_the_lines() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("a/b/c");
+    assert_eq!(write(&path, "one\ntwo").unwrap(), "wrote 2 lines");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "one\ntwo");
+    // As `fs::write` would have made it.
+    let plain = file(&directory, "plain", "");
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode();
+    assert_eq!(mode(&path), mode(&plain));
+}
+
+#[test]
+fn edit_and_write_keep_the_mode_and_the_links() {
+    let directory = tempfile::tempdir().unwrap();
+    let target = file(&directory, "target", "a");
+    fs::set_permissions(&target, Permissions::from_mode(0o750)).unwrap();
+    let link = directory.path().join("link");
+    symlink("target", &link).unwrap();
+    edit(&link, &[replacing("a", "b")]).unwrap();
+    assert_eq!(fs::read_to_string(&target).unwrap(), "b");
+    write(&link, "c").unwrap();
+    assert_eq!(fs::read_to_string(&target).unwrap(), "c");
+    assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+    let mode = fs::metadata(&target).unwrap().permissions().mode();
+    assert_eq!(mode & 0o7777, 0o750);
+
+    let dangling = directory.path().join("dangling");
+    symlink("new/file", &dangling).unwrap();
+    write(&dangling, "d").unwrap();
+    assert!(fs::symlink_metadata(&dangling).unwrap().is_symlink());
+    assert_eq!(
+        fs::read_to_string(directory.path().join("new/file")).unwrap(),
+        "d"
+    );
+    let around = directory.path().join("around");
+    symlink("around", &around).unwrap();
+    assert!(write(&around, "e").is_err());
+}
+
+#[test]
+fn a_read_only_directory_leaves_the_file_and_nothing_else() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = file(&directory, "a", "a");
+    let mode = |mode| fs::set_permissions(directory.path(), Permissions::from_mode(mode)).unwrap();
+    mode(0o500);
+    let edited = edit(&path, &[replacing("a", "b")]);
+    let written = write(&path, "b");
+    let left = fs::read_dir(directory.path()).unwrap().count();
+    mode(0o700);
+    assert!(edited.is_err());
+    assert!(written.is_err());
+    assert_eq!(left, 1);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "a");
+}

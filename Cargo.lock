@@ -1342,6 +1342,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "fi-extension"
+version = "0.0.0"
+dependencies = [
+ "proptest",
+ "tokio",
+]
+
+[[package]]
 name = "fi-nu"
 version = "0.0.0"
 dependencies = [
@@ -1362,8 +1370,10 @@ name = "fi-runtime"
 version = "0.0.0"
 dependencies = [
  "fi-core",
+ "fi-extension",
  "fi-nu",
  "fi-store",
+ "fi-tools",
  "proptest",
  "serde_json",
  "thiserror 2.0.24",
@@ -1383,6 +1393,16 @@ dependencies = [
  "thiserror 2.0.24",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "fi-tools"
+version = "0.0.0"
+dependencies = [
+ "base64",
+ "proptest",
+ "tempfile",
+ "thiserror 2.0.24",
 ]
 
 [[package]]

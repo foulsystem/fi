@@ -12,13 +12,13 @@ use clap::{CommandFactory as _, Parser, Subcommand, error::ErrorKind};
 use fi::log::{self, Level, Log, LogError};
 use fi_anthropic::{Anthropic, AnthropicError, Login, LoginError, Method};
 use fi_core::{Event, Limits, LoopError, Outcome};
-use fi_runtime::{NuError, Toolbox};
+use fi_runtime::{NuError, StartError, Toolbox, Untrusted};
 use fi_store::{Store, StoreError};
 use mimalloc::MiMalloc;
 use tokio::sync::{mpsc, watch};
 
 use crate::{
-    config::{Config, ConfigError},
+    config::{Config, ConfigError, Trusted},
     screen::Screen,
 };
 
@@ -78,6 +78,8 @@ enum FiError {
     Provider(#[from] AnthropicError),
     #[error(transparent)]
     Store(#[from] StoreError),
+    #[error(transparent)]
+    Start(#[from] StartError),
     #[error(transparent)]
     Loop(#[from] LoopError<AnthropicError, StoreError>),
     #[error("cannot describe the tools")]
@@ -140,7 +142,9 @@ fn provider(login: Login, model: String) -> Result<(Anthropic, &'static str), Fi
 /// Answers a prompt in a new session.
 async fn ask(prompt: String) -> Result<Outcome, FiError> {
     // First, so that a broken file leaves no session and sends no request.
-    let config = Config::read(&xdg_dir("XDG_CONFIG_HOME", ".config")?.join("config.toml"))?;
+    let user = xdg_dir("XDG_CONFIG_HOME", ".config")?;
+    let settings = user.join("config.toml");
+    let config = Config::read(&settings)?;
     let level = log_level(env::var_os("FI_LOG"), config.log.level)?;
     let data = data_dir()?;
     // Before the store, so that a missing credential leaves no empty session.
@@ -155,8 +159,25 @@ async fn ask(prompt: String) -> Result<Outcome, FiError> {
     let specs = fi_runtime::specs()
         .map_err(io::Error::from)
         .map_err(FiError::Specs)?;
-    let mut session = fi_runtime::start(store, config.store.format, &cwd, &specs, config.effort)?;
+    let trust: Vec<PathBuf> = config.trust.into_iter().map(|Trusted(path)| path).collect();
+    let (mut session, untrusted) = fi_runtime::start(
+        store,
+        config.store.format,
+        &cwd,
+        &user,
+        &trust,
+        &specs,
+        config.effort,
+    )?;
     eprintln!("session {}, {credential}", session.id());
+    if let Some(Untrusted { file, root }) = untrusted {
+        eprintln!(
+            "not used: {}; to use it, add \"{}\" to trust in {}",
+            file.display(),
+            root.display(),
+            settings.display(),
+        );
+    }
     let env = tool_env(env::vars_os());
     let tools = Toolbox::new(session.directory(), &cwd, env, config.nu.rtk)?;
 
@@ -245,7 +266,7 @@ fn xdg_dir(variable: &'static str, fallback: &str) -> Result<PathBuf, FiError> {
         .filter(|path| path.is_absolute());
     let base: PathBuf = match xdg {
         Some(base) => base,
-        None => env::home_dir()
+        None => config::home()
             .ok_or(FiError::Home(variable))?
             .join(fallback),
     };

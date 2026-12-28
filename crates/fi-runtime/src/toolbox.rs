@@ -10,16 +10,17 @@ use std::{
 };
 
 use fi_core::{Call, Cancel, Content, ToolOutput, ToolSpec, Tools};
+use fi_extension::rtk::Rtk;
 use fi_nu::{Ended, Nu, NuError};
-use serde_json::{Map, Value, json, value::to_raw_value};
+use fi_tools::{Contents, EditError, ReadError, WriteError};
+use serde_json::{Value, json, value::to_raw_value};
 use tokio::{sync::Mutex, time};
 
-use crate::{output::limited, rtk::Rtk};
+use crate::{
+    input::{EDIT, Input, InputError, NU, READ, TIMEOUT, WRITE},
+    output::limited,
+};
 
-/// The name of the tool that runs Nushell.
-const NU: &str = "nu";
-/// How long a command may run when the call does not say.
-const TIMEOUT: Duration = Duration::from_secs(600);
 /// The size of the output above which a command is stopped, so that it cannot fill the disk.
 const MOST_OUTPUT: u64 = 1024 * 1024 * 1024;
 /// How often the size of the output is looked at.
@@ -30,16 +31,8 @@ const CANCELLED: &str = "cancelled by user";
 /// Why a call gave no result of its own. The model reads it.
 #[derive(Debug, thiserror::Error)]
 enum ToolError {
-    #[error("unknown tool {0}")]
-    Unknown(String),
-    #[error("the input is not a JSON object")]
-    Input(#[source] serde_json::Error),
-    #[error("unknown field `{0}`")]
-    Field(String),
-    #[error("`command` must be given, as a string")]
-    Command,
-    #[error("`timeout_secs` must be an integer of at least 1")]
-    Timeout,
+    #[error(transparent)]
+    Input(#[from] InputError),
     #[error("cannot create the output file {}", path.display())]
     Create {
         path: PathBuf,
@@ -49,11 +42,17 @@ enum ToolError {
     #[error(transparent)]
     Run(NuError),
     #[error("cannot read the output {}", path.display())]
-    Read {
+    Output {
         path: PathBuf,
         #[source]
         source: io::Error,
     },
+    #[error(transparent)]
+    Read(#[from] ReadError),
+    #[error(transparent)]
+    Edit(#[from] EditError),
+    #[error(transparent)]
+    Write(#[from] WriteError),
 }
 
 /// The tools fi has, as a new session stores them.
@@ -66,20 +65,68 @@ pub fn specs() -> Result<Vec<ToolSpec>, serde_json::Error> {
         "Stop the command after this many seconds. Default: {}.",
         TIMEOUT.as_secs()
     );
-    let input = json!({
+    let text = json!({"type": "string"});
+    let number = json!({"type": "integer", "minimum": 1_u64});
+    let edit = json!({
         "type": "object",
-        "properties": {
-            "command": {"type": "string"},
-            "timeout_secs": {"type": "integer", "minimum": 1_u64, "description": timeout},
-        },
-        "required": ["command"],
+        "properties": {"old": text, "new": text},
+        "required": ["old", "new"],
         "additionalProperties": false,
     });
-    Ok(vec![ToolSpec {
-        name: NU.to_owned(),
-        description: fi_nu::GUIDE.to_owned(),
+    Ok(vec![
+        spec(
+            NU,
+            fi_nu::GUIDE,
+            &json!({
+                "command": text,
+                "timeout_secs": {"type": "integer", "minimum": 1_u64, "description": timeout},
+            }),
+            &["command"],
+        )?,
+        spec(
+            READ,
+            "Reads a file: whole lines of text, up to 16 KiB a call, or an image or a PDF. \
+             `offset` is the first line, `limit` the number of lines. A relative path starts at \
+             the working directory given in the system prompt.",
+            &json!({"path": text, "offset": number, "limit": number}),
+            &["path"],
+        )?,
+        spec(
+            EDIT,
+            "Replaces pieces of a file. Each `old` is the exact text, there once in the file as \
+             it is before the call; edits do not overlap. If one is wrong, nothing changes. A \
+             relative path starts at the working directory given in the system prompt.",
+            &json!({"path": text, "edits": {"type": "array", "items": edit, "minItems": 1_u64}}),
+            &["path", "edits"],
+        )?,
+        spec(
+            WRITE,
+            "Creates or replaces a file, and creates its directories. A relative path starts at \
+             the working directory given in the system prompt.",
+            &json!({"path": text, "content": text}),
+            &["path", "content"],
+        )?,
+    ])
+}
+
+/// A tool that takes an object of `properties`, of which `required` must be given.
+fn spec(
+    name: &str,
+    description: &str,
+    properties: &Value,
+    required: &[&str],
+) -> Result<ToolSpec, serde_json::Error> {
+    let input = json!({
+        "type": "object",
+        "properties": properties,
+        "required": required,
+        "additionalProperties": false,
+    });
+    Ok(ToolSpec {
+        name: name.to_owned(),
+        description: description.to_owned(),
         input: to_raw_value(&input)?,
-    }])
+    })
 }
 
 /// What runs a command.
@@ -97,6 +144,8 @@ pub struct Toolbox {
     shell: Mutex<Shell>,
     /// Where the full output of each call is saved.
     directory: PathBuf,
+    /// Where a relative path starts.
+    cwd: PathBuf,
 }
 
 impl Toolbox {
@@ -122,24 +171,59 @@ impl Toolbox {
             specs: specs().map_err(io::Error::from)?,
             shell: Mutex::new(shell),
             directory: directory.to_owned(),
+            cwd: cwd.to_owned(),
         })
     }
 
     async fn call(&self, call: &Call, cancel: &Cancel) -> Result<ToolOutput, ToolError> {
-        if call.name != NU {
-            return Err(ToolError::Unknown(call.name.clone()));
+        match Input::parse(&call.name, call.input.get())? {
+            Input::Nu { command, timeout } => self.nu(&command, timeout, cancel).await,
+            Input::Read {
+                path,
+                offset,
+                limit,
+            } => {
+                let content = match fi_tools::read(&self.cwd.join(path), offset, limit)? {
+                    Contents::Text { status, text } => {
+                        vec![Content::Text(status), Content::Text(text)]
+                    }
+                    Contents::Media { mime, data } => vec![Content::Media {
+                        mime: mime.to_owned(),
+                        data,
+                    }],
+                };
+                Ok(ToolOutput {
+                    content,
+                    failed: false,
+                })
+            }
+            Input::Edit { path, edits } => {
+                let said = fi_tools::edit(&self.cwd.join(path), &edits)?;
+                Ok(reply(said, false))
+            }
+            Input::Write { path, content } => {
+                let said = fi_tools::write(&self.cwd.join(path), &content)?;
+                Ok(reply(said, false))
+            }
         }
-        let Input { command, timeout } = Input::parse(call.input.get())?;
+    }
+
+    async fn nu(
+        &self,
+        command: &str,
+        timeout: Duration,
+        cancel: &Cancel,
+    ) -> Result<ToolOutput, ToolError> {
         let mut shell = self.shell.lock().await;
         let Shell {
             ref mut nu,
             ref mut rtk,
         } = *shell;
-        let externals = nu.externals(&command);
+        let externals = nu.externals(command);
         let source = tokio::select! {
             biased;
             () = cancelled(cancel) => return Ok(reply(CANCELLED.to_owned(), true)),
-            source = rtk.rewrite(&command, &externals) => source,
+            source = rtk.rewrite(command, &externals) => source,
         };
         let (path, log) = create_output(&self.directory)?;
         let watched: File = log
@@ -148,7 +232,7 @@ impl Toolbox {
         let mut why: Option<String> = None;
         let stop = async { why = Some(must_stop(cancel, timeout, &watched).await) };
         let ended = nu.run(&source, log, stop).await.map_err(ToolError::Run)?;
-        let mut text = limited(&path).map_err(|source| ToolError::Read { path, source })?;
+        let mut text = limited(&path).map_err(|source| ToolError::Output { path, source })?;
         if let Some(why) = why {
             if !text.ends_with('\n') {
                 text.push('\n');
@@ -168,39 +252,6 @@ impl Tools for Toolbox {
         self.call(call, cancel)
             .await
             .unwrap_or_else(|error| reply(explain(&error), true))
-    }
-}
-
-/// The input of `nu`.
-struct Input {
-    command: String,
-    timeout: Duration,
-}
-
-impl Input {
-    fn parse(input: &str) -> Result<Self, ToolError> {
-        let fields: Map<String, Value> = serde_json::from_str(input).map_err(ToolError::Input)?;
-        let mut command: Option<String> = None;
-        let mut timeout = TIMEOUT;
-        for (name, value) in fields {
-            match name.as_str() {
-                "command" => {
-                    command = Some(value.as_str().ok_or(ToolError::Command)?.to_owned());
-                }
-                "timeout_secs" => {
-                    let seconds: u64 = value
-                        .as_u64()
-                        .filter(|seconds| *seconds > 0)
-                        .ok_or(ToolError::Timeout)?;
-                    timeout = Duration::from_secs(seconds);
-                }
-                _ => return Err(ToolError::Field(name)),
-            }
-        }
-        Ok(Self {
-            command: command.ok_or(ToolError::Command)?,
-            timeout,
-        })
     }
 }
 
