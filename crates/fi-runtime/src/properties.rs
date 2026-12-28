@@ -4,11 +4,11 @@ use proptest::prelude::*;
 
 use crate::{output::limited, toolbox::put};
 
-/// Code around external commands. It does not end with `^`, which would belong to the command after
-/// it.
+/// Code around external commands. Like a command, it does not end with `^`, which would belong to
+/// the command after it.
 const OUTSIDE: &str = "((.|\n){0,6}[^^])?";
 /// A command, never empty.
-const COMMAND: &str = "(.|\n){1,6}";
+const COMMAND: &str = "(.|\n){0,5}[^^]";
 
 /// Any bytes, and any text, of up to 40 KiB.
 fn saved() -> impl Strategy<Value = Vec<u8>> {
