@@ -13,8 +13,8 @@ use anthropic::{
             BetaImageBlockParam, BetaMessage, BetaMessageParam, BetaOutputConfig,
             BetaRequestDocumentBlock, BetaSystemMessageOutputConfig, BetaSystemMessageParam,
             BetaSystemMessageParamContentBlock, BetaTextBlockParam, BetaTool, BetaToolInputSchema,
-            BetaToolResultBlockParam, BetaToolResultBlockParamContentItem, BetaToolUnion,
-            BetaToolUseBlockParam, MessageCreateParams, MessageCreateSystem,
+            BetaToolResultBlockParam, BetaToolResultBlockParamContentItem, BetaToolUseBlockParam,
+            MessageCreateParams, MessageCreateSystem,
         },
     },
 };
@@ -29,6 +29,7 @@ const MAX_TOKENS: i64 = 128_000;
 pub(crate) fn params(
     credential: Credential,
     model: &str,
+    lifetime: CacheLifetime,
     request: Request<'_>,
 ) -> Result<MessageCreateParams, AnthropicError> {
     let mut messages: Vec<BetaMessageParam> = Vec::new();
@@ -79,21 +80,28 @@ pub(crate) fn params(
             Entry::Compaction(Compaction::Native { .. }) => return Err(AnthropicError::Compaction),
         }
     }
-    let tools: Vec<BetaToolUnion> = request
+    let cache = cache_control(lifetime);
+    let mut tools: Vec<BetaTool> = request
         .preamble
         .tools
         .iter()
         .map(|spec| tool(credential, spec))
         .collect::<Result<_, _>>()?;
+    // Other sessions share the tools, and those of the same directory the system prompt too.
+    if let Some(last) = tools.pop() {
+        tools.push(last.cache_control(cache.clone()));
+    }
     let mut betas = match credential {
         Credential::Key => Vec::new(),
         Credential::Login => claude_code::betas(),
     };
     betas.push(AnthropicBeta::MidConversationOutputConfig2026_07_01);
     let mut params = MessageCreateParams::new(model, messages, MAX_TOKENS)
-        .system(system(credential, request.preamble.system, request.entries))
+        .system(system(credential, request, cache.clone()))
         .tools(tools)
         .betas(betas)
+        // Moves forward with the conversation.
+        .cache_control(cache)
         .diagnostics(BetaDiagnosticsParam::new().previous_message_id(previous));
     if let Some(level) = effort {
         params = params.output_config(BetaOutputConfig::new().effort(effort_level(level)));
@@ -102,7 +110,7 @@ pub(crate) fn params(
 }
 
 /// What keeps the prompt of a request in the cache.
-pub(crate) fn cache_control(lifetime: CacheLifetime) -> BetaCacheControl {
+fn cache_control(lifetime: CacheLifetime) -> BetaCacheControl {
     let ttl = match lifetime {
         CacheLifetime::OneHour => BetaCacheControlEphemeralTtl::OneHour,
         CacheLifetime::FiveMinutes => BetaCacheControlEphemeralTtl::FiveMinutes,
@@ -110,21 +118,24 @@ pub(crate) fn cache_control(lifetime: CacheLifetime) -> BetaCacheControl {
     BetaCacheControl::Ephemeral(BetaCacheControlEphemeral::new().ttl(ttl))
 }
 
-fn system(credential: Credential, system: &str, entries: &[Entry]) -> MessageCreateSystem {
-    match credential {
-        Credential::Key => system.into(),
-        Credential::Login => {
-            let mut blocks = vec![
-                BetaTextBlockParam::new(claude_code::billing(first_user_text(entries))),
-                BetaTextBlockParam::new(claude_code::IDENTITY),
-            ];
-            // The API rejects an empty block.
-            if !system.is_empty() {
-                blocks.push(BetaTextBlockParam::new(system));
-            }
-            MessageCreateSystem::Blocks(blocks)
-        }
+fn system(
+    credential: Credential,
+    request: Request<'_>,
+    cache: BetaCacheControl,
+) -> MessageCreateSystem {
+    let mut blocks = match credential {
+        Credential::Key => Vec::new(),
+        // The first one differs between sessions, and the cache is shared all the same.
+        Credential::Login => vec![
+            BetaTextBlockParam::new(claude_code::billing(first_user_text(request.entries))),
+            BetaTextBlockParam::new(claude_code::IDENTITY),
+        ],
+    };
+    // The API rejects an empty block.
+    if !request.preamble.system.is_empty() {
+        blocks.push(BetaTextBlockParam::new(request.preamble.system).cache_control(cache));
     }
+    MessageCreateSystem::Blocks(blocks)
 }
 
 /// The first text of the first message sent with the role of the user.
@@ -253,7 +264,7 @@ fn effort_level(effort: Effort) -> BetaEffortLevel {
     }
 }
 
-fn tool(credential: Credential, spec: &ToolSpec) -> Result<BetaToolUnion, AnthropicError> {
+fn tool(credential: Credential, spec: &ToolSpec) -> Result<BetaTool, AnthropicError> {
     let schema: BetaToolInputSchema =
         serde_json::from_str(spec.input.get()).map_err(|source| AnthropicError::Schema {
             name: spec.name.clone(),
@@ -262,6 +273,5 @@ fn tool(credential: Credential, spec: &ToolSpec) -> Result<BetaToolUnion, Anthro
     Ok(BetaTool::new(sent_name(credential, &spec.name), schema)
         .description(spec.description.clone())
         // The input of a long `write` would else only arrive once it is complete.
-        .eager_input_streaming(true)
-        .into())
+        .eager_input_streaming(true))
 }

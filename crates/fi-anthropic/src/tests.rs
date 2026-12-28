@@ -171,6 +171,7 @@ fn messages(entries: &[Entry]) -> Result<Value, AnthropicError> {
     let params = request::params(
         Credential::Key,
         DEFAULT_MODEL,
+        CacheLifetime::OneHour,
         Request { preamble, entries },
     )?;
     Ok(serde_json::to_value(params).unwrap()["messages"].take())
@@ -265,9 +266,11 @@ async fn every_request_starts_with_the_one_before() {
     let body = last.json();
     assert_eq!(body["model"], DEFAULT_MODEL);
     assert_eq!(body["max_tokens"], 128_000_i64);
+    let cached = json!({"type": "ephemeral", "ttl": "1h"});
+    assert_eq!(body["cache_control"], cached);
     assert_eq!(
-        body["cache_control"],
-        json!({"type": "ephemeral", "ttl": "1h"})
+        body["system"],
+        json!([{"type": "text", "text": "Be brief.", "cache_control": cached}])
     );
     assert_eq!(body["output_config"], json!({"effort": "high"}));
     assert_eq!(body.get("thinking"), None);
@@ -291,10 +294,14 @@ async fn five_minutes_of_cache_change_only_the_lifetime() {
         let beta: Option<String> = request.header("anthropic-beta").map(str::to_owned);
         requests.push((request.json(), beta));
     }
-    let [(mut hour, hour_beta), (minutes, minutes_beta)] = <[_; 2]>::try_from(requests).unwrap();
-    assert_eq!(hour["cache_control"]["ttl"], "1h");
-    hour["cache_control"]["ttl"] = json!("5m");
-    assert_eq!(hour.to_string(), minutes.to_string());
+    let [(hour, hour_beta), (minutes, minutes_beta)] = <[_; 2]>::try_from(requests).unwrap();
+    let (one_hour, five_minutes) = (r#""ttl":"1h""#, r#""ttl":"5m""#);
+    // After the tools, after the system prompt, and at the end.
+    assert_eq!(hour.to_string().matches(one_hour).count(), 3);
+    assert_eq!(
+        hour.to_string().replace(one_hour, five_minutes),
+        minutes.to_string()
+    );
     assert_eq!(hour_beta, minutes_beta);
     assert_eq!(CacheLifetime::OneHour.duration().as_secs(), 3600);
     assert_eq!(CacheLifetime::FiveMinutes.duration().as_secs(), 300);

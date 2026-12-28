@@ -98,15 +98,19 @@ async fn a_login_request_is_that_of_claude_code() {
         assert_eq!(sent.header(name), value, "{name}");
     }
     let body = sent.json();
+    let cached = json!({"type": "ephemeral", "ttl": "1h"});
     assert_eq!(
         body["system"],
         json!([
             {"type": "text", "text": billing("go")},
             {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."},
-            {"type": "text", "text": "Be brief."},
+            {"type": "text", "text": "Be brief.", "cache_control": cached},
         ])
     );
     assert_eq!(names(&body), ["Read", "echo"]);
+    // Only the last tool, since the point covers those before it.
+    assert_eq!(body["tools"][0].get("cache_control"), None);
+    assert_eq!(body["tools"][1]["cache_control"], cached);
     assert!(!format!("{provider:?}").contains("access-1"));
 }
 
@@ -130,7 +134,8 @@ async fn a_key_request_has_nothing_of_it() {
         Some("mid-conversation-output-config-2026-07-01")
     );
     let body = sent.json();
-    assert_eq!(body["system"], "Be brief.");
+    assert_eq!(body["system"].as_array().unwrap().len(), 1);
+    assert_eq!(body["system"][0]["text"], "Be brief.");
     assert_eq!(names(&body), ["read", "echo"]);
 }
 
@@ -167,7 +172,13 @@ fn the_fingerprint_is_of_the_first_text_that_is_sent() {
         preamble,
         entries: &entries,
     };
-    let params = request::params(Credential::Login, DEFAULT_MODEL, request).unwrap();
+    let params = request::params(
+        Credential::Login,
+        DEFAULT_MODEL,
+        CacheLifetime::OneHour,
+        request,
+    )
+    .unwrap();
     assert_eq!(
         serde_json::to_value(params).unwrap()["system"][0]["text"],
         billing("go")

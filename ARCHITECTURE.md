@@ -427,7 +427,7 @@ All of this section lives in `fi-anthropic`. No other crate knows a Claude heade
 
 Reading a token from the cache costs 5% of its price on Opus and Sonnet 5.6, so nearly all of a long session's input should be read from it. A request can only read what an earlier one sent, byte for byte, from the start.
 
-- **One breakpoint**, top-level `cache_control`, which moves forward with the conversation.
+- **Three breakpoints.** The top-level `cache_control` moves forward with the conversation. One after the tools is shared by all sessions of a model, and one after the system prompt by those with the same prompt, so a new or a compacted session does not write them again.
 - **Kept for 1 hour** (`anthropic.cache`). Writing costs 2x instead of 1.25x, but waiting for the user or for a long command does not lose the cache.
 - **Nothing varies during a session** except `messages` and `diagnostics`: same model, `max_tokens`, betas, effort at the top level, `system` and `tools`. The system prompt holds no date.
 - **Every request names the previous response** in `diagnostics`. When Anthropic answers that the start of the request changed, fi prints it. Since fi is append-only, that is a bug, except after a change of model.

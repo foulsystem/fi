@@ -274,7 +274,18 @@ Compacting from 100k after a pause saves 13% for 15% more compactions, so it is 
 
 This table is not comparable with the first: it replaces your real compactions with simulated ones.
 
-**Why one breakpoint is enough.** Anthropic looks back 20 blocks for an earlier entry, and a run of tool calls or of results counts as one block. A turn adds two or three.
+**Why one breakpoint is enough inside a session.** Anthropic looks back 20 blocks for an earlier entry, and a run of tool calls or of results counts as one block. A turn adds two or three.
+
+**Between sessions** it is not. Measured on 2026-12-28 with a subscription login, on the first request of a second session, of about 5,130 tokens:
+
+| Breakpoints | Read from the cache |
+|---|---|
+| at the end only | 0 |
+| also after the tools | 1,774 |
+| also after the system prompt | 5,049 |
+| the same, in another directory | 1,774 |
+
+Per new session within the hour, that saves about 4 cents on Opus 5.6, and more with long instructions or many skills. The first system block of a login has a fingerprint of the first message. Prompts with other fingerprints read the same tokens, so it does not get in the way. A session started before this change went on from its cache.
 
 **Replaying through the SDK is stable.** A stored response, including an unknown block type and unusual numbers, gave the same JSON on every replay, and each request started with the whole previous one. The SDK does rewrite numbers once (`1e2` becomes `100.0`), before the response is stored.
 

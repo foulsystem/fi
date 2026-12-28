@@ -228,8 +228,7 @@ impl Provider for Anthropic {
             Credential::Key => &[],
             Credential::Login => request.preamble.tools,
         };
-        let params = request::params(self.credential, &self.model, request)?
-            .cache_control(request::cache_control(self.cache));
+        let params = request::params(self.credential, &self.model, self.cache, request)?;
         let mut retried: u32 = 0;
         let message = loop {
             let error = match self.message(params.clone(), session, events).await {
