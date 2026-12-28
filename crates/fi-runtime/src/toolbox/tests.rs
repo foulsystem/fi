@@ -22,7 +22,7 @@ use tokio::{
     time,
 };
 
-use super::{MOST_OUTPUT, Toolbox, overflows};
+use super::{Toolbox, overflows};
 
 /// Where the tools of these tests look for programs: not where rtk is installed.
 const PATH: &str = "/usr/bin:/bin";
@@ -290,13 +290,32 @@ async fn the_reason_of_a_stop_shows_after_a_long_output() {
 }
 
 #[tokio::test]
+async fn the_reason_of_a_stop_has_its_own_line() {
+    let scratch = Scratch::new("silent");
+    let (_sender, cancel) = watch::channel(false);
+    let input = r#"{"command":"try { ^sleep 60 }","timeout_secs":1}"#;
+    let (_, text) = answer(&scratch.tools(PATH), &call("c", "nu", input), &cancel).await;
+    assert_eq!(text, "(no output)\ntimed out after 1 s");
+}
+
+#[tokio::test]
+async fn a_missing_session_directory_is_an_error() {
+    let scratch = Scratch::new("missing");
+    let tools = scratch.tools(PATH);
+    fs::remove_dir(scratch.0.join("session")).unwrap();
+    let (failed, text) = nu(&tools, "1").await;
+    assert!(failed);
+    assert!(text.starts_with("cannot create the output file"), "{text}");
+}
+
+#[tokio::test]
 async fn more_than_1_gib_of_output_stops() {
     let scratch = Scratch::new("overflow");
     let log = File::create(scratch.0.join("log")).unwrap();
     let soon = Duration::from_millis(600);
-    log.set_len(MOST_OUTPUT).unwrap();
+    log.set_len(1_073_741_824).unwrap();
     assert!(time::timeout(soon, overflows(&log)).await.is_err());
-    log.set_len(MOST_OUTPUT + 1).unwrap();
+    log.set_len(1_073_741_825).unwrap();
     assert!(time::timeout(soon, overflows(&log)).await.is_ok());
 }
 

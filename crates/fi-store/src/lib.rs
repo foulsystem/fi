@@ -527,6 +527,15 @@ mod tests {
     }
 
     #[test]
+    fn a_session_without_a_place_for_its_directory_is_refused() {
+        let scratch = Scratch::new("no-place");
+        let store = Store::open(&scratch.0).unwrap();
+        fs::remove_dir(scratch.0.join("sessions")).unwrap();
+        let error = store.create(Path::new("/tmp"), "system", &[]).unwrap_err();
+        assert!(matches!(error, StoreError::Directory { .. }), "{error:?}");
+    }
+
+    #[test]
     fn the_directory_of_a_session_has_mode_0700() {
         let scratch = Scratch::new("session-mode");
         let session = scratch.session();
