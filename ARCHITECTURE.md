@@ -2,7 +2,7 @@
 
 A minimal coding agent: a loop, four tools, Nushell built in as the shell, SQLite as the default memory, Claude as the first provider.
 
-Status: steps 1 to 6 of the build order are in place, and continuing, branching and deleting a session and the files the model has seen, from step 7. The live checks of steps 2 and 3 passed on 2026-12-27, those of steps 4 to 6 and of the first part of step 7 on 2026-12-28. Read [docs/THINKING.md](docs/THINKING.md) before reversing a decision here: it holds the measurements and the options already rejected.
+Status: steps 1 to 7 of the build order are in place. The live checks of steps 2 and 3 passed on 2026-12-27, those of steps 4 to 7 on 2026-12-28. Read [docs/THINKING.md](docs/THINKING.md) before reversing a decision here: it holds the measurements and the options already rejected.
 
 ## Shape
 
