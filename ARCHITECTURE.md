@@ -189,9 +189,9 @@ Built once, when a session starts, then [stored](#append-only):
 
 The `XDG_*` variables move them. fi creates its data and state directories with mode 0700, because the database and the saved outputs hold whatever the commands printed. It warns when other users can read an `mcp.toml` that has an `env` table.
 
-**One process per session.** A prompt holds an exclusive lock on `lock` (`std::fs::File::try_lock`) from before it reads the context until its last append. A second process fails at once with `session 42 is in use`. The system releases the lock when a process dies, so `kill -9` leaves nothing to clean up.
+**One process per session.** A prompt holds an exclusive lock on `lock` (`std::fs::File::try_lock`) from before it reads the context until its last append. A second process fails at once with `session 42 is in use`. The system releases the lock when a process dies, so `kill -9` leaves nothing to clean up. Taking the lock also sets the file's modification time, which says which session was used last. Reading with `fi entries` takes no lock, so that `recall` can run inside a prompt.
 
-**Deletion.** `fi rm <id>` takes the lock, deletes the session from the store, then its directory. Nothing else deletes outputs, since stored entries name those files.
+**Deletion.** `fi rm <id>` takes the lock, deletes the session from the store, then its directory. In SQLite the deleted pages are overwritten, and foreign keys are off for that one transaction, because [checking them reads the whole table for each entry](docs/THINKING.md#deleting-a-session). Nothing else deletes outputs, since stored entries name those files.
 
 **API keys stay out of commands.** `fi` removes `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` from the environment it gives to Nushell, MCP servers and extensions. This prevents accidents, such as a command that prints its environment. It does not stop a hostile command, which runs as the user and can read `auth.json`.
 
@@ -320,7 +320,7 @@ Later steps add three kinds: `Tools` (tools added or removed during a session), 
 - **UUID:** each session also has a random one, stored with it. It is the session id the provider gets, so a session keeps it when it is resumed. People use the number.
 - **Existing sessions** keep their format. The setting only applies to new ones, and `fi -c` finds both.
 - **JSON everywhere:** an entry is the same JSON in each format, so `native` keeps its bytes. A format may only turn a line break between two JSON tokens into a space.
-- **Reading from outside:** `fi entries <id>` prints a session as JSON lines, whatever its format. `recall` uses it.
+- **Reading from outside:** `fi entries <id>` prints a session as JSON lines, whatever its format: the lines of a `session.jsonl`, every branch included. `recall` uses it.
 
 A JSONL file is only appended to. A line holds `id`, `parent`, `created_at` and the entry under its kind; `{"head": 12}` moves the head. Each append is synced. A last line cut by a crash is dropped at the next append.
 
@@ -349,7 +349,7 @@ create table entry (
 ) strict;
 ```
 
-A session is a tree. `head` is the active leaf, and branching means pointing `head` at an older entry. Context is a recursive query from `head` through `parent`, stopping at the first `Compaction`. Compacted entries stay in the database.
+A session is a tree. `head` is the active leaf, and branching means pointing `head` at an older entry. If that entry holds calls, they are answered as after a kill. Context is a recursive query from `head` through `parent`, stopping at the first `Compaction`. Compacted entries stay in the database.
 
 **Versions:** `user_version` holds the version of the schema, and each version has its module, `sqlite/v1.rs`, `sqlite/v2.rs`. A module changes what the one before it left, and never changes once released. An empty database goes through all of them, so old and new ones end up with the same schema. A later module may use the code of an earlier one.
 
@@ -731,13 +731,18 @@ The user's shell is the UI:
 
 ```text
 fi "fix the failing test"      new session in this directory
-fi -c "now add a test for it"  continue the latest one
+fi -c "now add a test for it"  continue the session last used in this directory
 fi -c                          resume a prompt that was interrupted or reached `max_turns`
+fi -s 42 "…"                   continue session 42, in its own directory
+fi -s 42 --from 1253 "…"       branch: continue it from its entry 1253
+fi entries 42                  print a session as JSON lines, with the numbers of its entries
 fi rm 42                       delete a session
 fi acp                         serve an editor
 ```
 
-fi prints the session's number when it starts.
+fi prints the session's number when it starts. Without a prompt, a session continues only if its last entry waits for the model, a `User` or a `Results`. Otherwise fi says that there is nothing to resume and changes nothing.
+
+A continued session keeps its stored system prompt, tools and directory. The model comes from `config.toml`. So does the effort: if it differs from the session's, an `Effort` entry goes before the new prompt.
 
 Text goes to stdout, one line per tool call to stderr. `fi-core` reports through a channel of events, so a TUI can read the same channel later.
 
