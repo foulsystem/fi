@@ -141,6 +141,7 @@ After a change of `Cargo.lock`, `just vet-exempt` records the crates that nobody
 model = "claude-opus-5-6"
 effort = "high"
 max_turns = 200              # per prompt; `fi -c` continues
+trust = []                   # directories whose projects may replace the system prompt
 
 [web]
 model = "claude-haiku-5-5"   # runs web_search and web_fetch
@@ -168,17 +169,17 @@ level = "info"
 
 An unknown key is an error that names it, so a typo cannot pass silently. A key exists from the step that uses it: until then it is unknown too. MCP servers have their own file, [`mcp.toml`](#mcp).
 
-**No trust store.** fi takes only text from a project: `AGENTS.md` or `CLAUDE.md`, and skills. It never reads `config.toml`, `mcp.toml` or extensions from one, because a cloned repository could then start commands or change where requests go. So there is nothing to ask the user to trust. Text can still mislead the model, and only isolation protects from that.
+**Trust.** From any project, fi takes only text that is added to the prompt: `AGENTS.md` or `CLAUDE.md`, and skills. `.fi/SYSTEM.md` replaces the prompt, so it is read only under a directory listed in `trust`, such as `"~/src/github.com/spnngl"`. An entry is absolute or starts with `~/`, and covers everything below it. Both sides are compared as real paths, so a link cannot get around the list.
+
+fi does not ask: when it leaves out a `.fi/SYSTEM.md`, it says so on stderr with the line to add. It never reads `config.toml`, `mcp.toml` or extensions from a project, trusted or not, because they could start commands or change where requests go. Text can still mislead the model, and only isolation protects from that.
 
 ### System prompt
 
 Built once, when a session starts, then [stored](#append-only):
 
-1. `~/.config/fi/SYSTEM.md` if it exists and is not blank, else fi's own prompt. It replaces all of fi's prompt, but nothing below.
+1. The first of these that exists and is not blank: the nearest `.fi/SYSTEM.md` from the working directory up to the root of the repository, if [trusted](#configuration); `~/.config/fi/SYSTEM.md`; fi's own prompt. A `SYSTEM.md` replaces all of fi's prompt, but nothing below.
 2. The instructions: those of `~/.config/fi/`, then those of each directory from the root of the repository down to the working directory. In each, `AGENTS.md`, or `CLAUDE.md` when there is none.
 3. The working directory.
-
-A project cannot replace the prompt. pi allows it with `.pi/SYSTEM.md`, but only in a project the user trusts, and fi has no such question.
 
 ## Files
 
