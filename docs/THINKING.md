@@ -412,6 +412,10 @@ You asked for `tracing` and `metrics` on 2026-12-27. Both cost little: Nushell a
 
 **`DebuggingRecorder` in production.** Its name says tests, but it does what is needed: a snapshot returns the values and resets them, so memory stays bounded. Tested with `tracing-subscriber`'s JSON output, in one file.
 
+**One file for all processes.** Tested on 2026-12-28: four processes wrote 2,404 lines to the same file at once. None was broken, and the token counts added up.
+
+**`FI_LOG` is a level, not a filter.** With a free filter, `trace` made Nushell's parser write part of a command to the log. With other crates held at `warn`, it did not.
+
 **OpenTelemetry waits.** Exporting traces takes `opentelemetry-otlp` (11 crates) and `tracing-opentelemetry` (2). Metrics cannot follow yet: both exporters on crates.io, `metrics-exporter-opentelemetry` 0.2.2 and `metrics-exporter-otel` 0.3.1, need `metrics` 0.24. Because only `fi` installs the outputs, adding this later touches one crate.
 
 The Anthropic SDK emits only warnings, so fi writes the request spans itself.
@@ -507,6 +511,7 @@ If all you want is a prompt with history, `reedline` is already compiled in as p
 | Hash-anchored edits | extra tokens on every line read; exact unique match works in pi |
 | Command gating by syntax tree | not a security boundary; a container is |
 | Snapshot of the files before each turn, to undo with the conversation | fast enough with a separate git index: 0.04 s on fi, 0.05 s on Nushell's 2,640 files (0.4 s the first time). But it misses ignored files and anything outside the repository, and restoring would overwrite what the user changed meanwhile. Come back to it with `fi-tui`, where going back is one key |
+| The same with [jj](https://github.com/jj-vcs/jj), asked on 2026-12-28 | later, with `fi-tui`, and only where the user already uses jj. Its operation log does most of the work: fi would store the operation id with an entry, and `jj op restore` brings the files and commits back. Tested with jj 0.48 on a Git repository: 0.05 s a snapshot on Nushell's repository. It was not exact: an ignored file kept the agent's change, a 2 MB file was deleted because jj does not snapshot new files above 1 MiB, what was staged was no longer staged, and Git was left on a detached HEAD. `jj git init` also changes the repository, so fi must never run it by itself |
 | Repository trust store | fi runs nothing that a project provides, see [Configuration](../ARCHITECTURE.md#configuration) |
 | zstd and MessagePack payloads | plain JSON can be queried by hand, see [Other projects reviewed](#other-projects-reviewed) |
 | Full-text index for recall | a regex over one session's entries is enough; add an index when it is slow |
