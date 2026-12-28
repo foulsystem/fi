@@ -1,5 +1,7 @@
 //! Sessions and their entries in `SQLite`, and the directory of each session.
 
+mod sqlite;
+
 use std::{
     collections::BTreeMap,
     fs::DirBuilder,
@@ -14,29 +16,7 @@ use rusqlite::{Connection, TransactionBehavior, params};
 use serde_json::value::RawValue;
 use uuid::Uuid;
 
-/// The version of [`SCHEMA`], kept in `user_version`.
-const VERSION: i64 = 2;
-
-const SCHEMA: &str = "
-create table session (
-  id         integer primary key,
-  uuid       text    not null,
-  cwd        text    not null,
-  created_at integer not null,
-  system     text    not null,
-  tools      text    not null,
-  head       integer references entry(id)
-) strict;
-
-create table entry (
-  id         integer primary key,
-  session    integer not null references session(id),
-  parent     integer references entry(id),
-  created_at integer not null,
-  kind       text    not null,
-  body       text    not null
-) strict;
-";
+use crate::sqlite::VERSION;
 
 /// From the head of a session back to its last compaction, oldest first.
 const CONTEXT: &str = "
@@ -138,7 +118,7 @@ impl Store {
         connection
             .pragma_update(None, "foreign_keys", true)
             .map_err(failed)?;
-        let found = migrate(&mut connection).map_err(failed)?;
+        let found = sqlite::upgrade(&mut connection).map_err(failed)?;
         if found != VERSION {
             return Err(StoreError::Version { path, found });
         }
@@ -209,38 +189,6 @@ impl Store {
             }
         }
     }
-}
-
-/// Creates the schema of an empty database, and brings that of an older one up to date. Returns
-/// the version the database has then.
-fn migrate(connection: &mut Connection) -> Result<i64, rusqlite::Error> {
-    // Immediate, so that two processes do not both find the database empty.
-    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let found: i64 = transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    match found {
-        0 => transaction.execute_batch(SCHEMA)?,
-        1 => name_sessions(&transaction)?,
-        _ => return Ok(found),
-    }
-    transaction.pragma_update(None, "user_version", VERSION)?;
-    transaction.commit()?;
-    Ok(VERSION)
-}
-
-/// Version 2: a session has a UUID.
-fn name_sessions(connection: &Connection) -> Result<(), rusqlite::Error> {
-    connection.execute_batch("alter table session add column uuid text not null default ''")?;
-    let sessions: Vec<i64> = connection
-        .prepare("select id from session")?
-        .query_map([], |row| row.get(0))?
-        .collect::<Result<_, _>>()?;
-    for id in sessions {
-        connection.execute(
-            "update session set uuid = ?2 where id = ?1",
-            params![id, Uuid::new_v4().to_string()],
-        )?;
-    }
-    Ok(())
 }
 
 /// One session, and the journal of its loop.
@@ -538,35 +486,6 @@ mod tests {
         let given = sessions.map(|session| session.preamble().session);
         assert_ne!(given[0], given[1]);
         assert_eq!(uuids(&scratch), given);
-    }
-
-    #[test]
-    fn a_database_of_version_1_gets_uuids_and_keeps_its_sessions() {
-        let scratch = Scratch::new("version-1");
-        let mut session = scratch.session();
-        session.append(&text("a")).unwrap();
-        drop(session);
-        scratch.session();
-        Connection::open(scratch.0.join("fi.db"))
-            .unwrap()
-            .execute_batch("alter table session drop column uuid; pragma user_version = 1")
-            .unwrap();
-
-        let store = Store::open(&scratch.0).unwrap();
-        let given = uuids(&scratch);
-        assert_eq!(given.len(), 2);
-        assert_ne!(given[0], given[1]);
-        assert!(!given.contains(&Uuid::nil()));
-        let entries: i64 = store
-            .connection
-            .query_row("select count(*) from entry where session = 1", [], |row| {
-                row.get(0)
-            })
-            .unwrap();
-        assert_eq!(entries, 1);
-        // Only once.
-        assert_eq!(scratch.session().id(), 3);
-        assert_eq!(uuids(&scratch)[..2], given);
     }
 
     #[test]
