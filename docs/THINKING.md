@@ -504,6 +504,16 @@ nextest accepts `--cargo-message-format short`, but documents it as an alias of 
 
 **Static Linux.** The shared workflows release Linux binaries for musl only. Nushell, SQLite and the SDK build and run there: a 42 MB static binary, tested on arm64 in Alpine. A clean build took 7 min 35 s in Docker on this Mac.
 
+**Its time in CI.** On a pull request the x86_64 build took 19 minutes, all of it compiling without a cache. One clean arm64 build each, in Docker on this Mac with 4 cores:
+
+| Build | Time |
+|---|---|
+| as before | 4 min 22 s |
+| rustc on mimalloc instead of musl's allocator | 3 min 17 s |
+| the same, without optimisation | 1 min 16 s |
+
+So pull requests run the last one (`just musl-check`): the job only checks that the binary is static and starts. `main` builds the optimised one. A cache was not added, because the repository already uses the 10 GB that GitHub gives.
+
 ## Terminal UI
 
 [ratatui](https://github.com/ratatui/ratatui) fits, once the command line is no longer enough:
