@@ -14,7 +14,8 @@ One binary, no required runtime dependency, built from a workspace of small crat
 | `fi-anthropic` | the Messages API, `fi login`, everything specific to Claude | `fi-core` | `anthropic` |
 | `fi-store` | sessions and entries, in SQLite or JSONL | `fi-core` | `rusqlite` |
 | `fi-nu` | the embedded Nushell engine: run, cancel, NUON | nothing | `nu-*` |
-| `fi-tools` | `read`, `edit`, `write`, the output limit | nothing | none |
+| `fi-tools` | `read`, `edit`, `write`, and which lines of a file the model has seen | nothing | `similar`, `tempfile`, `base64` |
+| `fi-extension` | fi's own optional additions, one module each; the first is `rtk` | nothing | `tokio` (`process`) |
 | `fi-compaction` | the compacted view, one module per algorithm | nothing | none |
 | `fi-runtime` | a working session: system prompt, built-in tools, `recall`, when to compact | all above except `fi-anthropic` | none of its own |
 | `fi` | the binary: arguments, paths, choice of provider, printing | `fi-core`, `fi-store`, `fi-runtime`, `fi-anthropic` | `clap` |
@@ -26,6 +27,7 @@ fi ─┬─ fi-anthropic ────────────┐
     └─ fi-runtime ─┬─ fi-store ─┴─ fi-core
                    ├─ fi-nu
                    ├─ fi-tools
+                   ├─ fi-extension
                    └─ fi-compaction
 ```
 
@@ -39,6 +41,7 @@ Rules:
 - Every crate may emit `tracing` and `metrics`. Only `fi` decides where they go.
 - `deny.toml` allows `anthropic` only under `fi-anthropic`, `nu-command` only under `fi-nu`, `rmcp` only under `fi-mcp`, and `agent-client-protocol` only under `fi-acp`.
 - A new crate needs a use on its own, or a heavy dependency to contain. Otherwise it is a module.
+- `fi-extension` takes what fi works without and a setting turns off. `fi-runtime` calls each one where it acts. There is no common trait until two of them act at the same place. Extensions written by others are for `fi-piext` and `fi-mcp`.
 
 Dependencies:
 
@@ -126,7 +129,7 @@ After a change of `Cargo.lock`, `just vet-exempt` records the crates that nobody
 
 ### Tests and benchmarks
 
-**Property tests** use `proptest`, for functions whose rule holds for any input: which commands rtk may see, the output limit, the storage formats, `edit`. They run in `just check`.
+**Property tests** use `proptest`, for functions whose rule holds for any input: which commands rtk may see, the output limit, the storage formats, `edit`, the lines already shown. They run in `just check`.
 
 **Benchmarks** use `gungraun`, which counts instructions and allocations, so results do not depend on the machine's load. It needs Valgrind, which this Mac lacks, so `just gungraun` runs it in a container, as foulwaf does. It covers only what fi computes itself: the compaction view, building the context from SQLite, and NUON output.
 
@@ -153,6 +156,9 @@ format = "sqlite"            # or "jsonl", for new sessions
 [nu]
 rtk = true                   # filter command output, when rtk is installed
 
+[read]
+skip_shown = true            # leave out the lines the model has already seen
+
 [anthropic]
 cache = "1h"                 # or "5m", cheaper for short sessions
 
@@ -162,13 +168,23 @@ level = "info"
 
 An unknown key is an error that names it, so a typo cannot pass silently. A key exists from the step that uses it: until then it is unknown too. MCP servers have their own file, [`mcp.toml`](#mcp).
 
-**No trust store.** fi takes only text from a project: `AGENTS.md` and skills. It never reads `config.toml`, `mcp.toml` or extensions from one, because a cloned repository could then start commands or change where requests go. So there is nothing to ask the user to trust. Text can still mislead the model, and only isolation protects from that.
+**No trust store.** fi takes only text from a project: `AGENTS.md` or `CLAUDE.md`, and skills. It never reads `config.toml`, `mcp.toml` or extensions from one, because a cloned repository could then start commands or change where requests go. So there is nothing to ask the user to trust. Text can still mislead the model, and only isolation protects from that.
+
+### System prompt
+
+Built once, when a session starts, then [stored](#append-only):
+
+1. `~/.config/fi/SYSTEM.md` if it exists and is not blank, else fi's own prompt. It replaces all of fi's prompt, but nothing below.
+2. The instructions: those of `~/.config/fi/`, then those of each directory from the root of the repository down to the working directory. In each, `AGENTS.md`, or `CLAUDE.md` when there is none.
+3. The working directory.
+
+A project cannot replace the prompt. pi allows it with `.pi/SYSTEM.md`, but only in a project the user trusts, and fi has no such question.
 
 ## Files
 
 | Path | Holds |
 |---|---|
-| `~/.config/fi/` | `config.toml`, `mcp.toml` |
+| `~/.config/fi/` | `config.toml`, `mcp.toml`, `SYSTEM.md`, `AGENTS.md` |
 | `~/.local/share/fi/` | `fi.db`, `auth.json`, MCP tokens |
 | `~/.local/share/fi/sessions/<id>/` | `lock`, one file per tool call with its full output, and `session.jsonl` in that format |
 | `~/.local/state/fi/log/` | logs |
@@ -428,7 +444,7 @@ Runs after `Results` or before a new `User`, when the last response's input + ca
 | `vcc` (default) | fi builds a view from the stored entries: no model call, any provider |
 | `provider` | the provider writes a summary; for Anthropic, beta `compact-2026-09-04`. Needs a `compact` method on `Provider`, added in step 15 |
 
-**After a pause.** When a new prompt arrives after the cache has expired, the whole context must be written again at full price. fi then compacts from `compaction.idle_limit` instead, because the smaller view is what gets written.
+**After a pause.** When a new prompt arrives after the cache has expired, the whole context must be written again at full price. fi then compacts from `compaction.idle_limit` instead, because the smaller view is what gets written. The lifetime counts from the start of the last request, not from its end.
 
 An `Effort` entry with the current effort follows every compaction, since the context starts there.
 
@@ -456,7 +472,7 @@ pub fn view(items: &[Item<'_>], max_bytes: usize) -> String
 
 Built from the original entries every time, never from an earlier view, so repeated compactions do not degrade it. In order:
 
-- A header: tool output and reasoning were removed, the rest is verbatim, earlier claims need checking against the files, and `recall` finds what is missing.
+- A header: tool output and reasoning were removed, the rest is verbatim, earlier claims need checking against the files, and `recall` finds what is missing. It says when to use `recall`: before relying on a detail that the view does not show. Models rarely do it unasked.
 - Every user message and all visible assistant text, verbatim, each with its entry number (`#1253`).
 - One line per tool call: name, shortened input, and the exit code when not zero.
 - When compacting between tool calls, the latest results in full.
@@ -485,11 +501,25 @@ recall 1253            # one entry in full
 
 `read` exists because `open Cargo.toml` in Nushell returns parsed data, not the file's text, and an `edit` built from it cannot match.
 
+A relative path starts at the session's directory, whatever `cd` did in `nu`. A failed `edit` returns the lines closest to `old`.
+
 The web tools need an Anthropic credential, whichever provider runs the session. The side model is asked to call the web tool, not forced to, because the newest models may not accept a forced choice; a reply without a web result is an error. The output limit below applies to pages too, so a long page costs the main model at most 16 KiB until it reads more from the saved file.
 
 PDFs need no `read_pdf` tool: Claude reads them directly. `read` refuses a file over the API's size limit. If the API still rejects one, every later request would fail too, so the way out is to branch from the entry before it.
 
-**Output limit, all tools:** up to 16 KiB is sent whole. Beyond that, send the first 4 KiB, a line naming the file that holds the full output, and the last 12 KiB. Tables keep their column names, and test runs keep their summary.
+**`read`** returns two texts: a line such as `lines 1-310 of 900, continue at offset 311`, then whole lines, up to 16 KiB. The file itself is the full copy.
+
+**Output limit, the other tools:** up to 16 KiB is sent whole. Beyond that, send the first 4 KiB, a line naming the file that holds the full output, and the last 12 KiB. Tables keep their column names, and test runs keep their summary.
+
+### Files the model has seen
+
+`fi-tools` knows which lines of which file are in the context, and at which numbers they were shown. Three things use it:
+
+- **`read` leaves out what was already shown**, compared by content, so lines that moved still count. The first text lists the ranges: `lines 1-900 of 900; already shown: 1-10, 12-500 (as 11-499)`. In the second, one line stands for each range. Runs shorter than 5 lines are sent. The same `read` again returns everything, for a model that no longer finds the earlier text.
+- **A note after `nu`** names the files that no longer match what the model saw. It has the form of a `read` of the file when that takes at most 2 KiB, else only the name.
+- **`write` refuses** to replace a file that changed since the model saw it, and returns the same note.
+
+Nothing is stored for this. The state is computed from the entries: `read` results, notes, and the input of successful `write` and `edit` calls. The same functions run on a live call and on a stored one, so a resumed or branched session gets the same state. An `edit` whose `old` is not within the known lines makes fi forget the file, which only costs a full `read`. A compaction empties the state, since the text is no longer in the context.
 
 ### Nushell
 
@@ -520,7 +550,7 @@ rtk expects bash, so fi never gives it a whole script. Nushell's parser finds th
 - **Left alone:** Nushell's own commands (`ls`, `find`), pipelines, `let x = (…)`, `| complete` and code inside blocks. Their output is data for the script, and a filter would change it.
 - **Accepted:** only an answer of `rtk rewrite -- "<command>"` that is exactly `rtk` followed by the same command. Anything else, an error, or no answer within 2 s runs the original.
 
-`fi-nu` says where these commands are; `fi-runtime` asks rtk and changes the source. The entry keeps the command as the model wrote it. rtk stores the full output of what it cuts and prints the `rtk recall <hash>` that reads it.
+`fi-nu` says where these commands are; `fi-extension` asks rtk and changes the source; `fi-runtime` joins them. The entry keeps the command as the model wrote it. rtk stores the full output of what it cuts and prints the `rtk recall <hash>` that reads it.
 
 #### NUON
 
@@ -693,12 +723,12 @@ Each step is done when its check passes. API tests use the SDK's mock client. A 
 3. **`fi login`.** `hyper` serves the callback; it is already in the tree. Checks: a session started with an API key continues with a login, and back; on the mock client, the headers, betas, `system` blocks and tool names equal those pi sends for the same conversation, and each beta appears once; both login methods work; live, with a subscription token, `fi "…"` answers and the cache check of step 2 passes; two fi processes started with an expired token both succeed; `auth.json` has mode 0600.
 4. **`fi-nu`.** Checks: a table holding an error, a closure and a duration still prints; a cancelled `^sh -c 'sleep 60 & sleep 60'` returns at once and leaves no process; `^sh -c 'echo out; echo err >&2; exit 3'` reports `out`, `err` and 3; a variable set in one call is readable in the next; two sessions in different directories run at once and each sees its own; every example in the guide runs; `^git log` goes through rtk, while `ls`, `find foo` and `git log | lines` do not, and all of them still work without rtk on the `PATH`; with `ANTHROPIC_API_KEY` set, `$env` and `^env` do not show it; live, the second request of a prompt reports `cache_read_input_tokens > 0`.
 5. **`config.toml`, storage formats and observability.** Checks: the tests of `fi-store` pass on both formats; a JSONL file cut in the middle of its last line still opens; a misspelled key is reported by name; after a prompt, the log holds its spans and metrics, and a marker string placed in the prompt, a command and its output appears nowhere in it, even with `FI_LOG=trace`; two processes writing at once leave only whole lines; Clippy rejects a `tracing` span guard held across an `.await`, which would put other tasks' events in the wrong span.
-6. **`fi-tools` and `AGENTS.md`.** fi puts the project's `AGENTS.md` in the system prompt. Checks: the prompt is stored once and stays the same after the file changes; `read` on a PDF lets the model quote it; `edit` rejects zero, multiple and overlapping matches and leaves the file untouched; a 1 MB output is cut and its full copy is readable; on the mock client, a call whose input is not valid JSON gets an error result and the session continues. From here, fi is used to build fi.
-7. **Continue, branch, delete.** Checks: `kill -9` during a tool call, then `-c`, gives a request the API accepts; a second process on a busy session fails and changes nothing; `fi -c` alone continues after `max_turns`; after `cd` in one process, the first `nu` result of the next one says that the shell is new; `fi rm` leaves nothing in the store and no file; replayed requests are byte-identical up to the new entry.
+6. **`fi-tools`, `fi-extension` and `AGENTS.md`**, in two pull requests: the tools, then the lines already shown. The [system prompt](#system-prompt) gets the instructions, and fi's own prompt a line asking for independent calls in one response. Checks: the prompt is stored once and stays the same after the file changes; `read` on a PDF lets the model quote it; `edit` rejects zero, multiple and overlapping matches and leaves the file untouched; a 1 MB output is cut and its full copy is readable; on the mock client, a call whose input is not valid JSON gets an error result and the session continues; reading a file again after a change returns only the changed lines, and the state computed from the entries equals the live one; `write` on a file changed by a command is refused; with `read.skip_shown = false`, every `read` is whole. From here, fi is used to build fi.
+7. **Continue, branch, delete.** Checks: `kill -9` during a tool call, then `-c`, gives a request the API accepts; a second process on a busy session fails and changes nothing; `fi -c` alone continues after `max_turns`; after `cd` in one process, the first `nu` result of the next one says that the shell is new; a file changed between two prompts is named in the note stored with the second one; `fi rm` leaves nothing in the store and no file; replayed requests are byte-identical up to the new entry.
 8. **`fi-compaction` and `recall`.** Checks: `view` runs over every local pi session, stays within its limit, and its size is recorded in THINKING.md; `just gungraun` reports the cost of `view` and of building the context; live, a session compacted between tool calls finishes its task; compacting twice gives the same text as compacting once at the later point; a prompt sent after the cache has expired compacts from `idle_limit`; `recall` finds a tool output that the view dropped.
 9. **Skills.** Their names, descriptions and paths go in the system prompt; the model opens the file with `read`. Check: the model opens a skill when a task matches its description.
 
-**Pause here.** Use fi for real work, then run the same ten tasks with fi and with pi, on the same model and effort. Compare success, cost, time and the rate of Nushell errors, and record them in THINKING.md. If fi makes more Nushell errors than pi, extend the guide. Then decide which of the next steps are still wanted.
+**Pause here.** Use fi for real work, then run the same ten tasks with fi and with pi, on the same model and effort. Compare success, cost, time and the rate of Nushell errors, and record them in THINKING.md. If fi makes more Nushell errors than pi, extend the guide. Run fi again with effort `medium`, with `compaction.limit = 100000` and with `read.skip_shown = false`, and compare the cost of a completed task, not of a request. Then decide which of the next steps are still wanted.
 
 10. **Web tools.** Checks: live, a question that needs a search is answered with its source; a long page is cut and its full copy is readable; the side request's tokens appear under `purpose = "web"`; both work with `web.model` set to Haiku 5.5 and to Sonnet 5.6.
 11. **`fi-mcp`.** Checks: the official `server-everything` lists its tools and `echo` answers; a remote server works after an OAuth login; live, Claude finds and calls a deferred tool, and the next request reads the cache; on the mock client, a turn that ends with `Pause` continues; a session resumes after a server has added and lost a tool; a server that never answers does not block the start.
