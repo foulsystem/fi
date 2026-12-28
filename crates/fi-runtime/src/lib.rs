@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use fi_core::{
     Cancel, Content, Effort, Entry, Events, Journal, Limits, LoopError, Outcome, Part, Preamble,
-    Provider, ToolResult, ToolSpec, Tools,
+    Provider, ToolResult, ToolSpec,
 };
 use fi_extension::Extensions;
 use fi_store::{Format, Session, Store, StoreError};
@@ -145,14 +145,15 @@ fn interrupted(part: &Part) -> Option<ToolResult> {
     }
 }
 
-/// Appends the user's message, if there is one, and runs the loop.
+/// Appends the user's message, if there is one, with the notes of the files that changed since the
+/// model saw them, and runs the loop.
 ///
 /// # Errors
 ///
 /// When the provider or the store fails. What was stored before stays valid.
-pub async fn prompt<P: Provider, T: Tools + Sync>(
+pub async fn prompt<P: Provider>(
     provider: &P,
-    tools: &Extended<'_, T>,
+    tools: &Extended<'_, Toolbox>,
     session: &mut Session,
     text: Option<String>,
     limits: &mut Limits,
@@ -168,9 +169,13 @@ pub async fn prompt<P: Provider, T: Tools + Sync>(
                 () = toolbox::cancelled(cancel) => text.clone(),
                 changed = tools.extensions.input(text.clone()) => changed,
             };
+            let mut content = vec![Content::Text(text)];
+            content.extend(tools.tools.notes());
             session
-                .append(&Entry::User(vec![Content::Text(text)]))
+                .append(&Entry::User(content.clone()))
                 .map_err(LoopError::Journal)?;
+            // Once they are stored: the state holds nothing that is not.
+            tools.tools.noted(&content);
         }
         // The loop writes to the session while it reads the preamble.
         let system: String = session.preamble().system.to_owned();
@@ -199,19 +204,19 @@ mod tests {
         fs, future,
         path::{Path, PathBuf},
         process,
+        sync::Arc,
     };
 
     use fi_core::{
-        Call, CallId, Cancel, Content, Effort, Entry, Events, Journal, Limits, Origin, Outcome,
-        Part, Provider, ProviderId, Request, Stop, ToolOutput, ToolResult, ToolSpec, Tools, Turn,
-        Usage,
+        Call, CallId, Content, Effort, Entry, Events, Journal, Limits, Origin, Outcome, Part,
+        Provider, ProviderId, Request, Stop, ToolResult, Turn, Usage,
     };
     use fi_extension::{Extension, Extensions, hook};
     use fi_store::{Format, Session, Store, StoreError};
     use serde_json::value::RawValue;
     use tokio::sync::{mpsc, watch};
 
-    use super::{Extended, NewSession, ResumeError, prompt, resume, start};
+    use super::{Extended, NewSession, ResumeError, Toolbox, prompt, resume, start};
 
     /// Answers once, without a call.
     struct Hello;
@@ -241,16 +246,9 @@ mod tests {
         }
     }
 
-    struct NoTools;
-
-    impl Tools for NoTools {
-        fn specs(&self) -> &[ToolSpec] {
-            &[]
-        }
-
-        fn run(&self, _: &Call, _: &Cancel) -> impl Future<Output = ToolOutput> + Send {
-            future::pending()
-        }
+    /// The tools of a session in `dir`. No test here makes a call.
+    fn toolbox(dir: &Path) -> Toolbox {
+        Toolbox::new(dir, dir, [], Arc::default(), false, true).unwrap()
     }
 
     #[tokio::test]
@@ -286,7 +284,7 @@ mod tests {
         let outcome = prompt(
             &Hello,
             &Extended {
-                tools: &NoTools,
+                tools: &toolbox(&dir),
                 extensions: &extensions,
             },
             &mut session,
@@ -492,7 +490,7 @@ mod tests {
             context: u64::MAX,
         };
         let tools = Extended {
-            tools: &NoTools,
+            tools: &toolbox(&dir),
             extensions: &extensions,
         };
         let outcome = prompt(

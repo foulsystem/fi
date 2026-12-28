@@ -35,6 +35,10 @@ pub trait Tools {
 
     /// Runs a call. Never fails: a failure is an output the model reads.
     fn run(&self, call: &Call, cancel: &Cancel) -> impl Future<Output = ToolOutput> + Send;
+
+    /// Learns what is stored for a call that ran: the call as the model wrote it, and its output
+    /// as the model reads it. Does nothing by default.
+    fn seen(&self, _call: &Call, _output: &ToolOutput) {}
 }
 
 /// The entries of one session.

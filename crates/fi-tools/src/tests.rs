@@ -11,6 +11,8 @@ use tempfile::TempDir;
 
 use crate::{Contents, Edit, EditError, ReadError, WriteError, edit, read, write};
 
+mod shown;
+
 fn file(directory: &TempDir, name: &str, content: impl AsRef<[u8]>) -> PathBuf {
     let path = directory.path().join(name);
     fs::write(&path, content).unwrap();
@@ -20,7 +22,7 @@ fn file(directory: &TempDir, name: &str, content: impl AsRef<[u8]>) -> PathBuf {
 /// The status and the text of lines of `path`.
 fn lines(path: &Path, offset: Option<usize>, limit: Option<usize>) -> (String, String) {
     let number = |number: usize| NonZeroUsize::new(number).unwrap();
-    match read(path, offset.map(number), limit.map(number)).unwrap() {
+    match read(path, offset.map(number), limit.map(number), None).unwrap() {
         Contents::Text { status, text } => (status, text),
         Contents::Media { mime, .. } => panic!("{mime}"),
     }
@@ -31,7 +33,7 @@ fn shown(status: &str, text: &str) -> (String, String) {
 }
 
 fn refused(path: &Path, offset: Option<usize>) -> ReadError {
-    read(path, offset.and_then(NonZeroUsize::new), None).unwrap_err()
+    read(path, offset.and_then(NonZeroUsize::new), None, None).unwrap_err()
 }
 
 #[test]
@@ -116,7 +118,7 @@ fn read_says_what_to_do_instead() {
         assert!(said(&large, None).ends_with(end), "{name}");
         resized.set_len(size).unwrap();
         // The text is one long line.
-        match read(&large, None, None) {
+        match read(&large, None, None, None) {
             Ok(Contents::Media { .. }) => assert_ne!(name, "text"),
             Err(ReadError::LongLine { .. }) => assert_eq!(name, "text"),
             other => panic!("{name}: {}", other.is_ok()),
@@ -136,14 +138,14 @@ fn read_knows_images_and_pdfs_by_their_first_bytes() {
         (b"%PDF-1.7\n", "application/pdf"),
     ] {
         let path = file(&directory, "wrong.txt", bytes);
-        let Contents::Media { mime: found, data } = read(&path, None, None).unwrap() else {
+        let Contents::Media { mime: found, data } = read(&path, None, None, None).unwrap() else {
             panic!("{mime} read as text");
         };
         assert_eq!(found, mime);
         assert_ne!(data, "");
         assert!(matches!(refused(&path, Some(1)), ReadError::Range { .. }));
         assert!(matches!(
-            read(&path, None, NonZeroUsize::new(1)).unwrap_err(),
+            read(&path, None, NonZeroUsize::new(1), None).unwrap_err(),
             ReadError::Range { .. }
         ));
     }
@@ -152,7 +154,7 @@ fn read_knows_images_and_pdfs_by_their_first_bytes() {
     assert_eq!(lines(&sound, None, None).1, "RIFF1234WAVE");
     let path = file(&directory, "a", "%PDF-");
     assert_eq!(
-        read(&path, None, None).unwrap(),
+        read(&path, None, None, None).unwrap(),
         Contents::Media {
             mime: "application/pdf",
             data: "JVBERi0=".to_owned()

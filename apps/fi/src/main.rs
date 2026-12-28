@@ -13,7 +13,7 @@ use std::{
 use clap::{CommandFactory as _, Parser, Subcommand, error::ErrorKind};
 use fi::log::{self, Level, Log, LogError};
 use fi_anthropic::{Anthropic, AnthropicError, Login, LoginError, Method};
-use fi_core::{Event, Limits, LoopError, Outcome};
+use fi_core::{Event, Journal as _, Limits, LoopError, Outcome};
 use fi_extension::{Extensions, rtk};
 use fi_runtime::{Extended, NewSession, NuError, ResumeError, StartError, Toolbox, Untrusted};
 use fi_store::{Session, Store, StoreError};
@@ -281,11 +281,14 @@ async fn ask(target: Target) -> Result<Outcome, FiError> {
         );
     }
     let shared = Arc::clone(&extensions);
-    let toolbox = Toolbox::new(session.directory(), &cwd, env, shared, resumed)?;
+    let skip_shown = config.read.skip_shown;
+    let toolbox = Toolbox::new(session.directory(), &cwd, env, shared, resumed, skip_shown)?;
     // Last of what can fail before the loop, since it is the first to write in the session.
     if resumed {
         let effort = prompt.is_some().then_some(config.effort);
         fi_runtime::resume(&mut session, from, effort)?;
+        // After the branch: the model sees what is before it, and no more.
+        toolbox.restore(&session.context()?);
     }
     let tools = Extended {
         tools: &toolbox,

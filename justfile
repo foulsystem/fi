@@ -231,7 +231,7 @@ _gungraun tree build *args:
         -v "$(cd "{{ tree }}" && pwd):/src:ro" -w /src -v "$(pwd)/target/gungraun/results:/results" \
         -v fi-registry:/usr/local/cargo/registry -v "fi-gungraun-{{ arch() }}-{{ build }}:/target" \
         -e CARGO_TARGET_DIR=/target -e RUSTUP_TOOLCHAIN="{{ toolchain }}" -e GUNGRAUN_HOME=/results \
-        fi-gungraun cargo bench --locked -p fi-store --bench context -- "$@"
+        fi-gungraun cargo bench --locked --workspace --bench '*' -- "$@"
 
 # Install RAPx and its nightly. Needs Z3.
 rapx-install:

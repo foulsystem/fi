@@ -10,11 +10,18 @@ publish.workspace = true
 
 [dependencies]
 base64.workspace = true
+similar.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+gungraun.workspace = true
 proptest.workspace = true
+
+# Under gungraun: `just gungraun`.
+[[bench]]
+name = "read"
+harness = false
 
 [lints]
 workspace = true

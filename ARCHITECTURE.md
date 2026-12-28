@@ -2,7 +2,7 @@
 
 A minimal coding agent: a loop, four tools, Nushell built in as the shell, SQLite as the default memory, Claude as the first provider.
 
-Status: steps 1 to 6 of the build order are in place, and continuing, branching and deleting a session, from step 7. The live checks of steps 2 and 3 passed on 2026-12-27, those of steps 4 to 6 and of the first part of step 7 on 2026-12-28. Read [docs/THINKING.md](docs/THINKING.md) before reversing a decision here: it holds the measurements and the options already rejected.
+Status: steps 1 to 6 of the build order are in place, and continuing, branching and deleting a session and the files the model has seen, from step 7. The live checks of steps 2 and 3 passed on 2026-12-27, those of steps 4 to 6 and of the first part of step 7 on 2026-12-28. Read [docs/THINKING.md](docs/THINKING.md) before reversing a decision here: it holds the measurements and the options already rejected.
 
 ## Shape
 
@@ -131,7 +131,7 @@ After a change of `Cargo.lock`, `just vet-exempt` records the crates that nobody
 
 **Property tests** use `proptest`, for functions whose rule holds for any input: which commands rtk may see, the output limit, the storage formats, `edit`, the lines already shown. They run in `just check`.
 
-**Benchmarks** use `gungraun`, which counts instructions and allocations, so results do not depend on the machine's load. It needs Valgrind, which this Mac lacks, so `just gungraun` runs it in a container, as foulwaf does. It covers only what fi computes itself: the compaction view, building the context from SQLite, and NUON output.
+**Benchmarks** use `gungraun`, which counts instructions and allocations, so results do not depend on the machine's load. It needs Valgrind, which this Mac lacks, so `just gungraun` runs it in a container, as foulwaf does. It covers only what fi computes itself: the compaction view, building the context from SQLite, NUON output, and a `read` of a file already shown.
 
 ## Configuration
 
@@ -518,9 +518,9 @@ PDFs need no `read_pdf` tool: Claude reads them directly. `read` refuses a file 
 
 - **`read` leaves out what was already shown**, compared by content, so lines that moved still count. The first text lists the ranges: `lines 1-900 of 900; already shown: 1-10, 12-500 (as 11-499)`. In the second, one line stands for each range. Runs shorter than 5 lines are sent. The same `read` again returns everything, for a model that no longer finds the earlier text.
 - **A note** names each file that no longer matches what the model saw. It has the form of a `read` when the model knew the whole file and the reply takes at most 2 KiB, else it is only the name. It is added to the result of a `nu` call, and to the user's next message for what changed between two prompts.
-- **`write` refuses** to replace a file that changed since the model saw it, and returns the same note.
+- **`write` refuses** to replace a file that changed since the model saw it, and returns the same note. A file the model once knew whole, read at once or in pieces, must be exactly as known: after a change, reading only a part of it is not enough. Of any other file, only the known lines are checked.
 
-Nothing is stored for this. The state is computed from the entries: `read` results, notes, and the input of successful `write` and `edit` calls. The same function takes a live call and a stored one: the loop gives the tools each call as the model wrote it, with the output as stored, so a hook that changed either cannot make the two differ. A resumed or branched session gets the same state. An `edit` whose `old` is not within the known lines makes fi forget the file, which only costs a full `read`. A compaction empties the state, since the text is no longer in the context.
+Nothing is stored for this. The state is computed from the entries: `read` results, notes, and the input of successful `write` and `edit` calls. The same function takes a live call and a stored one: the loop gives the tools each call as the model wrote it, with the output as stored, so a hook that changed either cannot make the two differ. A resumed or branched session gets the same state. An `edit` whose `old` is not within the known lines makes fi forget them, which only costs a full `read`; a file once known whole cannot be written before that `read`. A compaction empties the state, since the text is no longer in the context.
 
 ### Nushell
 

@@ -8,16 +8,16 @@ use std::{
     os::unix::fs::OpenOptionsExt as _,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        self, Arc, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
 
-use fi_core::{Call, Cancel, Content, ToolOutput, ToolSpec, Tools};
+use fi_core::{Call, Cancel, Content, Entry, Part, ToolOutput, ToolSpec, Tools};
 use fi_extension::Extensions;
 use fi_nu::{Ended, Nu, NuError};
-use fi_tools::{Contents, EditError, ReadError, WriteError};
+use fi_tools::{Contents, EditError, Looks, ReadError, Shown, WriteError};
 use serde_json::{Value, json, value::to_raw_value};
 use tokio::{sync::Mutex, time};
 
@@ -91,8 +91,11 @@ pub fn specs() -> Result<Vec<ToolSpec>, serde_json::Error> {
         spec(
             READ,
             "Reads a file: whole lines of text, up to 16 KiB a call, or an image or a PDF. \
-             `offset` is the first line, `limit` the number of lines. A relative path starts at \
-             the working directory given in the system prompt.",
+             `offset` is the first line, `limit` the number of lines. `already shown` in the \
+             first text lists lines left out because you saw them, at the numbers after `as` if \
+             they moved, and the same call again returns everything. fi itself, not the user, \
+             adds `<path> changed` to a result or a message, for a file that is no longer as you \
+             saw it. A relative path starts at the working directory given in the system prompt.",
             &json!({"path": text, "offset": number, "limit": number}),
             &["path"],
         )?,
@@ -134,12 +137,23 @@ fn spec(
     })
 }
 
+/// What the model has seen of files, and what they looked like then.
+#[derive(Debug, Default)]
+struct Files {
+    shown: Shown,
+    looks: Looks,
+}
+
 /// The tools of a session.
 #[derive(Debug)]
 pub struct Toolbox {
     specs: Vec<ToolSpec>,
-    /// One call at a time: each starts from what the last one left.
+    /// Held during each call, whatever its tool: one at a time, each starts from what the last
+    /// one left.
     shell: Mutex<Nu>,
+    files: sync::Mutex<Files>,
+    /// Whether `read` leaves out the lines the model has seen.
+    skip_shown: bool,
     extensions: Arc<Extensions>,
     /// Where the full output of each call is saved.
     directory: PathBuf,
@@ -153,7 +167,8 @@ impl Toolbox {
     /// Starts a Nushell in `cwd`, an absolute path, with the variables of `env` and no other. The
     /// full output of each call is saved in `directory`, that of the session. The external
     /// commands go through `extensions`. In a `resumed` session, the first command that runs says
-    /// that what earlier ones left in the shell is gone.
+    /// that what earlier ones left in the shell is gone. `read` leaves out the lines the model has
+    /// seen when `skip_shown`.
     ///
     /// # Errors
     ///
@@ -164,11 +179,14 @@ impl Toolbox {
         env: impl IntoIterator<Item = (String, String)>,
         extensions: Arc<Extensions>,
         resumed: bool,
+        skip_shown: bool,
     ) -> Result<Self, NuError> {
         let shell = Nu::new(cwd, env)?;
         Ok(Self {
             specs: specs().map_err(io::Error::from)?,
             shell: Mutex::new(shell),
+            files: sync::Mutex::default(),
+            skip_shown,
             extensions,
             directory: directory.to_owned(),
             cwd: cwd.to_owned(),
@@ -176,15 +194,111 @@ impl Toolbox {
         })
     }
 
-    async fn call(&self, call: &Call, cancel: &Cancel) -> Result<ToolOutput, ToolError> {
-        match Input::parse(&call.name, call.input.get())? {
-            Input::Nu { command, timeout } => self.nu(&command, timeout, cancel).await,
+    fn files(&self) -> MutexGuard<'_, Files> {
+        // A panic left a state that is at worst out of date, which costs a longer `read`.
+        self.files.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Takes what the model has seen of files from the entries of a session, oldest first.
+    pub fn restore(&self, entries: &[Entry]) {
+        *self.files() = Files::default();
+        let mut parts: &[Part] = &[];
+        for entry in entries {
+            match *entry {
+                Entry::User(ref content) => self.noted(content),
+                Entry::Assistant {
+                    parts: ref answered,
+                    ..
+                } => parts = answered,
+                Entry::Results(ref results) => {
+                    for result in results {
+                        let call = parts.iter().find_map(|part| match *part {
+                            Part::Call(ref call) if call.id == result.call => Some(call),
+                            Part::Call(_) | Part::Text(_) => None,
+                        });
+                        if let Some(call) = call {
+                            self.learn(call, &result.content, result.failed);
+                        }
+                    }
+                }
+                // The text is no longer in the context.
+                Entry::Compaction(_) => *self.files() = Files::default(),
+                Entry::Effort(_) => {}
+            }
+        }
+    }
+
+    /// The notes of the files that are no longer as the model saw them.
+    pub(crate) fn notes(&self) -> Vec<Content> {
+        let files = &mut *self.files();
+        fi_tools::notes(&files.shown, &mut files.looks, &self.cwd, self.skip_shown)
+            .into_iter()
+            .map(Content::Text)
+            .collect()
+    }
+
+    /// Takes the notes of a stored message or result: every text after the first.
+    pub(crate) fn noted(&self, content: &[Content]) {
+        let texts: Vec<&str> = content
+            .iter()
+            .skip(1)
+            .filter_map(|content| match *content {
+                Content::Text(ref text) => Some(text.as_str()),
+                Content::Media { .. } => None,
+            })
+            .collect();
+        self.files().shown.noted(&self.cwd, &texts);
+    }
+
+    /// Takes what is stored for a call, live or from the entries.
+    fn learn(&self, call: &Call, content: &[Content], failed: bool) {
+        // A call that was refused for its input did nothing.
+        let Ok(input) = Input::parse(&call.name, call.input.get()) else {
+            return;
+        };
+        match input {
+            Input::Nu { .. } => self.noted(content),
+            // A refused `write` has notes.
+            Input::Write { .. } if failed => self.noted(content),
+            Input::Read { .. } | Input::Edit { .. } if failed => {}
             Input::Read {
                 path,
                 offset,
                 limit,
             } => {
-                let content = match fi_tools::read(&self.cwd.join(path), offset, limit)? {
+                let path = self.cwd.join(path);
+                let mut files = self.files();
+                match *content {
+                    [Content::Text(ref status), Content::Text(ref text)] => {
+                        files.shown.saw(&path, offset, limit, status, text);
+                    }
+                    // An image or a PDF is no part of the state: what was known of the file
+                    // is not what it holds now, and keeping it would refuse a `write` for ever.
+                    _ => files.shown.forget(&path),
+                }
+            }
+            Input::Edit { path, edits } => {
+                self.files().shown.edited(&self.cwd.join(path), &edits);
+            }
+            Input::Write { path, content } => {
+                self.files().shown.wrote(&self.cwd.join(path), &content);
+            }
+        }
+    }
+
+    async fn call(&self, call: &Call, cancel: &Cancel) -> Result<ToolOutput, ToolError> {
+        let mut shell = self.shell.lock().await;
+        match Input::parse(&call.name, call.input.get())? {
+            Input::Nu { command, timeout } => self.nu(&mut shell, &command, timeout, cancel).await,
+            Input::Read {
+                path,
+                offset,
+                limit,
+            } => {
+                let files = self.files();
+                let shown = self.skip_shown.then_some(&files.shown);
+                let path = self.cwd.join(path);
+                let content = match fi_tools::read(&path, offset, limit, shown)? {
                     Contents::Text { status, text } => {
                         vec![Content::Text(status), Content::Text(text)]
                     }
@@ -203,7 +317,13 @@ impl Toolbox {
                 Ok(reply(said, false))
             }
             Input::Write { path, content } => {
-                let said = fi_tools::write(&self.cwd.join(path), &content)?;
+                let path = self.cwd.join(path);
+                let unseen =
+                    fi_tools::unseen(&self.files().shown, &self.cwd, &path, self.skip_shown);
+                if let Some(note) = unseen {
+                    return Ok(unwritten(note));
+                }
+                let said = fi_tools::write(&path, &content)?;
                 Ok(reply(said, false))
             }
         }
@@ -211,11 +331,11 @@ impl Toolbox {
 
     async fn nu(
         &self,
+        nu: &mut Nu,
         command: &str,
         timeout: Duration,
         cancel: &Cancel,
     ) -> Result<ToolOutput, ToolError> {
-        let mut nu = self.shell.lock().await;
         let externals = nu.externals(command);
         let source = tokio::select! {
             biased;
@@ -242,7 +362,9 @@ impl Toolbox {
             }
             text.push_str(&why);
         }
-        Ok(reply(text, ended != Ended::Done))
+        let mut output = reply(text, ended != Ended::Done);
+        output.content.extend(self.notes());
+        Ok(output)
     }
 
     /// `source` with what the extensions make of its external commands, at `externals`.
@@ -280,6 +402,25 @@ impl Tools for Toolbox {
             .await
             .unwrap_or_else(|error| reply(explain(&error), true))
     }
+
+    fn seen(&self, call: &Call, output: &ToolOutput) {
+        self.learn(call, &output.content, output.failed);
+    }
+}
+
+/// The result of a `write` over a file that changed since the model saw it: `note`, after why
+/// nothing was written.
+fn unwritten(note: Vec<String>) -> ToolOutput {
+    // A note with a text is two texts.
+    let next = if note.len() > 1 {
+        "The change is below: the same call now replaces the file."
+    } else {
+        "Read all of it before you write it."
+    };
+    let why = format!("not written: the file changed since it was last seen. {next}");
+    let mut output = reply(why, true);
+    output.content.extend(note.into_iter().map(Content::Text));
+    output
 }
 
 pub(crate) fn reply(text: String, failed: bool) -> ToolOutput {
