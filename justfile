@@ -1,4 +1,4 @@
-# The only entry point, for people, agents and CI.
+# The only entry point, for people, agents and CI. `cargo lint` and `cargo tests` are aliases of .cargo/config.toml.
 
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
@@ -11,9 +11,6 @@ rapx_rev := "8d9d0a2f0389f48891b9e8bd3321a70a932e2e90"
 
 # The digest of `rust:<toolchain>-slim-trixie`, which `just gungraun` runs in.
 trixie_digest := "sha256:bdf548b9314415469f081d13981d641e7720fb716ca288af2006993cdf8fd819"
-
-# Each test in a process of its own, those of all crates at once. Settings in .config/nextest.toml.
-nextest := "cargo nextest run --workspace --locked --cargo-quiet --status-level fail"
 
 # List the recipes.
 default:
@@ -33,9 +30,9 @@ fmt:
 fmt-check:
     cargo fmt --all --check
 
-# Lint every target. Drop `-q --message-format=short` by hand to read a full diagnostic.
+# Lint every target.
 clippy:
-    cargo clippy -q --workspace --all-targets --locked --message-format=short -- -D warnings
+    cargo lint
 
 # Fail on lifetime bounds (`'b: 'a`) and `for<'a>`, which no lint covers.
 lifetimes:
@@ -43,7 +40,7 @@ lifetimes:
 
 # Run every test.
 test:
-    {{ nextest }}
+    cargo tests
 
 # Run the tests of the crates with uncommitted changes, and of the crates that use them.
 test-changed: (_test-since "HEAD")
@@ -68,7 +65,7 @@ _test-since *rev:
     fi
     if [[ -z "$filter" ]]; then echo "No crate changed: nothing to test."; exit 0; fi
     echo "Tests of: $filter"
-    {{ nextest }} --no-tests pass -E "$filter"
+    cargo tests --no-tests pass -E "$filter"
 
 # Check licences, bans and sources. Advisories have their own workflow: a new one must not fail an unrelated change.
 deny *checks="licenses bans sources":
@@ -76,11 +73,11 @@ deny *checks="licenses bans sources":
 
 # Run the tests that call the real API, with the login of fi when there is one. They cost money, so `check` leaves them out.
 live:
-    FI_DATA="${XDG_DATA_HOME:-$HOME/.local/share}/fi" {{ nextest }} --run-ignored only
+    FI_DATA="${XDG_DATA_HOME:-$HOME/.local/share}/fi" cargo tests --run-ignored only
 
 # Build the static release binary in Alpine, which needs Docker, and link it with mold. `target` must have the architecture of the host.
 # rustc runs on mimalloc: musl's own allocator makes it a third slower.
-musl target opt="3":
+musl target profile="release":
     #!/usr/bin/env bash
     set -euo pipefail
     if [[ "{{ target }}" != "{{ arch() }}-unknown-linux-musl" ]]; then
@@ -93,13 +90,12 @@ musl target opt="3":
         -v "fi-musl-{{ arch() }}:/target" \
         -e CARGO_TARGET_DIR=/target \
         -e CARGO_BUILD_TARGET="{{ target }}" \
-        -e RUSTFLAGS="-C link-arg=-fuse-ld=mold" \
-        -e CARGO_PROFILE_RELEASE_OPT_LEVEL="{{ opt }}" \
+        -e PROFILE="{{ profile }}" \
         -e RUSTUP_TOOLCHAIN="{{ toolchain }}" \
         "rust:{{ toolchain }}-alpine" sh -euc '
             apk add -q --no-cache musl-dev gcc g++ make file binutils mold mimalloc2
-            LD_PRELOAD=/usr/lib/libmimalloc.so.2 cargo build --release --locked -p fi
-            bin=$CARGO_TARGET_DIR/$CARGO_BUILD_TARGET/release/fi
+            LD_PRELOAD=/usr/lib/libmimalloc.so.2 cargo build --profile "$PROFILE" --locked -p fi
+            bin=$CARGO_TARGET_DIR/$CARGO_BUILD_TARGET/$PROFILE/fi
             file "$bin"
             file "$bin" | grep -qE "static-pie linked|statically linked"
             dynamic=$(readelf -d "$bin")
@@ -110,7 +106,7 @@ musl target opt="3":
         '
 
 # The checks of `musl` on a binary built without optimisation, which takes a third of the time. For pull requests.
-musl-check target: (musl target "0")
+musl-check target: (musl target "musl-check")
 
 # Fail unless each dependency is audited, trusted or exempted in supply-chain/. The second run explains a failure.
 vet:
@@ -146,13 +142,13 @@ cov *report:
 
 # Run the property tests with more cases than the 256 of `just test`.
 properties cases="65536":
-    PROPTEST_CASES={{ cases }} {{ nextest }} --profile properties --lib properties::
+    PROPTEST_CASES={{ cases }} cargo tests --profile properties --lib properties::
 
-# Test the mutants of the code. A mutant that hangs its test counts as noticed.
+# Test the mutants of the code. Settings in .cargo/mutants.toml.
 [positional-arguments]
 mutants *args:
     mkdir -p target/mutants
-    cargo mutants --test-tool nextest --output target/mutants --timeout 60 --cargo-arg=--locked "$@"
+    cargo mutants "$@"
 
 # Test the mutants of the code changed since `base`.
 [positional-arguments]

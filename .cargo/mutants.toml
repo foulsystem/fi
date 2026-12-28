@@ -1,0 +1,6 @@
+# Settings of cargo-mutants, for `just mutants`.
+test_tool = "nextest"
+additional_cargo_args = ["--locked"]
+output = "target/mutants"
+# In seconds. A mutant that hangs its test counts as noticed.
+minimum_test_timeout = 60

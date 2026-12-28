@@ -8,7 +8,7 @@ A minimal coding agent in Rust. Read [ARCHITECTURE.md](ARCHITECTURE.md) before c
 
 - `just test-changed` tests the crates with uncommitted changes, and those that use them. Run it while you work.
 - `just check` lints everything and tests what the branch changed since `origin/main`. Run it before you say a change is done. CI runs every test.
-- `just clippy` prints one line per problem. For the full diagnostic, run the same `cargo` command without `-q --message-format=short`.
+- `just clippy` prints one line per problem. For the full diagnostic, run `cargo clippy --workspace --all-targets`.
 - `ast-grep run -l rust -p '<pattern>'` finds code by structure, for example `'$A.unwrap()'`. Use it when a text search matches too much.
 
 ## Rules

@@ -86,13 +86,9 @@ The `justfile` is the only entry point, for people, agents and CI:
 ```just
 check: fmt-check clippy lifetimes test-branch deny
 ci: fmt-check clippy lifetimes test deny vet
-
-clippy:
-    cargo clippy -q --workspace --all-targets --locked --message-format=short -- -D warnings
-
-test:
-    cargo nextest run --workspace --locked --cargo-quiet --status-level fail
 ```
+
+Options live in the file of the tool that reads them, not in the recipes: `cargo lint` and `cargo tests`, the aliases that `just clippy` and `just test` run, and the linker for musl in `.cargo/config.toml`; build profiles in `Cargo.toml`; those of the tests in `.config/nextest.toml`, and of the mutants in `.cargo/mutants.toml`.
 
 **Tests** run under [nextest](https://nexte.st), and by default only those a change can break:
 
@@ -104,7 +100,7 @@ test:
 
 The first two add the crates that use the changed ones, directly or not. A change of `Cargo.toml`, `Cargo.lock`, the toolchain or the settings of Cargo and nextest counts for every crate. A folder has the name of its package, so the path of a file is enough. CI tests every crate: on `main` nothing differs from `origin/main`.
 
-Clippy uses `-q --message-format=short`. It prints one line per problem, without notes or suggestions. When a line is not enough, run the same command without the flag.
+`just clippy` prints one line per problem, without notes or suggestions. When a line is not enough, run `cargo clippy --workspace --all-targets`.
 
 CI calls the reusable workflows of `foulsystem/.github`, as foulwaf does, and follows its hardening rules: `permissions: {}` by default, actions pinned by SHA, blocked egress, no persisted credentials, a timeout on every job.
 
