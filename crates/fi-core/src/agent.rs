@@ -1,11 +1,15 @@
 //! The loop.
 
+use std::time::Instant;
+
+use metrics::{counter, histogram};
 use tokio::sync::watch;
+use tracing::{Instrument as _, field, info_span};
 
 use crate::{
     contract::{
         Cancel, Event, Events, Journal, Limits, LoopError, Outcome, Preamble, Provider, Request,
-        Stop, Tools,
+        Stop, Tools, Turn,
     },
     entry::{Call, Content, Entry, Origin, Part, ToolResult},
 };
@@ -38,7 +42,7 @@ pub async fn run<P: Provider, T: Tools, J: Journal>(
         let turn = tokio::select! {
             biased;
             _ = stop_signal.wait_for(|stop| *stop) => return Ok(Outcome::Cancelled),
-            turn = provider.turn(request, events) => turn.map_err(LoopError::Provider)?,
+            turn = ask(provider, request, events) => turn.map_err(LoopError::Provider)?,
         };
         let calls: Vec<Call> = turn
             .parts
@@ -84,6 +88,50 @@ pub async fn run<P: Provider, T: Tools, J: Journal>(
     }
 }
 
+/// One turn of the provider, in its span, which ends with the response, a cancelled one too. It is
+/// measured unless it is cancelled.
+async fn ask<P: Provider>(
+    provider: &P,
+    request: Request<'_>,
+    events: &Events,
+) -> Result<Turn, P::Error> {
+    let span = info_span!(
+        "turn",
+        model = provider.model(),
+        stop = field::Empty,
+        input = field::Empty,
+        output = field::Empty,
+        cache_read = field::Empty,
+        cache_write = field::Empty,
+        failed = field::Empty,
+    );
+    let model: String = provider.model().to_owned();
+    let start = Instant::now();
+    let answered = provider
+        .turn(request, events)
+        .instrument(span.clone())
+        .await;
+    histogram!("fi_turn_seconds", "model" => model.clone()).record(start.elapsed());
+    if let Ok(ref turn) = answered {
+        for (kind, tokens) in [
+            ("input", turn.usage.input),
+            ("output", turn.usage.output),
+            ("cache_read", turn.usage.cache_read),
+            ("cache_write", turn.usage.cache_write),
+        ] {
+            counter!("fi_tokens_total", "model" => model.clone(), "kind" => kind, "purpose" => "turn")
+                .increment(tokens);
+        }
+        span.record("stop", field::debug(turn.stop));
+        span.record("input", turn.usage.input);
+        span.record("output", turn.usage.output);
+        span.record("cache_read", turn.usage.cache_read);
+        span.record("cache_write", turn.usage.cache_write);
+    }
+    span.record("failed", answered.is_err());
+    answered
+}
+
 /// Runs a call, or says why it did not run. Every stored call needs an answer.
 async fn answer<T: Tools>(
     tools: &T,
@@ -104,7 +152,21 @@ async fn answer<T: Tools>(
         return refused("cancelled by user");
     }
     send(events, Event::Call(call.clone()));
-    let output = tools.run(&call, cancel).await;
+    // The model chooses the name, and the log takes no text from it.
+    let known = tools.specs().iter().any(|spec| spec.name == call.name);
+    let tool: &str = if known { &call.name } else { "unknown" };
+    let span = info_span!("tool", tool, failed = field::Empty, bytes = field::Empty);
+    let start = Instant::now();
+    let output = tools.run(&call, cancel).instrument(span.clone()).await;
+    let bytes: usize = size(&output.content);
+    span.record("failed", output.failed);
+    span.record("bytes", bytes);
+    let tool: String = tool.to_owned();
+    let failed: &str = if output.failed { "true" } else { "false" };
+    counter!("fi_tool_calls_total", "tool" => tool.clone(), "failed" => failed).increment(1);
+    histogram!("fi_tool_seconds", "tool" => tool.clone()).record(start.elapsed());
+    histogram!("fi_tool_output_bytes", "tool" => tool)
+        .record(u32::try_from(bytes).unwrap_or(u32::MAX));
     send(
         events,
         Event::Ran {
@@ -118,6 +180,17 @@ async fn answer<T: Tools>(
     }
 }
 
+/// The bytes of what the model reads from a call.
+fn size(content: &[Content]) -> usize {
+    content
+        .iter()
+        .map(|content| match *content {
+            Content::Text(ref text) => text.len(),
+            Content::Media { ref data, .. } => data.len(),
+        })
+        .sum()
+}
+
 /// Nobody listening is not a reason to stop.
 fn send(events: &Events, event: Event) {
     drop(events.send(event));
@@ -127,6 +200,7 @@ fn send(events: &Events, event: Event) {
 mod tests {
     use std::{collections::VecDeque, convert::Infallible, future, sync::Mutex};
 
+    use metrics_util::debugging::{DebugValue, DebuggingRecorder};
     use serde_json::value::RawValue;
     use tokio::sync::{mpsc, watch};
     use uuid::Uuid;
@@ -159,11 +233,21 @@ mod tests {
     }
 
     /// Echoes the name of the call. `cancel` cancels, as a user would while it runs.
-    struct Echo(watch::Sender<bool>);
+    struct Echo(watch::Sender<bool>, [ToolSpec; 1]);
+
+    /// Knows only the tool `a`, and runs any.
+    fn echo(cancel: watch::Sender<bool>) -> Echo {
+        let spec = ToolSpec {
+            name: "a".to_owned(),
+            description: String::new(),
+            input: RawValue::from_string("{}".to_owned()).unwrap(),
+        };
+        Echo(cancel, [spec])
+    }
 
     impl Tools for Echo {
         fn specs(&self) -> &[ToolSpec] {
-            &[]
+            &self.1
         }
         fn run(&self, call: &Call, _: &Cancel) -> impl Future<Output = ToolOutput> + Send {
             if call.name == "cancel" {
@@ -220,7 +304,7 @@ mod tests {
         };
         run(
             &provider,
-            &Echo(cancel),
+            &echo(cancel),
             journal,
             preamble,
             limits,
@@ -270,6 +354,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_call_is_measured_under_a_known_name() {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let turns = vec![turn(Stop::Tools, &["a", "secret"]), turn(Stop::Done, &[])];
+        let outcome = play(turns, &mut FREE.clone(), &mut Memory::default()).await;
+        assert_eq!(outcome, Outcome::Done);
+        let sizes: Vec<(String, DebugValue)> = snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter(|metric| metric.0.key().name() == "fi_tool_output_bytes")
+            .map(|(key, _, _, value)| {
+                (
+                    key.key().labels().map(metrics::Label::value).collect(),
+                    value,
+                )
+            })
+            .collect();
+        let size =
+            |tool: &str, bytes: f64| (tool.to_owned(), DebugValue::Histogram(vec![bytes.into()]));
+        // The echo of a name is as long as the name.
+        assert_eq!(sizes, [size("a", 1.0_f64), size("unknown", 6.0_f64)]);
+    }
+
+    #[tokio::test]
     async fn turns_are_not_given_back_after_a_compaction() {
         let mut journal = Memory::default();
         let mut limits = Limits {
@@ -308,7 +418,7 @@ mod tests {
             system: "",
             tools: &[],
         };
-        let tools = Echo(cancel);
+        let tools = echo(cancel);
         let outcome = run(
             &provider,
             &tools,

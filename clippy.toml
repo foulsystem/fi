@@ -4,6 +4,12 @@ allow-indexing-slicing-in-tests = true
 allow-panic-in-tests = true
 allow-unwrap-in-tests = true
 
+# A span entered across an `.await` also holds what other tasks log: attach it with `Instrument`.
+await-holding-invalid-types = [
+    { path = "tracing::span::Entered", reason = "attach the span with `Instrument`" },
+    { path = "tracing::span::EnteredSpan", reason = "attach the span with `Instrument`" },
+]
+
 disallowed-types = [
     { path = "std::ops::Deref", reason = "give the newtype a named accessor" },
     { path = "std::ops::DerefMut", reason = "give the newtype a named accessor" },

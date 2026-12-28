@@ -1,6 +1,6 @@
 [package]
 name = "fi-store"
-description = "Sessions and their entries in SQLite."
+description = "Sessions and their entries, in SQLite or JSON lines."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,10 +13,12 @@ fi-core.workspace = true
 rusqlite.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+tracing.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 
 [dev-dependencies]
 gungraun.workspace = true
+proptest.workspace = true
 
 # Under gungraun: `just gungraun`.
 [[bench]]

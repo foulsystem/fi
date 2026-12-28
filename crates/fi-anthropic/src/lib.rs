@@ -7,7 +7,13 @@ mod response;
 #[cfg(test)]
 mod tests;
 
+use std::time::Instant;
+
+use anthropic::types::beta::messages::{BetaContentBlockDelta, BetaMessageStreamEvent};
 use fi_core::{Event, Events, Provider, ProviderId, Request, ToolSpec, Turn};
+use metrics::histogram;
+use serde::Deserialize;
+use tracing::{info, warn};
 
 pub use crate::login::{Login, LoginError, Method};
 
@@ -18,6 +24,18 @@ pub const DEFAULT_MODEL: &str = "claude-opus-5-6";
 const ID: &str = "anthropic";
 /// The provider with a subscription. `native` is not sent back across the two.
 const LOGIN_ID: &str = "anthropic-login";
+
+/// How long the API keeps the prompt cache of a request.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+pub enum CacheLifetime {
+    /// One hour.
+    #[default]
+    #[serde(rename = "1h")]
+    OneHour,
+    /// Five minutes.
+    #[serde(rename = "5m")]
+    FiveMinutes,
+}
 
 /// What the requests are sent with, which decides what they look like.
 #[derive(Clone, Copy, Debug)]
@@ -94,6 +112,7 @@ pub struct Anthropic {
     client: anthropic::Client,
     model: String,
     credential: Credential,
+    cache: CacheLifetime,
 }
 
 impl Anthropic {
@@ -117,7 +136,15 @@ impl Anthropic {
             client,
             model: model.into(),
             credential: Credential::Key,
+            cache: CacheLifetime::default(),
         }
+    }
+
+    /// Keeps the prompt cache of the requests for `lifetime` instead of one hour.
+    #[must_use]
+    pub fn with_cache(mut self, lifetime: CacheLifetime) -> Self {
+        self.cache = lifetime;
+        self
     }
 
     /// Uses a subscription login. Nothing is read from the environment.
@@ -157,7 +184,8 @@ impl Provider for Anthropic {
     }
 
     async fn turn(&self, request: Request<'_>, events: &Events) -> Result<Turn, AnthropicError> {
-        let params = request::params(self.credential, &self.model, request)?;
+        let params = request::params(self.credential, &self.model, request)?
+            .cache_control(request::cache_control(self.cache));
         let mut call = self.client.beta().messages().create_stream(params);
         // The tools whose names the request changes.
         let renamed: &[ToolSpec] = match self.credential {
@@ -169,8 +197,21 @@ impl Provider for Anthropic {
                 request.preamble.tools
             }
         };
-        let mut stream = call.accumulate().await.map_err(AnthropicError::Request)?;
+        let mut start: Option<Instant> = Some(Instant::now());
+        let mut stream = call.accumulate().await.map_err(|error| {
+            let status: Option<u16> = error.status().map(|status| status.as_u16());
+            // Never the text of an error: the API may quote the request in it.
+            warn!(request_id = error.request_id(), status, "request failed");
+            AnthropicError::Request(error)
+        })?;
+        info!(request_id = stream.request_id(), "response");
         while let Some(event) = stream.try_next().await.map_err(AnthropicError::Stream)? {
+            if (event.text_delta().is_some() || is_tool_input(&event))
+                && let Some(start) = start.take()
+            {
+                histogram!("fi_first_token_seconds", "model" => self.model.clone())
+                    .record(start.elapsed());
+            }
             if let Some(text) = event.text_delta() {
                 // Nobody listening is not a reason to stop.
                 drop(events.send(Event::Text(text.to_owned())));
@@ -181,5 +222,14 @@ impl Provider for Anthropic {
             .await
             .map_err(AnthropicError::Stream)?;
         response::turn(&message, events, renamed)
+    }
+}
+
+/// Whether the event brings a piece of the input of a tool.
+fn is_tool_input(event: &BetaMessageStreamEvent) -> bool {
+    if let BetaMessageStreamEvent::ContentBlockDelta(ref event) = *event {
+        matches!(event.delta, BetaContentBlockDelta::InputJson(_))
+    } else {
+        false
     }
 }

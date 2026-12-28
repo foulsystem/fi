@@ -20,7 +20,7 @@ use anthropic::{
 };
 use fi_core::{Compaction, Content, Effort, Entry, Part, Request, ToolResult, ToolSpec};
 
-use crate::{AnthropicError, Credential, claude_code};
+use crate::{AnthropicError, CacheLifetime, Credential, claude_code};
 
 /// The longest response asked for.
 const MAX_TOKENS: i64 = 128_000;
@@ -91,9 +91,6 @@ pub(crate) fn params(
     };
     betas.push(AnthropicBeta::MidConversationOutputConfig2026_07_01);
     let mut params = MessageCreateParams::new(model, messages, MAX_TOKENS)
-        .cache_control(BetaCacheControl::Ephemeral(
-            BetaCacheControlEphemeral::new().ttl(BetaCacheControlEphemeralTtl::OneHour),
-        ))
         .system(system(credential, request.preamble.system, request.entries))
         .tools(tools)
         .betas(betas)
@@ -102,6 +99,15 @@ pub(crate) fn params(
         params = params.output_config(BetaOutputConfig::new().effort(effort_level(level)));
     }
     Ok(params)
+}
+
+/// What keeps the prompt of a request in the cache.
+pub(crate) fn cache_control(lifetime: CacheLifetime) -> BetaCacheControl {
+    let ttl = match lifetime {
+        CacheLifetime::OneHour => BetaCacheControlEphemeralTtl::OneHour,
+        CacheLifetime::FiveMinutes => BetaCacheControlEphemeralTtl::FiveMinutes,
+    };
+    BetaCacheControl::Ephemeral(BetaCacheControlEphemeral::new().ttl(ttl))
 }
 
 fn system(credential: Credential, system: &str, entries: &[Entry]) -> MessageCreateSystem {

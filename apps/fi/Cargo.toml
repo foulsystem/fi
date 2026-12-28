@@ -14,9 +14,18 @@ fi-anthropic.workspace = true
 fi-core.workspace = true
 fi-runtime.workspace = true
 fi-store.workspace = true
+metrics-util.workspace = true
 mimalloc.workspace = true
+serde.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "signal", "sync"] }
+toml.workspace = true
+tracing.workspace = true
+tracing-appender.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
 
 [lints]
 workspace = true

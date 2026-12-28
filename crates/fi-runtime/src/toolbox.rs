@@ -101,7 +101,8 @@ pub struct Toolbox {
 
 impl Toolbox {
     /// Starts a Nushell in `cwd`, an absolute path, with the variables of `env` and no other. The
-    /// full output of each call is saved in `directory`, that of the session.
+    /// full output of each call is saved in `directory`, that of the session. Without `rtk`, rtk
+    /// is never started.
     ///
     /// # Errors
     ///
@@ -110,11 +111,12 @@ impl Toolbox {
         directory: &Path,
         cwd: &Path,
         env: impl IntoIterator<Item = (String, String)>,
+        rtk: bool,
     ) -> Result<Self, NuError> {
         let env: Vec<(String, String)> = env.into_iter().collect();
         let shell = Shell {
             nu: Nu::new(cwd, env.clone())?,
-            rtk: Rtk::new(cwd, env),
+            rtk: Rtk::new(cwd, env, rtk),
         };
         Ok(Self {
             specs: specs().map_err(io::Error::from)?,
