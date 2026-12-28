@@ -49,7 +49,9 @@ The price is build size and upgrade work, not behaviour. `fi-nu` is the only cra
 | Trap | Fix |
 |---|---|
 | In a job, output of every statement but the last goes to `/dev/null` | send the stack's stdout and stderr to a file |
-| The last external's stderr bypasses that file | add `collect_value()` |
+| The last external's stderr bypasses that file | `reset_pipes()`, which sends both to it in their real order. `collect_value()` loses that order |
+| `try` catches a cancellation and the next statement runs | interrupt and kill again every 20 ms until the call returns |
+| `exec` replaces the whole program, and a test run still reports success | hide it, with `exit` and `clear` |
 | `print` is in `nu-cli`, so it is missing | define it; write to the log directly, not to `stack.stdout()`, which loses `print` inside `catch` |
 | `rusqlite` 0.44 does not build beside `nu-command` 0.118 | use 0.43 |
 | `EngineState::merge_env` changes the directory of the whole process | do not call it: `fi acp` runs several sessions at once |
@@ -250,7 +252,36 @@ This table is not comparable with the first: it replaces your real compactions w
 
 **Replaying through the SDK is stable.** A stored response, including an unknown block type and unusual numbers, gave the same JSON on every replay, and each request started with the whole previous one. The SDK does rewrite numbers once (`1e2` becomes `100.0`), before the response is stored.
 
-**Not verified:** no request has reached the API. `just live` checks the cache there, in step 3, since there is no API key.
+**Verified** on 2026-12-27 with a subscription login: `just live` passes, so the second turn reads the cache after a change of effort.
+
+## Storage formats
+
+You asked on 2026-12-28 for `fi-store` not to depend on its format: SQLite by default, JSONL or NUONL as a choice. The [design](../ARCHITECTURE.md#formats) has SQLite and JSONL.
+
+**An enum, not a trait.** The formats are a closed set chosen at run time. A trait would add a type parameter to everything that holds a session, for the same `match` in the end.
+
+**Why JSONL rather than NUONL:**
+
+| | JSONL | NUONL |
+|---|---|---|
+| `native` byte for byte | yes | only as JSON inside a string: converted, `12345678901234567890` became `1.2345678901234567e+19` and `1e3` became `1000.0` |
+| Crates `fi-store` needs | none new | `nuon`, 152 with its dependencies, against 27 for all of `fi-store` today |
+| Tokens saved | none | none: the model never reads these files |
+| From Nushell | `open --raw f \| from json --objects` | `open --raw f \| lines \| each { from nuon }` |
+
+## Release build
+
+Compared with foulwaf, on the static arm64 build with Nushell linked in, in Docker on this Mac:
+
+| | Result | In fi |
+|---|---|---|
+| mimalloc | `par-each` over 20,000 rows: 43 ms against 155 ms. JSON: 29 ms against 36 ms. Small commands and sorting: no clear change. Peak memory 67 MB against 23 MB | yes, on musl only |
+| `strip = true` | 51 MB instead of 73 MB | yes |
+| mold | rebuilding `fi` after an edit: 60 s, against 58 to 75 s with the default linker | no |
+| Thin LTO | 53 MB, larger than without, and 870 s to build against 572 s | no |
+| Fat LTO, as in foulwaf | the build failed after 19 min, cause not looked into | no |
+
+One run each, so small differences mean nothing. The time of a rebuild goes into compiling, which is why the linker does not matter here.
 
 ## Crates
 
