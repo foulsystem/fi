@@ -290,6 +290,13 @@ The last two also count the text of `write` calls as shown. Files printed by she
 
 **`similar`** compares the lines: Apache-2.0, no dependency. 3,000 lines with three changes take 0.1 ms, and two files of 20,000 lines with nothing in common 7 ms.
 
+**Verified** on 2026-12-28 with a subscription login and Sonnet 5.6, on a file of 400 lines:
+
+- After a command changed one line, the result of that command held only this line, and the model answered from it without reading again.
+- A line added between two prompts was named in the next message. That request wrote 96 tokens to the cache and read 5,857.
+- A `write` over a change the model had not seen was refused. It read the file, which left out 401 of 402 lines, and wrote again.
+- The model first took a note for text the user had pasted. The description of `read` now says that fi adds it, and the model then named fi as its source.
+
 **No file watcher.** Files are looked at after a `nu` call and before a `write`, which is when it matters.
 
 ## Fewer tokens
@@ -482,7 +489,7 @@ You asked on 2026-12-28 whether almost everything could be a plugin loaded from 
 
 **Separate processes rather than shared libraries.** You first thought of `.so` files with a C interface. A plugin would instead be an executable that reads and writes JSON lines:
 
-- A static musl binary cannot `dlopen`, according to musl's documentation, so the Linux binaries would have to become dynamic.
+- A static musl binary cannot `dlopen` (tested in Alpine: `Dynamic loading not supported`), so the Linux binaries would have to become dynamic.
 - Loading a library needs `unsafe`, which the workspace forbids, and a crash in it ends fi.
 - Each provider written in Rust would carry its own `tokio`, TLS and HTTP client in fi's process.
 - A process can be in any language, and is cancelled by killing it. `fi-piext` already plans JSON lines.
