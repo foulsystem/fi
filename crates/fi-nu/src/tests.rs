@@ -334,6 +334,15 @@ async fn the_guide_is_right() {
         ("^echo '{\"a\": 1}' | from json", "{a:1}\n"),
         ("open f.json | get nope?", ""),
         ("glob zz*", "[]\n"),
+        (
+            "'q1' | save -f s; idx init . --wait --no-watch | ignore; idx search --regex 'q\\d+|zz' --limit 1000 | get line",
+            "[\"q1\"]\n",
+        ),
+        // The new line, although it is longer, and the new file.
+        (
+            "'q234' | save -f s; 'q5' | save -f t; idx init . --wait --no-watch | ignore; idx search --regex 'q\\d+|zz' --limit 1000 | get line | sort",
+            "[\"q234\",\"q5\"]\n",
+        ),
         ("[{name: a}] | each {|f| $f.name }", "[a]\n"),
         ("'ABC' =~ '(?i)b'", "true\n"),
     ] {
