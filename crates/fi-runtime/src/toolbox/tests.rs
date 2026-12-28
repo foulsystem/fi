@@ -26,6 +26,8 @@ use tokio::{
 use super::{Toolbox, overflows};
 use crate::{Extended, NewSession};
 
+mod shown;
+
 /// Where the tools of these tests look for programs.
 const PATH: &str = "/usr/bin:/bin";
 
@@ -50,7 +52,7 @@ impl Scratch {
         let env = [("PATH".to_owned(), PATH.to_owned())];
         let extensions = Arc::new(Extensions(vec![extension]));
         let session = self.0.join("session");
-        Toolbox::new(&session, &self.0.join("cwd"), env, extensions, false).unwrap()
+        Toolbox::new(&session, &self.0.join("cwd"), env, extensions, false, true).unwrap()
     }
 }
 
@@ -148,6 +150,7 @@ async fn a_prompt_runs_nu_and_keeps_its_variables() {
         [("PATH".to_owned(), PATH.to_owned())],
         Arc::clone(&extensions),
         false,
+        true,
     )
     .unwrap();
     let names: Vec<&str> = tools
@@ -227,7 +230,7 @@ async fn a_resumed_session_says_once_that_its_shell_is_new() {
     let scratch = Scratch::new("new-shell");
     let (session, cwd) = (scratch.0.join("session"), scratch.0.join("cwd"));
     let env = [("PATH".to_owned(), PATH.to_owned())];
-    let tools = Toolbox::new(&session, &cwd, env, Arc::default(), true).unwrap();
+    let tools = Toolbox::new(&session, &cwd, env, Arc::default(), true, true).unwrap();
     // A call cancelled before it ran leaves the line for the next one.
     let (_sender, cancel) = watch::channel(true);
     let cancelled = answer(&tools, &call("c", "nu", r#"{"command":"1"}"#), &cancel).await;

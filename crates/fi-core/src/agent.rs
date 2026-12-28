@@ -158,6 +158,7 @@ async fn answer<T: Tools>(
     let span = info_span!("tool", tool, failed = field::Empty, bytes = field::Empty);
     let start = Instant::now();
     let output = tools.run(&call, cancel).instrument(span.clone()).await;
+    tools.seen(&call, &output);
     let bytes: usize = size(&output.content);
     span.record("failed", output.failed);
     span.record("bytes", bytes);
@@ -232,8 +233,9 @@ mod tests {
         }
     }
 
-    /// Echoes the name of the call. `cancel` cancels, as a user would while it runs.
-    struct Echo(watch::Sender<bool>, [ToolSpec; 1]);
+    /// Echoes the name of the call. `cancel` cancels, as a user would while it runs. Keeps what it
+    /// is told it ran.
+    struct Echo(watch::Sender<bool>, [ToolSpec; 1], Mutex<Vec<String>>);
 
     /// Knows only the tool `a`, and runs any.
     fn echo(cancel: watch::Sender<bool>) -> Echo {
@@ -242,7 +244,7 @@ mod tests {
             description: String::new(),
             input: RawValue::from_string("{}".to_owned()).unwrap(),
         };
-        Echo(cancel, [spec])
+        Echo(cancel, [spec], Mutex::default())
     }
 
     impl Tools for Echo {
@@ -257,6 +259,10 @@ mod tests {
                 content: vec![Content::Text(call.name.clone())],
                 failed: false,
             })
+        }
+        fn seen(&self, call: &Call, output: &ToolOutput) {
+            let seen = format!("{} {:?}", call.name, output.content);
+            self.2.lock().unwrap().push(seen);
         }
     }
 
@@ -392,6 +398,33 @@ mod tests {
             .push(Entry::Compaction(Compaction::View(String::new())));
         let second = play(vec![turn(Stop::Tools, &["b"])], &mut limits, &mut journal).await;
         assert_eq!((first, second), (Outcome::ContextFull, Outcome::MaxTurns));
+    }
+
+    #[tokio::test]
+    async fn the_tools_learn_of_each_call_that_ran() {
+        let (cancel, cancelled) = watch::channel(false);
+        let (events, _shown) = mpsc::unbounded_channel::<Event>();
+        // The second call is cancelled before it runs.
+        let turns = vec![turn(Stop::Tools, &["cancel", "b"])];
+        let provider = Script(Mutex::new(turns.into()));
+        let preamble = Preamble {
+            session: Uuid::nil(),
+            system: "",
+            tools: &[],
+        };
+        let tools = echo(cancel);
+        run(
+            &provider,
+            &tools,
+            &mut Memory::default(),
+            preamble,
+            &mut FREE.clone(),
+            &events,
+            &cancelled,
+        )
+        .await
+        .unwrap();
+        assert_eq!(*tools.2.lock().unwrap(), [r#"cancel [Text("cancel")]"#]);
     }
 
     #[tokio::test]

@@ -1586,6 +1586,10 @@ criteria = "safe-to-deploy"
 version = "1.2.1"
 criteria = "safe-to-deploy"
 
+[[exemptions.similar]]
+version = "3.3.0"
+criteria = "safe-to-deploy"
+
 [[exemptions.siphasher]]
 version = "1.0.6"
 criteria = "safe-to-deploy"

@@ -133,14 +133,84 @@ fn done() -> String {
     )
 }
 
-/// A response that calls `nu` with `command`.
-fn nu(call: &str, command: &str) -> String {
-    let input = json!({ "command": command }).to_string();
+/// A response that calls `tool` with `input`.
+fn called(call: &str, tool: &str, input: &Value) -> String {
     response(
-        &json!({ "type": "tool_use", "id": call, "name": "nu", "input": {} }),
-        &json!({ "type": "input_json_delta", "partial_json": input }),
+        &json!({ "type": "tool_use", "id": call, "name": tool, "input": {} }),
+        &json!({ "type": "input_json_delta", "partial_json": input.to_string() }),
         "tool_use",
     )
+}
+
+/// A response that calls `nu` with `command`.
+fn nu(call: &str, command: &str) -> String {
+    called(call, "nu", &json!({ "command": command }))
+}
+
+/// A response that reads the file `a`.
+fn read_a(call: &str) -> String {
+    called(call, "read", &json!({ "path": "a" }))
+}
+
+/// The texts of the result of `call` in a request.
+fn texts(request: &str, call: &str) -> Vec<String> {
+    let request: Value = serde_json::from_str(request).unwrap();
+    let block: &Value = request
+        .get("messages")
+        .and_then(Value::as_array)
+        .unwrap()
+        .iter()
+        .filter_map(|message| message.get("content")?.as_array())
+        .flatten()
+        .find(|block| block.get("tool_use_id").and_then(Value::as_str) == Some(call))
+        .unwrap();
+    block
+        .get("content")
+        .and_then(Value::as_array)
+        .unwrap()
+        .iter()
+        .map(|text| text.get("text").and_then(Value::as_str).unwrap().to_owned())
+        .collect()
+}
+
+/// The blocks of the last message of a request, as texts.
+fn last_message(request: &str) -> Vec<String> {
+    let request: Value = serde_json::from_str(request).unwrap();
+    let messages: &Vec<Value> = request.get("messages").and_then(Value::as_array).unwrap();
+    messages
+        .last()
+        .and_then(|message| message.get("content"))
+        .and_then(Value::as_array)
+        .unwrap()
+        .iter()
+        .map(|block| {
+            block
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap()
+                .to_owned()
+        })
+        .collect()
+}
+
+/// Whether the messages of each request start with the bytes of those of the one before.
+fn grows(requests: &[String]) -> bool {
+    let messages = |request: &String| {
+        let mut fields: BTreeMap<String, Box<RawValue>> = serde_json::from_str(request).unwrap();
+        fields.remove("messages").unwrap()
+    };
+    let all: Vec<Box<RawValue>> = requests.iter().map(messages).collect();
+    all.iter()
+        .zip(all.iter().skip(1))
+        .all(|(one, next)| next.get().starts_with(one.get().strip_suffix(']').unwrap()))
+}
+
+/// The lines of the file the tests read.
+fn thirty_lines() -> String {
+    let lines: Vec<String> = (1_u8..=30)
+        .map(|number| format!("line number {number}\n"))
+        .collect();
+    lines.concat()
 }
 
 /// The text of the result of `call` in a request, and whether it says the call failed.
@@ -490,5 +560,70 @@ fn a_session_is_printed_and_deleted_without_configuration_or_credential() {
         (Some(1_i32), "", "error: no session 1\n")
     );
     assert!(!sandbox.root.join("data/fi/sessions/1").exists());
+    sandbox.remove();
+}
+
+#[test]
+fn what_the_model_has_seen_holds_across_processes_until_a_branch_leaves_it() {
+    let sandbox = Sandbox::new("shown");
+    let text = thirty_lines();
+    let file = sandbox.work.join("a");
+    fs::write(&file, &text).unwrap();
+    let whole = ["lines 1-30 of 30".to_owned(), text.clone()];
+
+    let replies = [read_a("t1"), done()];
+    let (code, said, first) = sandbox.answered(&mut sandbox.fi(&["go"]), &replies);
+    assert_eq!(code, Some(0_i32), "{said}");
+    assert_eq!(texts(&first[1], "t1"), whole);
+
+    let replies = [read_a("t2"), done()];
+    let (code, said, second) = sandbox.answered(&mut sandbox.fi(&["-c", "again"]), &replies);
+    assert_eq!(code, Some(0_i32), "{said}");
+    assert_eq!(last_message(&second[0]), ["again"]);
+    assert_eq!(
+        texts(&second[1], "t2"),
+        [
+            "lines 1-30 of 30; already shown: 1-30",
+            "[lines 1-30 already shown]\n"
+        ]
+    );
+
+    // Changed between two prompts: named after the next one.
+    fs::write(&file, format!("{text}more\n")).unwrap();
+    let (code, said, third) = sandbox.answered(&mut sandbox.fi(&["-c", "more"]), &[done()]);
+    assert_eq!(code, Some(0_i32), "{said}");
+    assert_eq!(
+        last_message(&third[0]),
+        [
+            "more",
+            "a changed: lines 1-31 of 31; already shown: 1-30",
+            "[lines 1-30 already shown]\nmore\n"
+        ]
+    );
+    let requests: Vec<String> = [first, second, third].concat();
+    assert!(grows(&requests), "{requests:?}");
+
+    // Entry 2 is the first prompt: the branch leaves out the read and what came after.
+    fs::write(&file, &text).unwrap();
+    let mut command = sandbox.fi(&["-s", "1", "--from", "2"]);
+    let (code, said, branch) = sandbox.answered(&mut command, &[read_a("t3"), done()]);
+    assert_eq!(code, Some(0_i32), "{said}");
+    assert_eq!(texts(&branch[1], "t3"), whole);
+    sandbox.remove();
+}
+
+#[test]
+fn a_read_leaves_nothing_out_when_it_is_turned_off() {
+    let sandbox = Sandbox::new("skip-off");
+    let config = "[read]\nskip_shown = false\n";
+    fs::write(sandbox.root.join("config/fi/config.toml"), config).unwrap();
+    let text = thirty_lines();
+    fs::write(sandbox.work.join("a"), &text).unwrap();
+    let replies = [read_a("t1"), read_a("t2"), done()];
+    let (code, said, requests) = sandbox.answered(&mut sandbox.fi(&["go"]), &replies);
+    assert_eq!(code, Some(0_i32), "{said}");
+    for call in ["t1", "t2"] {
+        assert_eq!(texts(&requests[2], call), ["lines 1-30 of 30", &text]);
+    }
     sandbox.remove();
 }

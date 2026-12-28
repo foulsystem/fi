@@ -132,7 +132,7 @@ async fn answer_two_prompts(log: &Log, scratch: &Path, cwd: &Path) -> Vec<i64> {
         sessions.push(session.id());
         let path = [("PATH".to_owned(), "/usr/bin:/bin".to_owned())];
         let shared = Arc::clone(&extensions);
-        let tools = Toolbox::new(session.directory(), cwd, path, shared, false).unwrap();
+        let tools = Toolbox::new(session.directory(), cwd, path, shared, false, true).unwrap();
         let (events, _shown) = mpsc::unbounded_channel();
         let (_cancel, cancelled) = watch::channel(false);
         let mut limits = Limits {

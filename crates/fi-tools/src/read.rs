@@ -1,4 +1,5 @@
-//! `read`: whole lines of a file, exactly, or an image or a PDF.
+//! `read`: whole lines of a file, exactly, or an image or a PDF. The lines the model has already
+//! seen can be left out.
 
 use std::{
     fs::{self, File},
@@ -9,11 +10,19 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use similar::{Algorithm, DiffOp, capture_diff_slices};
+
+use crate::{
+    shown::{File as Known, Shown},
+    status::{Skip, Status},
+};
 
 /// The most bytes of lines one call gives.
 const MOST_SHOWN: usize = 16 * 1024;
+/// The fewest lines that are left out together.
+const LEAST_SKIPPED: usize = 5;
 /// The largest text file that is read.
-const MOST_TEXT: u64 = 64 * 1024 * 1024;
+pub(crate) const MOST_TEXT: u64 = 64 * 1024 * 1024;
 /// The largest image: 10 MB in base64, the most the API takes.
 const MOST_IMAGE: u64 = 7_500_000;
 /// The largest PDF.
@@ -30,7 +39,8 @@ pub enum Contents {
     Text {
         /// Such as `lines 1-310 of 900, continue at offset 311`.
         status: String,
-        /// The lines, exactly as in the file.
+        /// The lines, exactly as in the file, and one line for each range the status says was
+        /// left out.
         text: String,
     },
     /// An image or a PDF.
@@ -115,8 +125,11 @@ pub enum ReadError {
     },
 }
 
-/// Reads at most `limit` lines of the file at `path` from line `offset`, both from 1, and at most
-/// 16 KiB of them. An image or a PDF is read whole, and takes neither.
+/// Reads at most `limit` lines of the file at `path` from line `offset`, both from 1, and gives at
+/// most 16 KiB. An image or a PDF is read whole, and takes neither.
+///
+/// Runs of at least 5 lines that are in `shown` are left out when that makes the reply shorter,
+/// unless the last `read` asked for the same and left lines out.
 ///
 /// # Errors
 ///
@@ -125,6 +138,20 @@ pub fn read(
     path: &Path,
     offset: Option<NonZeroUsize>,
     limit: Option<NonZeroUsize>,
+    shown: Option<&Shown>,
+) -> Result<Contents, ReadError> {
+    let known = shown
+        .and_then(|shown| shown.file(path))
+        .filter(|file| file.repeat != Some((offset, limit)));
+    of(path, offset, limit, known)
+}
+
+/// [`read`], leaving out what is in `known`.
+pub(crate) fn of(
+    path: &Path,
+    offset: Option<NonZeroUsize>,
+    limit: Option<NonZeroUsize>,
+    known: Option<&Known>,
 ) -> Result<Contents, ReadError> {
     let failed = |source| ReadError::Io {
         path: path.to_owned(),
@@ -183,6 +210,7 @@ pub fn read(
         text,
         offset.map_or(1, NonZeroUsize::get),
         limit.map_or(usize::MAX, NonZeroUsize::get),
+        known,
     )
 }
 
@@ -203,14 +231,23 @@ fn media_type(head: &[u8]) -> Option<&'static str> {
     }
 }
 
+fn reply(status: &Status, text: String) -> Contents {
+    Contents::Text {
+        status: status.to_string(),
+        text,
+    }
+}
+
 /// At most `limit` lines of `text` from line `offset`, which is at least 1.
-fn lines(text: &str, offset: usize, limit: usize) -> Result<Contents, ReadError> {
+fn lines(
+    text: &str,
+    offset: usize,
+    limit: usize,
+    known: Option<&Known>,
+) -> Result<Contents, ReadError> {
     let total = text.split_inclusive('\n').count();
     if total == 0 && offset == 1 {
-        return Ok(Contents::Text {
-            status: "empty file".to_owned(),
-            text: String::new(),
-        });
+        return Ok(reply(&Status::empty(), String::new()));
     }
     if offset > total {
         return Err(ReadError::PastEnd {
@@ -218,9 +255,15 @@ fn lines(text: &str, offset: usize, limit: usize) -> Result<Contents, ReadError>
             lines: total,
         });
     }
+    let asked = text.split_inclusive('\n').skip(offset - 1).take(limit);
+    if let Some(known) = known
+        && let Some(shorter) = skipping(asked.clone(), offset, total, known)
+    {
+        return Ok(shorter);
+    }
     let mut shown = String::new();
     let mut last = offset - 1;
-    for line in text.split_inclusive('\n').skip(offset - 1).take(limit) {
+    for line in asked {
         if shown.len() + line.len() > MOST_SHOWN {
             break;
         }
@@ -230,12 +273,117 @@ fn lines(text: &str, offset: usize, limit: usize) -> Result<Contents, ReadError>
     if last < offset {
         return Err(ReadError::LongLine { line: offset });
     }
-    let mut status = format!("lines {offset}-{last} of {total}");
-    if last < total {
-        status = format!("{status}, continue at offset {}", last + 1);
+    let status = Status {
+        first: offset,
+        last,
+        total,
+        skipped: Vec::new(),
+    };
+    Ok(reply(&status, shown))
+}
+
+/// The reply that leaves out what is `known` of the lines `asked`, the first of which is line
+/// `offset`. `None` when that is not shorter than sending the same lines.
+fn skipping<'a>(
+    asked: impl Iterator<Item = &'a str>,
+    offset: usize,
+    total: usize,
+    known: &Known,
+) -> Option<Contents> {
+    let asked: Vec<&str> = candidates(asked, known);
+    let mut skips = already(known, &asked, offset).into_iter().peekable();
+    let mut status = Status {
+        first: offset,
+        last: offset - 1,
+        total,
+        skipped: Vec::new(),
+    };
+    let mut sent = String::new();
+    // What sending all of the lines of the reply would take.
+    let mut whole = 0;
+    let mut rest = asked.as_slice();
+    while let Some(&line) = rest.first() {
+        let skip = skips.next_if(|skip| skip.first == status.last + 1);
+        let count = skip.map_or(1, |skip| skip.lines);
+        let (covered, after) = rest.split_at_checked(count)?;
+        let piece: String = match skip {
+            Some(skip) => {
+                // It ends as the last line it stands for.
+                let end = if covered.last()?.ends_with('\n') {
+                    "\n"
+                } else {
+                    ""
+                };
+                skip.placeholder() + end
+            }
+            None => line.to_owned(),
+        };
+        if sent.len() + piece.len() > MOST_SHOWN {
+            break;
+        }
+        sent.push_str(&piece);
+        whole += covered.iter().map(|line| line.len()).sum::<usize>();
+        status.last += count;
+        status.skipped.extend(skip);
+        rest = after;
     }
-    Ok(Contents::Text {
-        status,
-        text: shown,
-    })
+    if status.skipped.is_empty() {
+        return None;
+    }
+    let plain = Status {
+        skipped: Vec::new(),
+        ..status
+    };
+    let shorter = status.to_string().len() + sent.len() < plain.to_string().len() + whole;
+    shorter.then(|| reply(&status, sent))
+}
+
+/// The first lines of `asked`, as many as a reply can cover: what it does not send is `known`.
+/// Bounds the work on a large file.
+pub(crate) fn candidates<'a>(asked: impl Iterator<Item = &'a str>, known: &Known) -> Vec<&'a str> {
+    let room = known.lines().map(str::len).sum::<usize>() + MOST_SHOWN;
+    let mut bytes = 0;
+    asked
+        .take_while(|line| {
+            bytes += line.len();
+            bytes <= room
+        })
+        .collect()
+}
+
+/// The runs of at least 5 lines of `asked`, which starts at line `offset`, that are `known`.
+fn already(known: &Known, asked: &[&str], offset: usize) -> Vec<Skip> {
+    let (places, old): (Vec<(usize, usize)>, Vec<&str>) = known
+        .quotable()
+        .map(|(run, number, line)| ((run, number), line))
+        .unzip();
+    let mut skips: Vec<Skip> = Vec::new();
+    for op in capture_diff_slices(Algorithm::Myers, &old, asked) {
+        let DiffOp::Equal {
+            old_index,
+            new_index,
+            len,
+        } = op
+        else {
+            continue;
+        };
+        let Some(equal) = places.get(old_index..old_index + len) else {
+            continue;
+        };
+        let mut first = offset + new_index;
+        // Split where two runs meet, or a line that cannot be left out is between.
+        for part in equal.chunk_by(|a, b| a.0 == b.0 && a.1 + 1 == b.1) {
+            if part.len() >= LEAST_SKIPPED
+                && let Some(&(_, at)) = part.first()
+            {
+                skips.push(Skip {
+                    first,
+                    lines: part.len(),
+                    at,
+                });
+            }
+            first += part.len();
+        }
+    }
+    skips
 }

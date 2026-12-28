@@ -38,6 +38,10 @@ impl<T: Tools + Sync> Tools for Extended<'_, T> {
         };
         changed.unwrap_or(output)
     }
+
+    fn seen(&self, call: &Call, output: &ToolOutput) {
+        self.tools.seen(call, output);
+    }
 }
 
 #[cfg(test)]

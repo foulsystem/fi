@@ -84,8 +84,8 @@ pub enum EditError {
     Write(#[from] WriteError),
 }
 
-/// An edit found in the file.
-struct Span {
+/// An edit found in a text.
+pub(crate) struct Span {
     number: usize,
     start: usize,
     end: usize,
@@ -118,6 +118,13 @@ pub fn edit(path: &Path, edits: &[Edit]) -> Result<String, EditError> {
     for (index, edit) in edits.iter().enumerate() {
         spans.push(find(&text, index + 1, edit)?);
     }
+    let changed = applied(&text, &mut spans)?;
+    replace(path, changed.as_bytes())?;
+    Ok(report(&changed, &spans))
+}
+
+/// `text` with what `spans` found in it replaced. Leaves them in the order of the text.
+pub(crate) fn applied(text: &str, spans: &mut [Span]) -> Result<String, EditError> {
     spans.sort_by_key(|span| span.start);
     for pair in spans.windows(2) {
         if let [ref before, ref after] = *pair
@@ -129,13 +136,12 @@ pub fn edit(path: &Path, edits: &[Edit]) -> Result<String, EditError> {
             });
         }
     }
-    let mut changed = text.clone();
+    let mut changed = text.to_owned();
     // From the end, so that the places before stay where they are.
     for span in spans.iter().rev() {
         changed.replace_range(span.start..span.end, &span.new);
     }
-    replace(path, changed.as_bytes())?;
-    Ok(report(&changed, &spans))
+    Ok(changed)
 }
 
 /// Where the `old` of `edit` is, the edit number `number`.
@@ -146,32 +152,68 @@ fn find(text: &str, number: usize, edit: &Edit) -> Result<Span, EditError> {
     if edit.old == edit.new {
         return Err(EditError::Same { edit: number });
     }
-    let mut old = edit.old.clone();
-    let mut new = edit.new.clone();
-    let mut found = places(text, &old);
-    // A model writes `\n` for the line ends of a file that has `\r\n`. An `old` of one line is
-    // found all the same, and says nothing of the line ends in `new`.
-    if text.contains("\r\n") && (found.is_empty() || !old.contains('\n')) {
-        old = crlf(&old);
-        new = crlf(&new);
-        found = places(text, &old);
-    }
+    let (found, old, new) = matched(&[text], edit);
     match found[..] {
         [] => Err(EditError::NotFound {
             edit: number,
             closest: closest(text, &edit.old),
         }),
-        [start] => Ok(Span {
+        [(_, start)] => Ok(Span {
             number,
             start,
             end: start + old.len(),
             new,
         }),
-        _ => Err(EditError::Ambiguous {
-            edit: number,
-            lines: listed(text, &found),
-        }),
+        _ => {
+            let starts: Vec<usize> = found.iter().map(|&(_, start)| start).collect();
+            Err(EditError::Ambiguous {
+                edit: number,
+                lines: listed(text, &starts),
+            })
+        }
     }
+}
+
+/// The only place of the `old` of `edit` in `texts`, pieces of one file: which text, and where.
+pub(crate) fn only(texts: &[&str], number: usize, edit: &Edit) -> Option<(usize, Span)> {
+    if edit.old.is_empty() {
+        return None;
+    }
+    let (found, old, new) = matched(texts, edit);
+    let [(text, start)] = found[..] else {
+        return None;
+    };
+    let span = Span {
+        number,
+        start,
+        end: start + old.len(),
+        new,
+    };
+    Some((text, span))
+}
+
+/// Where the `old` of `edit` starts in `texts`, as `(text, byte)`, and the `old` and `new` that
+/// are meant: in a file with `\r\n`, those a model wrote with `\n`.
+fn matched(texts: &[&str], edit: &Edit) -> (Vec<(usize, usize)>, String, String) {
+    let all = |old: &str| -> Vec<(usize, usize)> {
+        texts
+            .iter()
+            .enumerate()
+            .flat_map(|(index, text)| places(text, old).into_iter().map(move |at| (index, at)))
+            .collect()
+    };
+    let mut old = edit.old.clone();
+    let mut new = edit.new.clone();
+    let mut found = all(&old);
+    // A model writes `\n` for the line ends of a file that has `\r\n`. An `old` of one line is
+    // found all the same, and says nothing of the line ends in `new`.
+    let windows = texts.iter().any(|text| text.contains("\r\n"));
+    if windows && (found.is_empty() || !old.contains('\n')) {
+        old = crlf(&old);
+        new = crlf(&new);
+        found = all(&old);
+    }
+    (found, old, new)
 }
 
 /// Where `old` starts in `text`, matches that overlap too. No more than one past

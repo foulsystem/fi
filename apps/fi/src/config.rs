@@ -42,6 +42,7 @@ pub(crate) struct Config {
     pub(crate) max_turns: NonZeroU32,
     pub(crate) trust: Vec<Trusted>,
     pub(crate) store: Store,
+    pub(crate) read: Read,
     pub(crate) anthropic: Anthropic,
     pub(crate) log: Log,
 }
@@ -88,6 +89,14 @@ enum FormatName {
     Jsonl,
 }
 
+/// `[read]`.
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct Read {
+    /// Whether `read` leaves out the lines the model has already seen.
+    pub(crate) skip_shown: bool,
+}
+
 /// `extensions/<name>.toml` of an extension that fi ships.
 #[derive(Debug, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -117,9 +126,16 @@ impl Default for Config {
             max_turns: NonZeroU32::MIN.saturating_add(199),
             trust: Vec::new(),
             store: Store::default(),
+            read: Read::default(),
             anthropic: Anthropic::default(),
             log: Log::default(),
         }
+    }
+}
+
+impl Default for Read {
+    fn default() -> Self {
+        Self { skip_shown: true }
     }
 }
 
@@ -155,7 +171,7 @@ mod tests {
 
     use serde::de::DeserializeOwned;
 
-    use super::{Anthropic, Config, ConfigError, Extension, Log, Store, Trusted};
+    use super::{Anthropic, Config, ConfigError, Extension, Log, Read, Store, Trusted};
 
     /// Reads a `config.toml` that holds `text`, or none at all.
     fn read<T: DeserializeOwned + Default>(
@@ -183,6 +199,7 @@ mod tests {
             store: Store {
                 format: Format::Sqlite,
             },
+            read: Read { skip_shown: true },
             anthropic: Anthropic {
                 cache: CacheLifetime::OneHour,
             },
@@ -201,6 +218,8 @@ mod tests {
             trust = ["/a/b", "~/src/c"]
             [store]
             format = "jsonl"
+            [read]
+            skip_shown = false
             [anthropic]
             cache = "5m"
             [log]
@@ -217,6 +236,7 @@ mod tests {
             store: Store {
                 format: Format::Jsonl,
             },
+            read: Read { skip_shown: false },
             anthropic: Anthropic {
                 cache: CacheLifetime::FiveMinutes,
             },
