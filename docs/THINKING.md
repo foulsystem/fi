@@ -146,7 +146,7 @@ rtk (1.4.0) filters command output with a hand-written filter per command. On th
 
 **Taken:** filter once, before output enters the conversation, so the cache holds; never send more than the original; always say where the full output is.
 
-**Integrated in `fi-nu`**, decided by you on 2026-12-27. An earlier version of this document left it to a line in `AGENTS.md`, because `rtk rewrite` reads bash and does not know Nushell's builtins:
+**Integrated**, decided by you on 2026-12-27, and moved to `fi-extension` on 2026-12-28: `fi-nu` only says where the commands are, and fi works without rtk. An earlier version of this document left it to a line in `AGENTS.md`, because `rtk rewrite` reads bash and does not know Nushell's builtins:
 
 - `find foo` becomes `rtk find foo`: a text filter turned into a file search.
 - `ls` becomes `rtk ls`: a table turned into text.
@@ -254,6 +254,43 @@ This table is not comparable with the first: it replaces your real compactions w
 
 **Verified** on 2026-12-27 with a subscription login: `just live` passes, so the second turn reads the cache after a change of effort. Extra usage did not go up.
 
+## Lines already shown
+
+Asked by you on 2026-12-28, after [pi-readcache](https://github.com/Gurpartap/pi-readcache). Simulated on your 496 pi sessions, as the share of the context that would not be sent, each byte counted once per request that carries it. The first figure cuts the context at about 200k tokens, as fi will; the second keeps it until pi compacted.
+
+| What a second `read` leaves out | Context saved |
+|---|---|
+| all of it, if nothing changed | 0.5% to 0.8% |
+| the same, and sends only the changes otherwise, close to pi-readcache | 0.6% to 0.9% |
+| any line shown at the same number, whatever the ranges read before | 1.7% to 2.8% |
+| **any line shown before, at any number, in runs of 5 lines or more** | **2.7% to 4.3%** |
+
+The last two also count the text of `write` calls as shown. Files printed by shell commands are not counted.
+
+**Against pi-readcache:** it keeps hashes and copies of files, and adds a `readcache_refresh` tool. fi computes the state from the entries, and the same `read` again returns everything.
+
+**Not measured:** whether relying on text far back in the context makes the model work worse. Hence the setting, and its place in the ten-task comparison.
+
+**`similar`** compares the lines: Apache-2.0, no dependency. 3,000 lines with three changes take 0.1 ms, and two files of 20,000 lines with nothing in common 7 ms.
+
+**No file watcher.** Files are looked at after a `nu` call and before a `write`, which is when it matters.
+
+## Fewer tokens
+
+From 117,000 Claude requests of your pi sessions: 40% of the cost is reading the cache, 40% writing it, 20% output. Estimates, which overlap:
+
+| Idea | Saving | Verdict |
+|---|---|---|
+| Ask for independent calls in one response | up to 9% of the total | one line of the prompt, in step 6. 86% of the turns with tools made one call, and each request reads 114k tokens again on average |
+| Lower effort | not measured; thinking is 35% of the output | compared at the pause |
+| Compact at 100k tokens instead of 200k | 21% of the input, without what must be read again | compared at the pause |
+| 5-minute cache, refreshed up to 6 times | 13% of the input if fi keeps running, about 1% with one prompt per process | with `fi-tui` or `fi-acp` |
+| Output limit of 8 KiB | 9% of the tool output | no, unless the comparison shows a clear gain |
+| Clear old tool results through the API | costs 11% to 30% more, since it rewrites the cache | no |
+| Keep the cache warm during pauses | at most 1.7% | no |
+
+Web side requests stay under 100,000 tokens: above, Haiku 5.5 costs 5 times more.
+
 ## Storage formats
 
 You asked on 2026-12-28 for `fi-store` not to depend on its format: SQLite by default, JSONL or NUONL as a choice. The [design](../ARCHITECTURE.md#formats) has SQLite and JSONL.
@@ -318,7 +355,7 @@ How pi splits the same parts (`aa64e75f30`, TypeScript under `src`):
 |---|---|---|---|
 | `pi-ai`: types, every provider, login | 234 | 31,897 | types in `fi-core`, one crate per provider |
 | `pi-agent-core`: the loop | 6 | 2,562 | `fi-core` |
-| `pi-coding-agent`: tools, sessions, compaction, CLI, UI | 269 | 81,995 | `fi-tools`, `fi-nu`, `fi-store`, `fi-compaction`, `fi-runtime`, `fi` |
+| `pi-coding-agent`: tools, sessions, compaction, CLI, UI | 269 | 81,995 | `fi-tools`, `fi-extension`, `fi-nu`, `fi-store`, `fi-compaction`, `fi-runtime`, `fi` |
 | `pi-tui` | 47 | 21,074 | `fi-tui`, later |
 
 What fi takes: the loop as its own small package, apart from the application.
@@ -332,7 +369,7 @@ Three consequences:
 
 - **`Provider` is a trait, no longer an enum.** A crate cannot list providers it does not know. The enum moves to `fi`, where the list is closed.
 - **Turns are stored in neutral form too.** Before, the neutral form was computed from `native` when needed, which requires the code of the provider that wrote it. The price is storing the text twice.
-- **Three crates do not use `fi-core` at all** (`fi-nu`, `fi-tools`, `fi-compaction`), so they work in a program that is not an agent.
+- **Four crates do not use `fi-core` at all** (`fi-nu`, `fi-tools`, `fi-extension`, `fi-compaction`), so they work in a program that is not an agent.
 
 No crate is published until someone outside fi wants one: publishing means keeping an API stable.
 
@@ -520,6 +557,7 @@ If all you want is a prompt with history, `reedline` is already compiled in as p
 |---|---|
 | Hash-anchored edits | extra tokens on every line read; exact unique match works in pi |
 | Command gating by syntax tree | not a security boundary; a container is |
+| [cargo-hack](https://github.com/taiki-e/cargo-hack) in CI | it tests combinations of Cargo features, and no crate of fi has any. Add it with the first optional feature |
 | Snapshot of the files before each turn, to undo with the conversation | fast enough with a separate git index: 0.04 s on fi, 0.05 s on Nushell's 2,640 files (0.4 s the first time). But it misses ignored files and anything outside the repository, and restoring would overwrite what the user changed meanwhile. Come back to it with `fi-tui`, where going back is one key |
 | The same with [jj](https://github.com/jj-vcs/jj), asked on 2026-12-28 | later, with `fi-tui`, and only where the user already uses jj. Its operation log does most of the work: fi would store the operation id with an entry, and `jj op restore` brings the files and commits back. Tested with jj 0.48 on a Git repository: 0.05 s a snapshot on Nushell's repository. It was not exact: an ignored file kept the agent's change, a 2 MB file was deleted because jj does not snapshot new files above 1 MiB, what was staged was no longer staged, and Git was left on a detached HEAD. `jj git init` also changes the repository, so fi must never run it by itself |
 | Repository trust store | fi runs nothing that a project provides, see [Configuration](../ARCHITECTURE.md#configuration) |
