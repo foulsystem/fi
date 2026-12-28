@@ -49,7 +49,7 @@ jobs:
       # A called workflow's job asks for its permissions whether it runs or not.
       code-quality: write
       contents: read
-    uses: foulsystem/.github/.github/workflows/rust-ci.yml@main
+    uses: foulsystem/.github/.github/workflows/rust-ci.yml@feat/musl-tools
     with:
       # Empty, each skips its job.
       check-recipe: ${{ needs.changes.outputs.check != 'false' && 'ci' || '' }}
