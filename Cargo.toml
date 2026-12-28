@@ -22,6 +22,7 @@ getrandom = { version = "0.4", default-features = false }
 http-body-util = { version = "0.1", default-features = false }
 hyper = { version = "1", default-features = false, features = ["http1", "server"] }
 hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
+mimalloc = "0.1.52"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["raw_value"] }
@@ -29,6 +30,9 @@ sha2 = { version = "0.11", default-features = false }
 thiserror = "2.0.24"
 tokio = "1.55.1"
 url = { version = "2", default-features = false }
+
+[profile.release]
+strip = true
 
 [workspace.lints.cargo]
 unused_dependencies = "deny"

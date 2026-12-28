@@ -14,6 +14,7 @@ fi-anthropic.workspace = true
 fi-core.workspace = true
 fi-runtime.workspace = true
 fi-store.workspace = true
+mimalloc.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "signal", "sync"] }
 

@@ -11,9 +11,14 @@ use fi_core::{
     Call, Cancel, Content, Effort, Event, Limits, LoopError, Outcome, ToolOutput, ToolSpec, Tools,
 };
 use fi_store::{Store, StoreError};
+use mimalloc::MiMalloc;
 use tokio::sync::{mpsc, watch};
 
 use crate::screen::Screen;
+
+/// Faster than the system's on large tables and JSON, and much faster than musl's on threads.
+#[global_allocator]
+static ALLOCATOR: MiMalloc = MiMalloc;
 
 /// The effort of a session.
 const EFFORT: Effort = Effort::High;
