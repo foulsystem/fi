@@ -4,17 +4,17 @@ use std::collections::BTreeMap;
 
 use serde_json::{json, value::RawValue};
 
-use crate::NewSession;
+use crate::{NewSession, Stored};
 
 /// The version the first line of a file gives.
 pub(super) const VERSION: i64 = 1;
 
 /// An entry as its line holds it.
 #[derive(Debug)]
-pub(super) struct Entry<'a> {
-    pub(super) parent: Option<i64>,
-    pub(super) kind: &'a str,
-    pub(super) body: &'a RawValue,
+pub(crate) struct Entry<'a> {
+    pub(crate) parent: Option<i64>,
+    pub(crate) kind: &'a str,
+    pub(crate) body: &'a RawValue,
 }
 
 /// A line after the first.
@@ -25,7 +25,7 @@ pub(super) enum Line<'a> {
 }
 
 /// The first line.
-pub(super) fn header(session: &NewSession<'_>, created_at: u64) -> String {
+pub(crate) fn header(session: &NewSession<'_>, created_at: u64) -> String {
     let NewSession {
         id,
         uuid,
@@ -40,12 +40,29 @@ pub(super) fn header(session: &NewSession<'_>, created_at: u64) -> String {
 }
 
 /// The line of an entry.
-pub(super) fn entry(id: i64, created_at: u64, entry: &Entry<'_>) -> String {
+pub(crate) fn entry(id: i64, created_at: u64, entry: &Entry<'_>) -> String {
     let Entry { parent, kind, body } = *entry;
     let parent = json!(parent);
     one_line(&format!(
         r#"{{"id":{id},"parent":{parent},"created_at":{created_at},"{kind}":{body}}}"#
     ))
+}
+
+/// The line that moves the head.
+pub(crate) fn head(id: i64) -> String {
+    one_line(&format!(r#"{{"head":{id}}}"#))
+}
+
+/// What the first line says the session is stored with.
+pub(super) fn session(header: &[u8]) -> Option<Stored> {
+    let fields: BTreeMap<&str, &RawValue> = serde_json::from_slice(header).ok()?;
+    let text = |name: &str| serde_json::from_str::<String>(fields.get(name)?.get()).ok();
+    Some(Stored {
+        uuid: text("uuid")?,
+        cwd: text("cwd")?,
+        system: text("system")?,
+        tools: fields.get("tools")?.get().to_owned(),
+    })
 }
 
 /// A line break in JSON is only ever between two tokens: inside a string it is escaped.

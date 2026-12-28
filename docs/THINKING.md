@@ -415,6 +415,8 @@ pi has more than 30 events. Handlers run in order, each sees the changes of the 
 
 Measured on 2026-12-28 on a database of 490 MB, 200 sessions of 600 entries: deleting one session takes 63 s with foreign keys on, and 0.4 s with them off. `entry.parent` has no index, so SQLite looks for children in the whole table for each deleted entry. An index would cost space and time on every append, for something done rarely. The deletion removes every entry of the session, and an entry never has a parent in another session, so nothing is left dangling: `pragma foreign_key_check` finds nothing.
 
+**Deleted text stays in the file without `VACUUM`.** `secure_delete` overwrites what is deleted, but not the copies that SQLite leaves in its pages when it moves entries. On 300 random databases, 258 still held text of the deleted session; with `secure_delete` on from the start, 2; with `VACUUM`, none. It takes 1.8 s on 490 MB, and other processes wait meanwhile, so fi waits up to 30 s for the database instead of 5.
+
 ## pi extensions
 
 You asked on 2026-12-27 to support as much of pi's ecosystem as possible. The earlier plan ran tools only and came last.
