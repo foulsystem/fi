@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     Login,
-    claude_code::{SessionId, billing, user_agent},
+    claude_code::{billing, user_agent},
     login::tests::{LATER, Scratch, everything, granted, stored},
 };
 
@@ -55,6 +55,7 @@ fn push_call(mock: &MockHttpClient, id: &str, name: &str) {
 
 async fn ask(provider: &Anthropic) -> Result<Turn, AnthropicError> {
     let preamble = Preamble {
+        session: SESSION,
         system: "",
         tools: &[],
     };
@@ -77,13 +78,17 @@ async fn a_login_request_is_that_of_claude_code() {
 
     let sent = mock.last_request();
     let agent = user_agent();
-    let headers: [(&str, Option<&str>); 7] = [
+    let headers: [(&str, Option<&str>); 8] = [
         ("authorization", Some("Bearer access-1")),
         ("x-api-key", None),
         ("accept", Some("application/json")),
         ("anthropic-dangerous-direct-browser-access", Some("true")),
         ("user-agent", Some(agent.as_str())),
         ("x-app", Some("cli")),
+        (
+            "x-claude-code-session-id",
+            Some("6f1c2b3a-0d4e-4f5a-8b6c-7d8e9fa0b1c2"),
+        ),
         (
             "anthropic-beta",
             Some("claude-code-20250219,oauth-2025-04-20,mid-conversation-output-config-2026-07-01"),
@@ -92,9 +97,6 @@ async fn a_login_request_is_that_of_claude_code() {
     for (name, value) in headers {
         assert_eq!(sent.header(name), value, "{name}");
     }
-    let session = sent.header("x-claude-code-session-id").unwrap();
-    let groups: Vec<usize> = session.split('-').map(str::len).collect();
-    assert_eq!(groups, [8, 4, 4, 4, 12], "{session}");
     let body = sent.json();
     assert_eq!(
         body["system"],
@@ -148,6 +150,7 @@ fn the_fingerprint_is_that_of_claude_code() {
 #[test]
 fn the_fingerprint_is_of_the_first_text_that_is_sent() {
     let preamble = Preamble {
+        session: SESSION,
         system: "",
         tools: &[],
     };
@@ -164,8 +167,7 @@ fn the_fingerprint_is_of_the_first_text_that_is_sent() {
         preamble,
         entries: &entries,
     };
-    let session = SessionId::random().unwrap();
-    let params = request::login_params(DEFAULT_MODEL, request, session).unwrap();
+    let params = request::params(Credential::Login, DEFAULT_MODEL, request).unwrap();
     assert_eq!(
         serde_json::to_value(params).unwrap()["system"][0]["text"],
         billing("go")

@@ -59,6 +59,7 @@ pub async fn prompt<P: Provider, T: Tools>(
     let system: String = session.preamble().system.to_owned();
     let specs: Vec<ToolSpec> = session.preamble().tools.to_vec();
     let preamble = Preamble {
+        session: session.preamble().session,
         system: &system,
         tools: &specs,
     };

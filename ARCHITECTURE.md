@@ -297,6 +297,7 @@ Later steps add three kinds: `Tools` (tools added or removed during a session), 
 
 - **Same tests:** every test of `fi-store` runs on every format.
 - **Numbers:** creating the directory `sessions/<id>/` reserves the number, whatever the format, so two formats never share one.
+- **UUID:** each session also has a random one, stored with it. It is the session id the provider gets, so a session keeps it when it is resumed. People use the number.
 - **Existing sessions** keep their format. The setting only applies to new ones, and `fi -c` finds both.
 - **JSON everywhere:** an entry is the same JSON in each format, so `native` keeps its bytes. A format may only turn a line break between two JSON tokens into a space.
 - **Reading from outside:** `fi entries <id>` prints a session as JSON lines, whatever its format. `recall` uses it.
@@ -310,6 +311,7 @@ NUONL would be one more module. It is not planned, see [the reasons](docs/THINKI
 ```sql
 create table session (
   id         integer primary key,
+  uuid       text    not null,
   cwd        text    not null,
   created_at integer not null,
   system     text    not null,
@@ -389,7 +391,7 @@ A stored login wins over the environment, as in pi, and a failed refresh is an e
 | Part | Value |
 |---|---|
 | Authentication | `Authorization: Bearer <token>` |
-| Headers | `accept: application/json`, `anthropic-dangerous-direct-browser-access: true`, `user-agent: claude-cli/2.1.322`, `x-app: cli` |
+| Headers | `accept: application/json`, `anthropic-dangerous-direct-browser-access: true`, `user-agent: claude-cli/2.1.322`, `x-app: cli`, `x-claude-code-session-id` with the UUID of the session |
 | Betas | `claude-code-20250219`, `oauth-2025-04-20`, then the usual ones |
 | `system` | first block `You are Claude Code, Anthropic's official CLI for Claude.`, then fi's prompt as a second block |
 | Tool names | Claude Code's casing where the name matches: `Read`, `Edit`, `Write`. `nu` has no match and stays `nu` |

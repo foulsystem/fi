@@ -9,7 +9,6 @@ mod tests;
 
 use fi_core::{Event, Events, Provider, ProviderId, Request, ToolSpec, Turn};
 
-use crate::claude_code::SessionId;
 pub use crate::login::{Login, LoginError, Method};
 
 /// The model asked when none is chosen.
@@ -24,14 +23,14 @@ const LOGIN_ID: &str = "anthropic-login";
 #[derive(Clone, Copy, Debug)]
 enum Credential {
     Key,
-    Login(SessionId),
+    Login,
 }
 
 impl Credential {
     const fn id(self) -> &'static str {
         match self {
             Self::Key => ID,
-            Self::Login(_) => LOGIN_ID,
+            Self::Login => LOGIN_ID,
         }
     }
 }
@@ -42,9 +41,6 @@ pub enum AnthropicError {
     /// The SDK refused the settings of the environment.
     #[error("cannot create the API client")]
     Client(#[source] anthropic::ConfigError),
-    /// The system gave no random bytes for the session id.
-    #[error("cannot get random bytes")]
-    Random(#[source] getrandom::Error),
     /// The environment holds no key.
     #[error("no API key: set ANTHROPIC_API_KEY")]
     MissingKey,
@@ -128,7 +124,7 @@ impl Anthropic {
     ///
     /// # Errors
     ///
-    /// When the client cannot be created, or the system gives no random bytes.
+    /// When the client cannot be created.
     pub fn from_login(login: Login, model: impl Into<String>) -> Result<Self, AnthropicError> {
         Self::with_login(anthropic::Client::builder(), login, model)
     }
@@ -142,9 +138,8 @@ impl Anthropic {
             .credentials(login)
             .build()
             .map_err(AnthropicError::Client)?;
-        let session = SessionId::random().map_err(AnthropicError::Random)?;
         Ok(Self {
-            credential: Credential::Login(session),
+            credential: Credential::Login,
             ..Self::new(client, model)
         })
     }
@@ -162,21 +157,18 @@ impl Provider for Anthropic {
     }
 
     async fn turn(&self, request: Request<'_>, events: &Events) -> Result<Turn, AnthropicError> {
-        // The tools are those whose names the request changes.
-        let (params, session, renamed): (_, _, &[ToolSpec]) = match self.credential {
-            Credential::Key => (request::params(&self.model, request)?, None, &[]),
-            Credential::Login(session) => (
-                request::login_params(&self.model, request, session)?,
-                Some(session),
-                request.preamble.tools,
-            ),
-        };
+        let params = request::params(self.credential, &self.model, request)?;
         let mut call = self.client.beta().messages().create_stream(params);
-        if let Some(session) = session {
-            for (name, value) in claude_code::headers(session) {
-                call = call.header(name, value);
+        // The tools whose names the request changes.
+        let renamed: &[ToolSpec] = match self.credential {
+            Credential::Key => &[],
+            Credential::Login => {
+                for (name, value) in claude_code::headers(request.preamble.session) {
+                    call = call.header(name, value);
+                }
+                request.preamble.tools
             }
-        }
+        };
         let mut stream = call.accumulate().await.map_err(AnthropicError::Request)?;
         while let Some(event) = stream.try_next().await.map_err(AnthropicError::Stream)? {
             if let Some(text) = event.text_delta() {

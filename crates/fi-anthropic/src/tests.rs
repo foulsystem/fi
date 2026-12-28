@@ -14,8 +14,11 @@ use fi_core::{
 };
 use serde_json::{Value, json, value::RawValue};
 use tokio::sync::{mpsc, watch};
+use uuid::Uuid;
 
-use crate::{Anthropic, AnthropicError, DEFAULT_MODEL, ID, Login, request, response};
+use crate::{Anthropic, AnthropicError, Credential, DEFAULT_MODEL, ID, Login, request, response};
+
+const SESSION: Uuid = Uuid::from_u128(0x6f1c_2b3a_0d4e_4f5a_8b6c_7d8e_9fa0_b1c2);
 
 /// Keeps the entries as JSON, as the store does, so that what is lost on the way shows.
 #[derive(Default)]
@@ -92,6 +95,7 @@ async fn converse(
     message: &str,
 ) -> Vec<Event> {
     let preamble = Preamble {
+        session: SESSION,
         system,
         tools: tools.specs(),
     };
@@ -155,10 +159,15 @@ fn bodies(mock: &MockHttpClient) -> Vec<Value> {
 /// The messages of a request made from these entries.
 fn messages(entries: &[Entry]) -> Result<Value, AnthropicError> {
     let preamble = Preamble {
+        session: SESSION,
         system: "",
         tools: &[],
     };
-    let params = request::params(DEFAULT_MODEL, Request { preamble, entries })?;
+    let params = request::params(
+        Credential::Key,
+        DEFAULT_MODEL,
+        Request { preamble, entries },
+    )?;
     Ok(serde_json::to_value(params).unwrap()["messages"].take())
 }
 
@@ -501,6 +510,7 @@ async fn an_api_error_shows_the_message_of_the_api() {
     mock.push_api_error(400, ErrorType::InvalidRequest, "prompt is too long");
     let provider = Anthropic::new(mock.client(), DEFAULT_MODEL);
     let preamble = Preamble {
+        session: SESSION,
         system: "",
         tools: &[],
     };
