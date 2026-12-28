@@ -15,7 +15,8 @@ if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
     while IFS= read -r path; do
         case "$path" in
         # First, since fi compiles its prompt and its guide, which are Markdown.
-        apps/* | crates/* | .github/changes-rust.sh | .github/workflows/careful.yml | .github/workflows/ci.yml)
+        apps/* | crates/* | .github/changes-rust.sh | .github/requirements.txt | .github/workflows/careful.yml | \
+            .github/workflows/ci.yml)
             rust=true check=true ;;
         # What another workflow covers, or nothing.
         *.md | .github/* | docs/* | .betterleaksignore | .gitattributes | .gitignore | LICENSE | NOTICE | \

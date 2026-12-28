@@ -75,39 +75,22 @@ deny *checks="licenses bans sources":
 live:
     FI_DATA="${XDG_DATA_HOME:-$HOME/.local/share}/fi" cargo tests --run-ignored only
 
-# Build the static release binary in Alpine, which needs Docker, and link it with mold. `target` must have the architecture of the host.
-# rustc runs on mimalloc: musl's own allocator makes it a third slower. sccache is for CI, which keeps only the directory
-# that SCCACHE_DIR names.
+# Build the static release binary of a Linux target, from any host, with cargo-zigbuild and zig. Homebrew has both.
+# `rustup run` and RUSTC, since the first cargo on the PATH may be Homebrew's, which only builds for the host. sccache is
+# for CI, which sets SCCACHE_DIR.
 musl target:
     #!/usr/bin/env bash
     set -euo pipefail
-    if [[ "{{ target }}" != "{{ arch() }}-unknown-linux-musl" ]]; then
-        echo "musl: cannot build {{ target }} on a {{ arch() }} host" >&2
-        exit 1
-    fi
-    docker run --rm \
-        -v "$(pwd):/src:ro" -w /src \
-        -v fi-registry:/usr/local/cargo/registry \
-        -v "fi-musl-{{ arch() }}:/target" \
-        -v "${SCCACHE_DIR:-fi-sccache-{{ arch() }}}:/sccache" \
-        -e SCCACHE_DIR=/sccache -e SCCACHE_CACHE_SIZE=700M -e RUSTC_WRAPPER=sccache \
-        -e CARGO_TARGET_DIR=/target \
-        -e CARGO_BUILD_TARGET="{{ target }}" \
-        -e RUSTUP_TOOLCHAIN="{{ toolchain }}" \
-        "rust:{{ toolchain }}-alpine" sh -euc '
-            apk add -q --no-cache musl-dev gcc g++ make file binutils mold mimalloc2 sccache
-            LD_PRELOAD=/usr/lib/libmimalloc.so.2 cargo build --release --locked -p fi
-            sccache --show-stats
-            sccache --stop-server >/dev/null
-            bin=$CARGO_TARGET_DIR/$CARGO_BUILD_TARGET/release/fi
-            file "$bin"
-            file "$bin" | grep -qE "static-pie linked|statically linked"
-            dynamic=$(readelf -d "$bin")
-            case $dynamic in *NEEDED*) echo "musl: the binary needs a shared library" >&2; exit 1 ;; esac
-            readelf -p .comment "$bin" | grep -q mold || { echo "musl: not linked with mold" >&2; exit 1; }
-            strings "$bin" | grep -q mimalloc || { echo "musl: no mimalloc in the binary" >&2; exit 1; }
-            "$bin" --help
-        '
+    rustup toolchain install "{{ toolchain }}" --profile minimal --target "{{ target }}"
+    RUSTC="$(rustup which --toolchain "{{ toolchain }}" rustc)"
+    export RUSTC
+    if [[ -n "${SCCACHE_DIR:-}" ]]; then export RUSTC_WRAPPER=sccache SCCACHE_CACHE_SIZE=700M; fi
+    rustup run "{{ toolchain }}" cargo zigbuild --release --locked -p fi --target "{{ target }}"
+    if [[ -n "${SCCACHE_DIR:-}" ]]; then sccache --show-stats; fi
+    bin="${CARGO_TARGET_DIR:-target}/{{ target }}/release/fi"
+    file "$bin" | tee /dev/stderr | grep -q "static-pie linked" || { echo "musl: not a static PIE" >&2; exit 1; }
+    grep -aq mimalloc "$bin" || { echo "musl: no mimalloc in the binary" >&2; exit 1; }
+    if [[ "$(uname -s)-{{ target }}" == "Linux-{{ arch() }}-unknown-linux-musl" ]]; then "$bin" --help; fi
 
 # Fail unless each dependency is audited, trusted or exempted in supply-chain/. The second run explains a failure.
 vet:

@@ -55,7 +55,7 @@ Dependencies:
 - `tracing`, `tracing-subscriber`, `tracing-appender`, `metrics` 0.25, `metrics-util` 0.21 (`debugging`): see [Observability](#observability).
 - `clap` (`derive`) and `toml`, in `fi` only.
 
-Targets: `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `aarch64-apple-darwin`. Linux binaries are static and linked with mold. All use mimalloc. Each target builds on a runner of its own architecture. No Windows.
+Targets: `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `aarch64-apple-darwin`. Linux binaries are static and position-independent, and [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild) links them with zig, from any host. All use mimalloc. In CI each target builds on a runner of its own architecture, which can start the binary. No Windows.
 
 ## Rust rules
 
@@ -88,7 +88,7 @@ check: fmt-check clippy lifetimes test-branch deny
 ci: fmt-check clippy lifetimes test deny vet
 ```
 
-Options live in the file of the tool that reads them, not in the recipes: `cargo lint` and `cargo tests`, the aliases that `just clippy` and `just test` run, and the linker for musl in `.cargo/config.toml`; build profiles in `Cargo.toml`; those of the tests in `.config/nextest.toml`, and of the mutants in `.cargo/mutants.toml`.
+Options live in the file of the tool that reads them, not in the recipes: `cargo lint` and `cargo tests`, the aliases that `just clippy` and `just test` run, and the flags for musl in `.cargo/config.toml`; build profiles in `Cargo.toml`; those of the tests in `.config/nextest.toml`, and of the mutants in `.cargo/mutants.toml`.
 
 **Tests** run under [nextest](https://nexte.st), and by default only those a change can break:
 

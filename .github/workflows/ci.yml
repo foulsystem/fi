@@ -56,13 +56,15 @@ jobs:
       coverage-recipe: ${{ needs.changes.outputs.rust != 'false' && 'cov' || '' }}
       msrv-recipe: ${{ needs.changes.outputs.rust != 'false' && 'msrv' || '' }}
       musl-recipe: ${{ needs.changes.outputs.rust != 'false' && 'musl' || '' }}
+      musl-tools: cargo-zigbuild@0.25.1,sccache@0.23.0
+      musl-requirements: .github/requirements.txt
       musl-sccache: true
       # One line: the shared Renovate preset bumps the `tool@version` pins.
       tools: cargo-deny@0.22.3,cargo-vet@0.10.3,cargo-nextest@0.9.154
       coverage-tools: cargo-llvm-cov@0.9.4,cargo-nextest@0.9.154
-      # Set, it blocks the egress of these jobs but to rust-ci.yml's own endpoints and these: Alpine's packages for the
-      # musl build, and what cargo-vet fetches.
-      allowed-endpoints: cdn.alpinelinux.org:443 crates.io:443 raw.githubusercontent.com:443
+      # Set, it blocks the egress of these jobs but to rust-ci.yml's own endpoints and these, which
+      # cargo-vet fetches from.
+      allowed-endpoints: crates.io:443 raw.githubusercontent.com:443
 
   macos:
     needs: changes

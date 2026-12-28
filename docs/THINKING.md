@@ -386,11 +386,11 @@ Compared with foulwaf, on the static arm64 build with Nushell linked in, in Dock
 | mimalloc, static Linux | `par-each` over 20,000 rows: 43 ms against 155 ms. JSON: 29 ms against 36 ms. Small commands and sorting: no clear change. Peak memory 67 MB against 23 MB | yes |
 | mimalloc, macOS | tables 15.6 ms against 18.3 ms, JSON 14.8 ms against 18.0 ms, `par-each` 14.8 ms against 15.5 ms, small commands the same. Peak memory 32 MB against 25 MB | yes |
 | `strip = true` | 51 MB instead of 73 MB | yes |
-| mold | rebuilding `fi` after an edit: 60 s, against 58 to 75 s with the default linker | yes, your choice on 2026-12-28, as in foulwaf |
+| mold | rebuilding `fi` after an edit: 60 s, against 58 to 75 s with the default linker | no longer: zig links since 2026-12-28 |
 | Thin LTO | 53 MB, larger than without, and 870 s to build against 572 s | no |
 | Fat LTO, as in foulwaf | the build failed after 19 min, cause not looked into | no |
 
-One run each on Linux and four on macOS, so small differences mean nothing. The time of a rebuild goes into compiling, so mold changes little here. `just musl` fails if the binary was not linked by mold or has no mimalloc.
+One run each on Linux and four on macOS, so small differences mean nothing. The time of a rebuild goes into compiling, so the linker changes little here. `just musl` fails if the binary is not a static PIE or has no mimalloc.
 
 ## What the slow checks found
 
@@ -742,7 +742,20 @@ Reconsider if fi's own sessions show many turns lost to syntax errors.
 
 In CI on 2026-12-28, the release build took 9 min on arm64 and 15 min on x86_64, and the one without optimisation about 4 min, which pull requests ran instead.
 
-**sccache for this job.** The container has no other cache. Clean release builds, arm64, on this Mac while it was busy:
+**zig instead of Docker**, your choice on 2026-12-28. `just musl` runs cargo-zigbuild on the host, so a Mac builds both architectures without a container:
+
+| | Alpine in Docker | cargo-zigbuild |
+|---|---|---|
+| Clean arm64 build on this Mac | 3 min 17 s | 3 min 19 s |
+| After an edit in `fi-core` | not measured without sccache | 15 s |
+| Position-independent | x86_64 only | both |
+
+- It is not faster by itself: the time goes into rustc.
+- zig makes a program with a fixed address, even with `-static-pie`. `-C link-arg=-pie` with `relocation-model=pic` gives a static PIE, so the system can place the program at a random address.
+- mold is gone, since zig brings its linker. It changed little here.
+- **Which zig.** On a Mac, that of Homebrew. The one of PyPI needs more than 4 min there to compile musl's C library the first time, against 22 s; in Linux it takes 21 s, so CI uses it, with its hashes. `install-action` has no zig, and `setup-zig` downloads from random mirrors, which the blocked egress cannot allow.
+
+**sccache for this job.** Clean release builds, arm64, still in Docker, on this Mac while it was busy:
 
 | Cache of sccache | Time |
 |---|---|

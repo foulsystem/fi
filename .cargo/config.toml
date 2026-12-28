@@ -5,6 +5,6 @@ lint = "clippy -q --workspace --all-targets --locked --message-format=short -- -
 # Every test, each in a process of its own. Its settings are in .config/nextest.toml.
 tests = "nextest run --workspace --locked --cargo-quiet"
 
-# The static Linux binaries, which `just musl` builds in Alpine.
+# The static Linux binaries, which `just musl` links with zig. zig makes a program with a fixed address unless told so.
 [target.'cfg(target_env = "musl")']
-rustflags = ["-C", "link-arg=-fuse-ld=mold"]
+rustflags = ["-C", "relocation-model=pic", "-C", "link-arg=-pie"]
