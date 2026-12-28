@@ -1,9 +1,8 @@
 //! What a request with a subscription has to look like: that of Claude Code, as pi sends it.
 
-use std::fmt;
-
 use anthropic::types::beta::AnthropicBeta;
 use sha2::{Digest as _, Sha256};
+use uuid::Uuid;
 
 /// The first block of the system prompt.
 pub(crate) const IDENTITY: &str = "You are Claude Code, Anthropic's official CLI for Claude.";
@@ -18,7 +17,7 @@ pub(crate) fn user_agent() -> String {
 }
 
 /// Sent with the messages, and not with the token requests.
-pub(crate) fn headers(session: SessionId) -> [(&'static str, String); 5] {
+pub(crate) fn headers(session: Uuid) -> [(&'static str, String); 5] {
     [
         ("accept", "application/json".to_owned()),
         (
@@ -29,35 +28,6 @@ pub(crate) fn headers(session: SessionId) -> [(&'static str, String); 5] {
         ("x-app", "cli".to_owned()),
         ("x-claude-code-session-id", session.to_string()),
     ]
-}
-
-/// Names the session of one provider to the API. A random UUID.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct SessionId(u128);
-
-impl SessionId {
-    pub(crate) fn random() -> Result<Self, getrandom::Error> {
-        let mut bytes = [0_u8; 16];
-        getrandom::fill(&mut bytes)?;
-        // The version and the variant of a random UUID.
-        let cleared = u128::from_be_bytes(bytes) & !((0xf << 76_u32) | (0x3 << 62_u32));
-        Ok(Self(cleared | (0x4 << 76_u32) | (0x2 << 62_u32)))
-    }
-}
-
-impl fmt::Display for SessionId {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let id = self.0;
-        write!(
-            formatter,
-            "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
-            id >> 96,
-            (id >> 80) & 0xffff,
-            (id >> 64) & 0xffff,
-            (id >> 48) & 0xffff,
-            id & 0xffff_ffff_ffff,
-        )
-    }
 }
 
 /// The block before the identity that bills the request to the subscription. Its fingerprint is

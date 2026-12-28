@@ -12,13 +12,15 @@ use std::{
 use fi_core::{Entry, Journal, Preamble, ToolSpec};
 use rusqlite::{Connection, TransactionBehavior, params};
 use serde_json::value::RawValue;
+use uuid::Uuid;
 
 /// The version of [`SCHEMA`], kept in `user_version`.
-const VERSION: i64 = 1;
+const VERSION: i64 = 2;
 
 const SCHEMA: &str = "
 create table session (
   id         integer primary key,
+  uuid       text    not null,
   cwd        text    not null,
   created_at integer not null,
   system     text    not null,
@@ -165,17 +167,19 @@ impl Store {
             .to_str()
             .ok_or_else(|| StoreError::Cwd(cwd.to_owned()))?;
         let specs: String = serde_json::to_string(tools).map_err(StoreError::Encode)?;
+        let uuid = Uuid::new_v4();
         let (id, directory) = self.reserve()?;
         self.connection
             .execute(
-                "insert into session (id, cwd, created_at, system, tools) \
-                 values (?1, ?2, unixepoch(), ?3, ?4)",
-                params![id, cwd, system, specs],
+                "insert into session (id, uuid, cwd, created_at, system, tools) \
+                 values (?1, ?2, ?3, unixepoch(), ?4, ?5)",
+                params![id, uuid.to_string(), cwd, system, specs],
             )
             .map_err(StoreError::Create)?;
         Ok(Session {
             connection: self.connection,
             id,
+            uuid,
             directory,
             system: system.to_owned(),
             tools: tools.to_vec(),
@@ -207,18 +211,36 @@ impl Store {
     }
 }
 
-/// Creates the schema of an empty database. Returns the version the database has then.
+/// Creates the schema of an empty database, and brings that of an older one up to date. Returns
+/// the version the database has then.
 fn migrate(connection: &mut Connection) -> Result<i64, rusqlite::Error> {
     // Immediate, so that two processes do not both find the database empty.
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let found: i64 = transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if found != 0 {
-        return Ok(found);
+    match found {
+        0 => transaction.execute_batch(SCHEMA)?,
+        1 => name_sessions(&transaction)?,
+        _ => return Ok(found),
     }
-    transaction.execute_batch(SCHEMA)?;
     transaction.pragma_update(None, "user_version", VERSION)?;
     transaction.commit()?;
     Ok(VERSION)
+}
+
+/// Version 2: a session has a UUID.
+fn name_sessions(connection: &Connection) -> Result<(), rusqlite::Error> {
+    connection.execute_batch("alter table session add column uuid text not null default ''")?;
+    let sessions: Vec<i64> = connection
+        .prepare("select id from session")?
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    for id in sessions {
+        connection.execute(
+            "update session set uuid = ?2 where id = ?1",
+            params![id, Uuid::new_v4().to_string()],
+        )?;
+    }
+    Ok(())
 }
 
 /// One session, and the journal of its loop.
@@ -226,6 +248,7 @@ fn migrate(connection: &mut Connection) -> Result<i64, rusqlite::Error> {
 pub struct Session {
     connection: Connection,
     id: i64,
+    uuid: Uuid,
     directory: PathBuf,
     system: String,
     tools: Vec<ToolSpec>,
@@ -248,6 +271,7 @@ impl Session {
     #[must_use]
     pub fn preamble(&self) -> Preamble<'_> {
         Preamble {
+            session: self.uuid,
             system: &self.system,
             tools: &self.tools,
         }
@@ -319,6 +343,7 @@ mod tests {
     };
     use rusqlite::Connection;
     use serde_json::value::RawValue;
+    use uuid::Uuid;
 
     use super::{Session, Store, StoreError};
 
@@ -493,6 +518,57 @@ mod tests {
         );
     }
 
+    /// The UUIDs of the stored sessions, by number.
+    fn uuids(scratch: &Scratch) -> Vec<Uuid> {
+        let database = Connection::open(scratch.0.join("fi.db")).unwrap();
+        let mut statement = database
+            .prepare("select uuid from session order by id")
+            .unwrap();
+        let stored = statement.query_map([], |row| row.get::<_, String>(0));
+        stored
+            .unwrap()
+            .map(|uuid| uuid.unwrap().parse().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn the_provider_gets_the_stored_uuid() {
+        let scratch = Scratch::new("uuid");
+        let sessions = [scratch.session(), scratch.session()];
+        let given = sessions.map(|session| session.preamble().session);
+        assert_ne!(given[0], given[1]);
+        assert_eq!(uuids(&scratch), given);
+    }
+
+    #[test]
+    fn a_database_of_version_1_gets_uuids_and_keeps_its_sessions() {
+        let scratch = Scratch::new("version-1");
+        let mut session = scratch.session();
+        session.append(&text("a")).unwrap();
+        drop(session);
+        scratch.session();
+        Connection::open(scratch.0.join("fi.db"))
+            .unwrap()
+            .execute_batch("alter table session drop column uuid; pragma user_version = 1")
+            .unwrap();
+
+        let store = Store::open(&scratch.0).unwrap();
+        let given = uuids(&scratch);
+        assert_eq!(given.len(), 2);
+        assert_ne!(given[0], given[1]);
+        assert!(!given.contains(&Uuid::nil()));
+        let entries: i64 = store
+            .connection
+            .query_row("select count(*) from entry where session = 1", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(entries, 1);
+        // Only once.
+        assert_eq!(scratch.session().id(), 3);
+        assert_eq!(uuids(&scratch)[..2], given);
+    }
+
     #[test]
     fn a_new_directory_has_mode_0700() {
         let scratch = Scratch::new("mode");
@@ -552,9 +628,9 @@ mod tests {
         fs::create_dir_all(&scratch.0).unwrap();
         Connection::open(scratch.0.join("fi.db"))
             .unwrap()
-            .pragma_update(None, "user_version", 2_i64)
+            .pragma_update(None, "user_version", 3_i64)
             .unwrap();
         let error = Store::open(&scratch.0).unwrap_err();
-        assert!(matches!(error, StoreError::Version { found: 2, .. }));
+        assert!(matches!(error, StoreError::Version { found: 3, .. }));
     }
 }

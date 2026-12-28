@@ -20,32 +20,13 @@ use anthropic::{
 };
 use fi_core::{Compaction, Content, Effort, Entry, Part, Request, ToolResult, ToolSpec};
 
-use crate::{
-    AnthropicError, Credential,
-    claude_code::{self, SessionId},
-};
+use crate::{AnthropicError, Credential, claude_code};
 
 /// The longest response asked for.
 const MAX_TOKENS: i64 = 128_000;
 
-/// The request for the next response of a conversation, with a key.
+/// The request for the next response of a conversation.
 pub(crate) fn params(
-    model: &str,
-    request: Request<'_>,
-) -> Result<MessageCreateParams, AnthropicError> {
-    build(Credential::Key, model, request)
-}
-
-/// The same with a subscription.
-pub(crate) fn login_params(
-    model: &str,
-    request: Request<'_>,
-    session: SessionId,
-) -> Result<MessageCreateParams, AnthropicError> {
-    build(Credential::Login(session), model, request)
-}
-
-fn build(
     credential: Credential,
     model: &str,
     request: Request<'_>,
@@ -106,7 +87,7 @@ fn build(
         .collect::<Result<_, _>>()?;
     let mut betas = match credential {
         Credential::Key => Vec::new(),
-        Credential::Login(_) => claude_code::betas(),
+        Credential::Login => claude_code::betas(),
     };
     betas.push(AnthropicBeta::MidConversationOutputConfig2026_07_01);
     let mut params = MessageCreateParams::new(model, messages, MAX_TOKENS)
@@ -126,7 +107,7 @@ fn build(
 fn system(credential: Credential, system: &str, entries: &[Entry]) -> MessageCreateSystem {
     match credential {
         Credential::Key => system.into(),
-        Credential::Login(_) => {
+        Credential::Login => {
             let mut blocks = vec![
                 BetaTextBlockParam::new(claude_code::billing(first_user_text(entries))),
                 BetaTextBlockParam::new(claude_code::IDENTITY),
@@ -169,7 +150,7 @@ fn first_user_text(entries: &[Entry]) -> &str {
 fn sent_name(credential: Credential, name: &str) -> &str {
     match credential {
         Credential::Key => name,
-        Credential::Login(_) => claude_code::tool_name(name),
+        Credential::Login => claude_code::tool_name(name),
     }
 }
 

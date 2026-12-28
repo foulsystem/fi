@@ -129,6 +129,7 @@ mod tests {
 
     use serde_json::value::RawValue;
     use tokio::sync::{mpsc, watch};
+    use uuid::Uuid;
 
     use super::run;
     use crate::{
@@ -213,6 +214,7 @@ mod tests {
         let (events, _shown) = mpsc::unbounded_channel::<Event>();
         let provider = Script(Mutex::new(turns.into()));
         let preamble = Preamble {
+            session: Uuid::nil(),
             system: "",
             tools: &[],
         };
@@ -302,6 +304,7 @@ mod tests {
         let (events, _shown) = mpsc::unbounded_channel::<Event>();
         let (provider, mut journal) = (Script(Mutex::default()), Memory::default());
         let preamble = Preamble {
+            session: Uuid::nil(),
             system: "",
             tools: &[],
         };

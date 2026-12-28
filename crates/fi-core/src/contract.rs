@@ -5,6 +5,7 @@ use std::{error::Error, future::Future};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use tokio::sync::{mpsc, watch};
+use uuid::Uuid;
 
 use crate::entry::{Call, Content, Entry, Part, ProviderId, Usage};
 
@@ -59,6 +60,8 @@ pub trait Journal {
 /// What starts every request of a session, unchanged from the first to the last.
 #[derive(Debug, Clone, Copy)]
 pub struct Preamble<'a> {
+    /// Names the session to the provider.
+    pub session: Uuid,
     /// The system prompt.
     pub system: &'a str,
     /// The tools, in the order they were stored.
