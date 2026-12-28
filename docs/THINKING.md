@@ -754,6 +754,23 @@ The SDK is the one fi uses, 0.5.0, the latest. A stream that sends nothing for 5
 
 **[core-foundation](https://github.com/servo/core-foundation-rs):** no use. It is already in the macOS binary, because the TLS library reads the system's certificates through it. fi has no macOS code of its own.
 
+## opencode
+
+[opencode](https://github.com/anomalyco/opencode) (MIT), read at `71b3473cb3` on 2026-12-28. It has a server, plugins, LSP and its own TUI, which fi does not want. Counts are from your pi sessions: 11,227 `edit` and 16,017 `read` calls.
+
+| Idea | Verdict |
+|---|---|
+| A `read` adds the `AGENTS.md` of the directories above the file | taken in a simpler form: the system prompt names the files below the working directory, and the model reads the ones it needs. fi keeps no state. In your `images` repository that is 69 paths, 2.2 KB. A whole run of fi against a local server takes 0.25 s in `kubernetes` (29,209 files), 1.5 s the first time |
+| Prompt: treat unfamiliar files as the user's work | taken, one line: fi does not ask before it acts |
+| `edit` that ignores typographic quotes, dashes and trailing spaces when nothing matches exactly | decide after the ten-task comparison. pi does it too, and 390 edits (3.5%) still missed. fi is exact, and shows the closest lines |
+| `edit` that says the new text is already in the file | no: at most 9 of the 390 |
+| `read` that suggests names for a missing file | no: 108 reads (0.7%) |
+| Commands that go on in the background after their timeout | later, with `fi acp` or `fi-tui`: a process has to stay to report the end |
+| Compact when the API refuses a request as too long | later: only for a model whose window is smaller than `compaction.limit` |
+| Summary written ahead of time | no: fi's view needs no model call |
+| Retry for an hour when the network is down | no: fi stops after about 2 minutes, and `fi -c` resumes |
+| Snapshot of the files at each step, to undo | later, with git |
+
 ## Dropped from the earlier notes
 
 | Idea | Why not now |

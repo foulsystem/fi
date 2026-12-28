@@ -1493,6 +1493,7 @@ dependencies = [
  "fi-store",
  "fi-tools",
  "globset",
+ "ignore",
  "metrics",
  "proptest",
  "serde-saphyr",

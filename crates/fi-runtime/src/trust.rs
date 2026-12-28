@@ -177,6 +177,8 @@ pub struct Undecided {
     pub root: PathBuf,
     /// Its `SYSTEM.md` and instructions, relative to the root.
     pub files: Vec<PathBuf>,
+    /// How many directories below the working directory have instructions of their own.
+    pub nested: usize,
     /// How many of its skills the list would get.
     pub skills: usize,
 }
@@ -228,6 +230,13 @@ pub fn undecided(cwd: &Path, user_skills: &[PathBuf], trust: &Trust) -> Option<U
         .into_iter()
         .map(|file| file.strip_prefix(top).map(Path::to_owned).unwrap_or(file))
         .collect();
+    // What is decided about `cwd` holds below it.
+    let nested = if decided(cwd).is_none() {
+        let files = system::nested(cwd).unwrap_or_default();
+        files.iter().filter(|found| would(&found.1)).count()
+    } else {
+        0
+    };
     let places = user_skills
         .iter()
         .map(|place| (place.clone(), Owner::User))
@@ -249,9 +258,10 @@ pub fn undecided(cwd: &Path, user_skills: &[PathBuf], trust: &Trust) -> Option<U
         .iter()
         .filter(|skill| skill.owner == Owner::Undecided)
         .count();
-    (!files.is_empty() || skills > 0).then_some(Undecided {
+    (!files.is_empty() || nested > 0 || skills > 0).then_some(Undecided {
         root,
         files,
+        nested,
         skills,
     })
 }
@@ -406,6 +416,7 @@ mod tests {
         let Some(Undecided {
             root,
             files,
+            nested,
             skills,
         }) = found
         else {
@@ -416,6 +427,9 @@ mod tests {
             .iter()
             .map(|file| file.display().to_string())
             .collect();
+        if nested > 0 {
+            named.push(format!("{nested} nested"));
+        }
         if skills > 0 {
             named.push(format!("{skills} skills"));
         }
@@ -446,6 +460,12 @@ mod tests {
         let all = [".fi/SYSTEM.md", "AGENTS.md", "a/CLAUDE.md"];
         assert_eq!(waiting(&scratch, "repo/a/b", &[]), all);
 
+        // From the root, those below are counted.
+        let below = [".fi/SYSTEM.md", "AGENTS.md", "1 nested"];
+        assert_eq!(waiting(&scratch, "repo", &[]), below);
+        let entries = [("repo/a", false)];
+        assert_eq!(waiting(&scratch, "repo", &entries), below[..2]);
+
         // Decided either way, at the root or above.
         for entry in ["repo", ""] {
             for trusted in [true, false] {
@@ -463,6 +483,15 @@ mod tests {
         scratch.write("repo/a/.fi/SYSTEM.md", "nearest");
         let entries = [("repo/a", true)];
         assert_eq!(waiting(&scratch, "repo/a/b", &entries), ["AGENTS.md"]);
+    }
+
+    #[test]
+    fn instructions_below_are_enough_to_ask() {
+        let scratch = Scratch::new("trust-undecided-nested");
+        scratch.directory("repo/.git");
+        scratch.write("repo/a/AGENTS.md", "a");
+        assert_eq!(waiting(&scratch, "repo", &[]), ["1 nested"]);
+        assert_eq!(waiting(&scratch, "repo", &[("repo", false)]), NOTHING);
     }
 
     #[test]

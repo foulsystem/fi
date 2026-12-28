@@ -16,6 +16,7 @@ fi-nu.workspace = true
 fi-store.workspace = true
 fi-tools.workspace = true
 globset.workspace = true
+ignore.workspace = true
 metrics.workspace = true
 serde-saphyr.workspace = true
 serde_json.workspace = true

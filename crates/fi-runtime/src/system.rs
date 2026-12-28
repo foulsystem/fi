@@ -7,6 +7,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use ignore::WalkBuilder;
+
 use crate::{
     skills::{self, Owner, SkillError},
     trust::Trust,
@@ -17,6 +19,12 @@ const PROMPT: &str = include_str!("prompt.md");
 
 /// The `SYSTEM.md` of a directory of a project.
 pub(crate) const PROJECT_SYSTEM: &str = ".fi/SYSTEM.md";
+
+/// The names of a file of instructions, the one that wins first.
+const INSTRUCTIONS: [&str; 2] = ["AGENTS.md", "CLAUDE.md"];
+
+/// The most files of instructions below the working directory that the prompt names.
+const MOST_NESTED: usize = 100;
 
 /// Why the system prompt could not be built.
 #[derive(Debug, thiserror::Error)]
@@ -60,10 +68,12 @@ pub(crate) fn prompt(
     skills: &[PathBuf],
     trust: &Trust,
 ) -> Result<(String, Vec<LeftOut>), SystemError> {
+    let trusts =
+        |directory: &Path| fs::canonicalize(directory).is_ok_and(|real| trust.covers(&real));
     // The directories of the project that fi takes files from, from `cwd` up.
     let trusted: Vec<&Path> = project(cwd)
         .into_iter()
-        .filter(|directory| fs::canonicalize(directory).is_ok_and(|real| trust.covers(&real)))
+        .filter(|directory| trusts(directory))
         .collect();
     let mut left: Vec<LeftOut> = Vec::new();
     // Each file is checked too: a link in a trusted project may lead anywhere.
@@ -93,6 +103,11 @@ pub(crate) fn prompt(
                 "<instructions path=\"{path}\">\n{text}\n</instructions>"
             ));
         }
+    }
+    if trusts(cwd) {
+        let mut below = nested(cwd)?;
+        below.retain(|found| found.0.parent().is_some_and(trusts) && take(&found.0, &found.1));
+        parts.extend(list(cwd, &below));
     }
     let places = skills
         .iter()
@@ -147,13 +162,63 @@ fn base(
 
 /// The `AGENTS.md` of `directory`, or its `CLAUDE.md` when it has none, and its real path.
 pub(crate) fn instructions(directory: &Path) -> Result<Option<(PathBuf, PathBuf)>, SystemError> {
-    for name in ["AGENTS.md", "CLAUDE.md"] {
+    for name in INSTRUCTIONS {
         let path = directory.join(name);
         if let Some(real) = real(&path)? {
             return Ok(Some((path, real)));
         }
     }
     Ok(None)
+}
+
+/// The instructions of the directories below `cwd`, those nearest to it first, and their real
+/// paths. What git ignores is left out. None without a repository, which could be a whole disk.
+pub(crate) fn nested(cwd: &Path) -> Result<Vec<(PathBuf, PathBuf)>, SystemError> {
+    if !project(cwd)
+        .last()
+        .is_some_and(|root| root.join(".git").exists())
+    {
+        return Ok(Vec::new());
+    }
+    let mut directories: Vec<PathBuf> = WalkBuilder::new(cwd)
+        .hidden(false)
+        .filter_entry(|entry| entry.file_name() != ".git")
+        .build()
+        .filter_map(Result::ok)
+        .filter(|entry| INSTRUCTIONS.iter().any(|name| entry.file_name() == *name))
+        .filter_map(|entry| entry.path().parent().map(Path::to_owned))
+        .filter(|directory| directory != cwd)
+        .collect();
+    directories.sort_by_cached_key(|path| (path.components().count(), path.clone()));
+    directories.dedup();
+    let mut files: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for directory in directories {
+        files.extend(instructions(&directory)?);
+    }
+    Ok(files)
+}
+
+/// The part of the system prompt that names the `nested` instructions, when there are some.
+fn list(cwd: &Path, nested: &[(PathBuf, PathBuf)]) -> Option<String> {
+    if nested.is_empty() {
+        return None;
+    }
+    let mut lines: Vec<String> = nested
+        .iter()
+        .take(MOST_NESTED)
+        .map(|found| {
+            let file = found.0.strip_prefix(cwd).unwrap_or(&found.0);
+            format!("- {}", file.display())
+        })
+        .collect();
+    if let Some(more) = nested.get(MOST_NESTED..).filter(|more| !more.is_empty()) {
+        lines.push(format!("- and {} more, further down", more.len()));
+    }
+    Some(format!(
+        "Some directories have instructions of their own. Before you work on files in one, read \
+         those of it and of the directories above it:\n\n{}",
+        lines.join("\n")
+    ))
 }
 
 /// The real path of the file at `path`, or `None` when there is none.
@@ -203,7 +268,7 @@ mod tests {
     use fi_store::{Format, Store};
     use serde_json::Value;
 
-    use super::{LeftOut, PROMPT, prompt};
+    use super::{LeftOut, PROMPT, list, prompt};
     use crate::{NewSession, SkillError, Trust, scratch::Scratch, start};
 
     /// The prompt of a session in `cwd`, with these entries of trust.
@@ -386,6 +451,70 @@ mod tests {
         assert_eq!(links(left), []);
         // The place it leads to is, the project is not.
         assert_eq!(both(&[("outside", true)]), (none, Vec::new()));
+    }
+
+    #[test]
+    fn the_instructions_below_the_working_directory_are_named() {
+        let scratch = Scratch::new("nested");
+        scratch.write("repo/.git/AGENTS.md", "git's");
+        scratch.write("repo/.gitignore", "built/\n");
+        for name in [
+            "repo/AGENTS.md",
+            "repo/b/AGENTS.md",
+            "repo/b/CLAUDE.md",
+            "repo/a/deep/CLAUDE.md",
+            "repo/.github/AGENTS.md",
+            "repo/built/AGENTS.md",
+            "repo/no/AGENTS.md",
+            "outside/AGENTS.md",
+        ] {
+            scratch.write(name, name);
+        }
+        scratch.link("repo/out/AGENTS.md", "outside/AGENTS.md");
+        let listed = |cwd: &str, entries: &[(&str, bool)]| {
+            let (prompt, left) = built(&scratch, cwd, entries);
+            let names: Vec<String> = prompt
+                .lines()
+                .filter_map(|line| line.strip_prefix("- "))
+                .map(str::to_owned)
+                .collect();
+            assert_eq!(names.is_empty(), !prompt.contains("Some directories"));
+            (names, links(left))
+        };
+        let out = (
+            scratch.path("repo/out/AGENTS.md"),
+            scratch.path("outside/AGENTS.md"),
+        );
+        let near = [".github/AGENTS.md", "b/AGENTS.md", "a/deep/CLAUDE.md"];
+        let (names, left) = listed("repo", &[("repo", true), ("repo/no", false)]);
+        assert_eq!(names, near);
+        assert_eq!(left, [out]);
+        assert_eq!(listed("repo/a", ALL).0, ["deep/CLAUDE.md"]);
+        assert_eq!(listed("repo/b", ALL).0, [""; 0]);
+        assert_eq!(listed("repo", &[]), (Vec::new(), Vec::new()));
+        // Not a repository.
+        assert_eq!(listed("", ALL).0, [""; 0]);
+        // Their text is not in the prompt, and they come before the skills.
+        scratch.write("user/skills/s/SKILL.md", "---\ndescription: d\n---\n");
+        let prompt = built(&scratch, "repo", ALL).0;
+        assert!(!prompt.contains("repo/b/AGENTS.md\n</"), "{prompt}");
+        assert!(prompt.find("Some directories") < prompt.find("Skills are"));
+        assert!(prompt.find("</instructions>") < prompt.find("Some directories"));
+    }
+
+    #[test]
+    fn only_the_nearest_instructions_are_named_when_there_are_many() {
+        for (count, last) in [
+            (100_u8, "- d099/AGENTS.md"),
+            (102, "- and 2 more, further down"),
+        ] {
+            let files: Vec<(PathBuf, PathBuf)> = (0..count)
+                .map(|number| (format!("/r/d{number:03}/AGENTS.md").into(), PathBuf::new()))
+                .collect();
+            let list = list(Path::new("/r"), &files).unwrap();
+            assert_eq!(list.lines().last(), Some(last));
+            assert_eq!(list.matches("/AGENTS.md").count(), 100);
+        }
     }
 
     /// Starts a session in `scratch`, which is also its working directory.

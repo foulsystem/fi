@@ -163,10 +163,16 @@ fn holdings(undecided: &Undecided) -> Vec<String> {
         1 => Some("1 skill".to_owned()),
         count => Some(format!("{count} skills")),
     };
+    let nested = match undecided.nested {
+        0 => None,
+        1 => Some("instructions in 1 subdirectory".to_owned()),
+        count => Some(format!("instructions in {count} subdirectories")),
+    };
     undecided
         .files
         .iter()
         .map(|file| file.display().to_string())
+        .chain(nested)
         .chain(skills)
         .collect()
 }
@@ -273,6 +279,7 @@ mod tests {
             let undecided = Undecided {
                 root: self.root(),
                 files: vec!["AGENTS.md".into(), ".fi/SYSTEM.md".into()],
+                nested: 0,
                 skills: 0,
             };
             let mut trust = Trust::default();
@@ -363,6 +370,7 @@ mod tests {
             let undecided = Undecided {
                 root,
                 files: vec!["AGENTS.md".into()],
+                nested: 0,
                 skills: 0,
             };
             let mut output: Vec<u8> = Vec::new();
@@ -476,15 +484,23 @@ mod tests {
     }
 
     #[test]
-    fn skills_are_counted_after_the_files() {
-        for (files, skills, expected) in [
-            (&["AGENTS.md"][..], 3, "AGENTS.md and 3 skills"),
-            (&[], 1, "1 skill"),
-            (&["a", "b"], 0, "a and b"),
+    fn the_rest_is_counted_after_the_files() {
+        for (files, nested, skills, expected) in [
+            (&["AGENTS.md"][..], 0, 3, "AGENTS.md and 3 skills"),
+            (&[], 0, 1, "1 skill"),
+            (&["a", "b"], 0, 0, "a and b"),
+            (&[], 1, 0, "instructions in 1 subdirectory"),
+            (
+                &["a"],
+                2,
+                1,
+                "a, instructions in 2 subdirectories and 1 skill",
+            ),
         ] {
             let undecided = Undecided {
                 root: "/repo".into(),
                 files: files.iter().map(PathBuf::from).collect(),
+                nested,
                 skills,
             };
             assert_eq!(listed(&holdings(&undecided)), expected);
