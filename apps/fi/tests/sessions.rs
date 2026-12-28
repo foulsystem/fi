@@ -373,6 +373,37 @@ fn a_session_killed_during_a_call_continues_at_once() {
 }
 
 #[test]
+fn a_signal_to_stop_ends_the_command_too() {
+    for signal in ["-INT", "-TERM"] {
+        let sandbox = Sandbox::new(&format!("signal{signal}"));
+        let mut fi = sandbox
+            .fi(&["go"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        sandbox.api.request();
+        sandbox
+            .api
+            .reply(nu("t1", "^sh -c 'echo $$ > pid; exec sleep 60'"));
+        let file = sandbox.work.join("pid");
+        wait_for(|| fs::read_to_string(&file).is_ok_and(|pid| pid.ends_with('\n')));
+        let kill = |signal: &str, pid: &str| {
+            let sent = Command::new("kill")
+                .args([signal, pid.trim()])
+                .stderr(Stdio::null())
+                .status();
+            sent.unwrap().success()
+        };
+        assert!(kill(signal, &fi.id().to_string()));
+        assert_eq!(fi.wait().unwrap().code(), Some(130_i32), "{signal}");
+        let pid = fs::read_to_string(&file).unwrap();
+        wait_for(|| !kill("-0", &pid));
+        sandbox.remove();
+    }
+}
+
+#[test]
 fn the_next_request_starts_with_the_bytes_of_the_last() {
     let sandbox = Sandbox::new("bytes");
     let rules = sandbox.root.join("config/fi/AGENTS.md");

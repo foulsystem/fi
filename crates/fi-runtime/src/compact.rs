@@ -26,7 +26,7 @@ This session was compacted. Below is what was said so far, oldest first, under t
 
 What was said about files may be out of date: look at a file before you rely on it. Before you rely on a detail that is not here, find it with the `nu` tool: `recall 'regex'` searches the whole session, `recall 1253` shows one entry in full.
 
-What the user asked for still applies, unless a later message changes it. Do not answer again a message that has its answer. Go on from where it ends.
+What the user asked for still applies, unless a later message changes it. Do not answer again a message that has its answer. If a new message follows, it comes first. If none does, go on from where this ends.
 ";
 
 /// How far a prompt may go, and when its session is compacted.

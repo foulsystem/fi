@@ -764,6 +764,8 @@ A continued session keeps its stored system prompt, tools and directory. The mod
 
 Text goes to stdout, one line per tool call to stderr. `fi-core` reports through a channel of events, so a TUI can read the same channel later.
 
+Ctrl-C, SIGTERM and the end of the terminal cancel a prompt: the running command is killed and what was done is stored. A second one exits at once. Under `nohup`, the end of the terminal changes nothing.
+
 fi runs commands with the user's rights and does not ask. Isolation belongs to a container or VM around it.
 
 ## Build order

@@ -6,8 +6,17 @@ mod login;
 mod screen;
 
 use std::{
-    env, error::Error, ffi::OsString, future, io, iter, path::PathBuf, process, process::ExitCode,
+    env,
+    error::Error,
+    ffi::OsString,
+    future,
+    io::{self, IsTerminal as _},
+    iter,
+    path::PathBuf,
+    process,
+    process::ExitCode,
     sync::Arc,
+    task::Poll,
 };
 
 use clap::{CommandFactory as _, Parser, Subcommand, error::ErrorKind};
@@ -20,7 +29,10 @@ use fi_runtime::{
 };
 use fi_store::{Session, Store, StoreError};
 use mimalloc::MiMalloc;
-use tokio::sync::{mpsc, watch};
+use tokio::{
+    signal::unix::{Signal, SignalKind, signal},
+    sync::{mpsc, watch},
+};
 
 use crate::{
     config::{Config, ConfigError, Trusted},
@@ -129,6 +141,8 @@ enum FiError {
     Resume(#[from] ResumeError),
     #[error(transparent)]
     Loop(#[from] LoopError<AnthropicError, StoreError>),
+    #[error("cannot listen for signals")]
+    Signals(#[source] io::Error),
     #[error("cannot describe the tools")]
     Specs(#[source] io::Error),
     #[error(transparent)]
@@ -310,7 +324,7 @@ async fn ask(target: Target) -> Result<Outcome, FiError> {
     outcome
 }
 
-/// Runs the loop, showing what it does. Ctrl-C cancels it.
+/// Runs the loop, showing what it does. A signal of [`stops`] cancels it.
 async fn run_loop(
     provider: &Anthropic,
     tools: &Extended<'_, Toolbox>,
@@ -319,7 +333,7 @@ async fn run_loop(
     limits: Limits,
 ) -> Result<Outcome, FiError> {
     let (cancel, cancelled) = watch::channel(false);
-    tokio::spawn(interrupt(cancel));
+    tokio::spawn(interrupt(stops().map_err(FiError::Signals)?, cancel));
     let (events, mut shown) = mpsc::unbounded_channel::<Event>();
     let mut screen = Screen::default();
     let answer = async {
@@ -365,16 +379,36 @@ fn tool_env(vars: impl IntoIterator<Item = (OsString, OsString)>) -> Vec<(String
         .collect()
 }
 
-/// The first Ctrl-C cancels, the second exits at once.
-async fn interrupt(cancel: watch::Sender<bool>) {
-    if tokio::signal::ctrl_c().await.is_ok() {
-        cancel.send_replace(true);
-        if tokio::signal::ctrl_c().await.is_ok() {
-            process::exit(i32::from(CANCELLED));
-        }
+/// The signals that ask fi to stop: Ctrl-C, `kill`, and the end of its terminal. Commands have
+/// their own process groups, so they would outlive a fi that just ends.
+fn stops() -> io::Result<Vec<Signal>> {
+    let mut kinds = vec![SignalKind::interrupt(), SignalKind::terminate()];
+    // `nohup` ignores this one and points stderr elsewhere: listening would undo it.
+    if io::stderr().is_terminal() {
+        kinds.push(SignalKind::hangup());
     }
-    // Dropping the sender would cancel.
-    future::pending::<()>().await;
+    kinds.into_iter().map(signal).collect()
+}
+
+/// The first of `signals` cancels, the second exits at once.
+async fn interrupt(mut signals: Vec<Signal>, cancel: watch::Sender<bool>) {
+    let mut asked = async || {
+        future::poll_fn(|context| {
+            if signals
+                .iter_mut()
+                .any(|signal| signal.poll_recv(context).is_ready())
+            {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
+    };
+    asked().await;
+    cancel.send_replace(true);
+    asked().await;
+    process::exit(i32::from(CANCELLED));
 }
 
 /// `$XDG_DATA_HOME/fi`, else `~/.local/share/fi`.
