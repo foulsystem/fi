@@ -19,6 +19,7 @@ use anthropic::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tracing::{Instrument as _, field, info_span};
 
 use crate::login::file::{Locked, Tokens};
 pub use crate::login::sign_in::Method;
@@ -197,10 +198,16 @@ impl Login {
             "client_id": CLIENT_ID,
             "refresh_token": stored.refresh,
         });
-        let fresh = request_tokens(client, &body).await?;
-        // The old refresh token is used up: no `await` from here to the write.
-        locked.put(&fresh)?;
-        Ok(bearer(fresh))
+        let span = info_span!("login_refresh", failed = field::Empty);
+        let refresh = async {
+            let fresh = request_tokens(client, &body).await?;
+            // The old refresh token is used up: no `await` from here to the write.
+            locked.put(&fresh)?;
+            Ok::<Tokens, LoginError>(fresh)
+        };
+        let refreshed = refresh.instrument(span.clone()).await;
+        span.record("failed", refreshed.is_err());
+        Ok(bearer(refreshed?))
     }
 }
 

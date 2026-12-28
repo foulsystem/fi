@@ -1,5 +1,6 @@
 //! `fi "<prompt>"`: one prompt, answered in a new session. `fi login` and `fi logout`.
 
+mod config;
 mod login;
 mod screen;
 
@@ -8,23 +9,23 @@ use std::{
 };
 
 use clap::{CommandFactory as _, Parser, Subcommand, error::ErrorKind};
-use fi_anthropic::{Anthropic, AnthropicError, DEFAULT_MODEL, Login, LoginError, Method};
-use fi_core::{Effort, Event, Limits, LoopError, Outcome};
+use fi::log::{self, Level, Log, LogError};
+use fi_anthropic::{Anthropic, AnthropicError, Login, LoginError, Method};
+use fi_core::{Event, Limits, LoopError, Outcome};
 use fi_runtime::{NuError, Toolbox};
 use fi_store::{Store, StoreError};
 use mimalloc::MiMalloc;
 use tokio::sync::{mpsc, watch};
 
-use crate::screen::Screen;
+use crate::{
+    config::{Config, ConfigError},
+    screen::Screen,
+};
 
 /// Faster than the system's on large tables and JSON, and much faster than musl's on threads.
 #[global_allocator]
 static ALLOCATOR: MiMalloc = MiMalloc;
 
-/// The effort of a session.
-const EFFORT: Effort = Effort::High;
-/// The turns one prompt may take.
-const TURNS: u32 = 200;
 /// The context size that stops the loop: none, since nothing compacts yet.
 const CONTEXT: u64 = u64::MAX;
 /// The exit code of a prompt stopped by a limit or a refusal.
@@ -59,8 +60,14 @@ enum Command {
 /// Why `fi` failed.
 #[derive(Debug, thiserror::Error)]
 enum FiError {
-    #[error("cannot find the home directory: set HOME or XDG_DATA_HOME")]
-    Home,
+    #[error("cannot find the home directory: set HOME or {0}")]
+    Home(&'static str),
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+    #[error("FI_LOG is not a log level")]
+    Level(#[source] serde::de::value::Error),
+    #[error(transparent)]
+    Log(#[from] LogError),
     #[error("cannot read the working directory")]
     Cwd(#[source] io::Error),
     #[error("no credential: run fi login, or set ANTHROPIC_API_KEY")]
@@ -86,13 +93,17 @@ async fn main() -> ExitCode {
     match run(Args::parse()).await {
         Ok(code) => code,
         Err(error) => {
-            let first: &dyn Error = &error;
-            eprintln!("error: {first}");
-            for cause in iter::successors(first.source(), |cause| (*cause).source()) {
-                eprintln!("caused by: {cause}");
-            }
+            explain("error", &error);
             ExitCode::FAILURE
         }
+    }
+}
+
+/// Says what went wrong, and what caused it.
+fn explain(severity: &str, error: &dyn Error) {
+    eprintln!("{severity}: {error}");
+    for cause in iter::successors(error.source(), |cause| (*cause).source()) {
+        eprintln!("caused by: {cause}");
     }
 }
 
@@ -114,12 +125,12 @@ async fn run(args: Args) -> Result<ExitCode, FiError> {
 
 /// The provider of the stored login, else of the key in the environment, and what the session
 /// line calls it.
-fn provider(login: Login) -> Result<(Anthropic, &'static str), FiError> {
+fn provider(login: Login, model: String) -> Result<(Anthropic, &'static str), FiError> {
     if login.is_stored()? {
-        let provider = Anthropic::from_login(login, DEFAULT_MODEL)?;
+        let provider = Anthropic::from_login(login, model)?;
         return Ok((provider, "Claude subscription"));
     }
-    match Anthropic::from_env(DEFAULT_MODEL) {
+    match Anthropic::from_env(model) {
         Ok(provider) => Ok((provider, "API key")),
         Err(AnthropicError::MissingKey) => Err(FiError::NoCredential),
         Err(error) => Err(error.into()),
@@ -128,23 +139,32 @@ fn provider(login: Login) -> Result<(Anthropic, &'static str), FiError> {
 
 /// Answers a prompt in a new session.
 async fn ask(prompt: String) -> Result<Outcome, FiError> {
+    // First, so that a broken file leaves no session and sends no request.
+    let config = Config::read(&xdg_dir("XDG_CONFIG_HOME", ".config")?.join("config.toml"))?;
+    let level = log_level(env::var_os("FI_LOG"), config.log.level)?;
     let data = data_dir()?;
     // Before the store, so that a missing credential leaves no empty session.
-    let (provider, credential) = provider(Login::at(&data))?;
+    let (provider, credential) = provider(Login::at(&data), config.model)?;
+    let provider = provider.with_cache(config.anthropic.cache);
+    // A prompt is worth answering without its log.
+    let log: Option<Log> = start_log(level)
+        .inspect_err(|error| explain("warning", error))
+        .ok();
     let store = Store::open(&data)?;
     let cwd: PathBuf = env::current_dir().map_err(FiError::Cwd)?;
     let specs = fi_runtime::specs()
         .map_err(io::Error::from)
         .map_err(FiError::Specs)?;
-    let mut session = fi_runtime::start(store, &cwd, &specs, EFFORT)?;
+    let mut session = fi_runtime::start(store, config.store.format, &cwd, &specs, config.effort)?;
     eprintln!("session {}, {credential}", session.id());
-    let tools = Toolbox::new(session.directory(), &cwd, tool_env(env::vars_os()))?;
+    let env = tool_env(env::vars_os());
+    let tools = Toolbox::new(session.directory(), &cwd, env, config.nu.rtk)?;
 
     let (cancel, cancelled) = watch::channel(false);
     tokio::spawn(interrupt(cancel));
     let (events, mut shown) = mpsc::unbounded_channel::<Event>();
     let mut limits = Limits {
-        turns: TURNS,
+        turns: config.max_turns.get(),
         context: CONTEXT,
     };
     let mut screen = Screen::default();
@@ -170,9 +190,26 @@ async fn ask(prompt: String) -> Result<Outcome, FiError> {
         Ok(())
     };
     let (outcome, displayed): (_, io::Result<()>) = tokio::join!(answer, display);
+    if let Some(log) = log {
+        log.write_metrics();
+    }
     let ended = screen.end();
     displayed.and(ended).map_err(FiError::Write)?;
     Ok(outcome?)
+}
+
+/// The level `FI_LOG` names, else the `configured` one.
+fn log_level(variable: Option<OsString>, configured: Level) -> Result<Level, FiError> {
+    match variable {
+        Some(name) => Level::named(&name.to_string_lossy()).map_err(FiError::Level),
+        None => Ok(configured),
+    }
+}
+
+/// Starts the log in `$XDG_STATE_HOME/fi/log`, else `~/.local/state/fi/log`.
+fn start_log(level: Level) -> Result<Log, FiError> {
+    let directory = xdg_dir("XDG_STATE_HOME", ".local/state")?.join("log");
+    Ok(log::start(&directory, level)?)
 }
 
 /// The variables commands get: those of `vars` that are UTF-8 and not in [`SECRETS`].
@@ -197,13 +234,20 @@ async fn interrupt(cancel: watch::Sender<bool>) {
 
 /// `$XDG_DATA_HOME/fi`, else `~/.local/share/fi`.
 fn data_dir() -> Result<PathBuf, FiError> {
-    let xdg: Option<PathBuf> = env::var_os("XDG_DATA_HOME")
+    xdg_dir("XDG_DATA_HOME", ".local/share")
+}
+
+/// `$<variable>/fi`, else `~/<fallback>/fi`.
+fn xdg_dir(variable: &'static str, fallback: &str) -> Result<PathBuf, FiError> {
+    let xdg: Option<PathBuf> = env::var_os(variable)
         .map(PathBuf::from)
         // The XDG specification ignores an empty or relative path.
         .filter(|path| path.is_absolute());
     let base: PathBuf = match xdg {
         Some(base) => base,
-        None => env::home_dir().ok_or(FiError::Home)?.join(".local/share"),
+        None => env::home_dir()
+            .ok_or(FiError::Home(variable))?
+            .join(fallback),
     };
     Ok(base.join("fi"))
 }
@@ -224,9 +268,37 @@ fn report(outcome: Outcome) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use std::{ffi::OsString, os::unix::ffi::OsStringExt as _};
+    use std::{error::Error as _, ffi::OsString, os::unix::ffi::OsStringExt as _};
 
-    use super::tool_env;
+    use fi::log::Level;
+
+    use super::{log_level, tool_env};
+
+    #[test]
+    fn fi_log_wins_over_the_configured_level() {
+        assert_eq!(log_level(None, Level::Warn).unwrap(), Level::Warn);
+        for (name, level) in [
+            ("off", Level::Off),
+            ("error", Level::Error),
+            ("warn", Level::Warn),
+            ("info", Level::Info),
+            ("debug", Level::Debug),
+            ("trace", Level::Trace),
+        ] {
+            assert_eq!(log_level(Some(name.into()), Level::Warn).unwrap(), level);
+        }
+    }
+
+    #[test]
+    fn a_wrong_fi_log_lists_the_levels() {
+        for wrong in ["loud", "INFO", ""] {
+            let error = log_level(Some(wrong.into()), Level::Warn).unwrap_err();
+            let cause = error.source().unwrap().to_string();
+            for level in ["off", "error", "warn", "info", "debug", "trace"] {
+                assert!(cause.contains(level), "{cause}");
+            }
+        }
+    }
 
     #[test]
     fn commands_get_no_api_credential() {

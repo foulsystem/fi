@@ -510,6 +510,10 @@ criteria = "safe-to-deploy"
 version = "0.3.34"
 criteria = "safe-to-deploy"
 
+[[exemptions.generator]]
+version = "0.8.17"
+criteria = "safe-to-deploy"
+
 [[exemptions.gethostname]]
 version = "1.1.0"
 criteria = "safe-to-deploy"
@@ -890,6 +894,10 @@ criteria = "safe-to-deploy"
 version = "0.4.35"
 criteria = "safe-to-deploy"
 
+[[exemptions.loom]]
+version = "0.7.3"
+criteria = "safe-to-deploy"
+
 [[exemptions.lru]]
 version = "0.18.5"
 criteria = "safe-to-deploy"
@@ -916,6 +924,14 @@ criteria = "safe-to-deploy"
 
 [[exemptions.memmap2]]
 version = "0.9.12"
+criteria = "safe-to-deploy"
+
+[[exemptions.metrics]]
+version = "0.25.1"
+criteria = "safe-to-deploy"
+
+[[exemptions.metrics-util]]
+version = "0.21.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.miette]]
@@ -1158,6 +1174,10 @@ criteria = "safe-to-deploy"
 version = "0.2.2"
 criteria = "safe-to-deploy"
 
+[[exemptions.ordered-float]]
+version = "5.5.1"
+criteria = "safe-to-deploy"
+
 [[exemptions.os_display]]
 version = "0.1.4"
 criteria = "safe-to-deploy"
@@ -1318,9 +1338,13 @@ criteria = "safe-to-deploy"
 version = "0.10.3"
 criteria = "safe-to-deploy"
 
+[[exemptions.rand_xoshiro]]
+version = "0.8.2"
+criteria = "safe-to-deploy"
+
 [[exemptions.rapidhash]]
 version = "4.5.1"
-criteria = "safe-to-run"
+criteria = "safe-to-deploy"
 
 [[exemptions.rawpointer]]
 version = "0.2.1"
@@ -1442,6 +1466,10 @@ criteria = "safe-to-deploy"
 version = "0.1.31"
 criteria = "safe-to-deploy"
 
+[[exemptions.scoped-tls]]
+version = "1.0.1"
+criteria = "safe-to-deploy"
+
 [[exemptions.scopeguard]]
 version = "1.2.0"
 criteria = "safe-to-deploy"
@@ -1528,6 +1556,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.sirocco]]
 version = "0.4.3"
+criteria = "safe-to-deploy"
+
+[[exemptions.sketches-ddsketch]]
+version = "0.4.2"
 criteria = "safe-to-deploy"
 
 [[exemptions.slab]]
@@ -1732,6 +1764,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.tracing-core]]
 version = "0.1.37"
+criteria = "safe-to-deploy"
+
+[[exemptions.tracing-serde]]
+version = "0.2.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.tracing-subscriber]]

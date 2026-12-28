@@ -12,7 +12,8 @@ use fi_core::{
     Cancel, Content, Effort, Entry, Events, Journal, Limits, LoopError, Outcome, Preamble,
     Provider, ToolSpec, Tools,
 };
-use fi_store::{Session, Store, StoreError};
+use fi_store::{Format, Session, Store, StoreError};
+use tracing::{Instrument as _, field, info_span};
 
 pub use fi_nu::NuError;
 pub use toolbox::{Toolbox, specs};
@@ -20,20 +21,22 @@ pub use toolbox::{Toolbox, specs};
 /// The system prompt, without what differs between sessions.
 const PROMPT: &str = include_str!("prompt.md");
 
-/// Creates a session: its system prompt, its tools, its effort as the first entry.
+/// Creates a session, stored in `format`: its system prompt, its tools, its effort as the first
+/// entry.
 ///
 /// # Errors
 ///
 /// When the session cannot be stored.
 pub fn start(
     store: Store,
+    format: Format,
     cwd: &Path,
     specs: &[ToolSpec],
     effort: Effort,
 ) -> Result<Session, StoreError> {
     // Nothing that changes, such as a date: it would cost the cache.
     let system = format!("{PROMPT}\nWorking directory: {}", cwd.display());
-    let mut session = store.create(cwd, &system, specs)?;
+    let mut session = store.create(format, cwd, &system, specs)?;
     session.append(&Entry::Effort(effort))?;
     Ok(session)
 }
@@ -52,18 +55,28 @@ pub async fn prompt<P: Provider, T: Tools>(
     events: &Events,
     cancel: &Cancel,
 ) -> Result<Outcome, LoopError<P::Error, StoreError>> {
-    session
-        .append(&Entry::User(vec![Content::Text(text)]))
-        .map_err(LoopError::Journal)?;
-    // The loop writes to the session while it reads the preamble.
-    let system: String = session.preamble().system.to_owned();
-    let specs: Vec<ToolSpec> = session.preamble().tools.to_vec();
-    let preamble = Preamble {
-        session: session.preamble().session,
-        system: &system,
-        tools: &specs,
+    let span = info_span!("prompt", session = session.id(), outcome = field::Empty);
+    let answer = async {
+        session
+            .append(&Entry::User(vec![Content::Text(text)]))
+            .map_err(LoopError::Journal)?;
+        // The loop writes to the session while it reads the preamble.
+        let system: String = session.preamble().system.to_owned();
+        let specs: Vec<ToolSpec> = session.preamble().tools.to_vec();
+        let preamble = Preamble {
+            session: session.preamble().session,
+            system: &system,
+            tools: &specs,
+        };
+        fi_core::run(provider, tools, session, preamble, limits, events, cancel).await
     };
-    fi_core::run(provider, tools, session, preamble, limits, events, cancel).await
+    let ended = answer.instrument(span.clone()).await;
+    match ended {
+        Ok(ref outcome) => span.record("outcome", field::debug(outcome)),
+        // Never the text of an error: the API may quote the request in it.
+        Err(_) => span.record("outcome", "Failed"),
+    };
+    ended
 }
 
 #[cfg(test)]
@@ -74,7 +87,7 @@ mod tests {
         Call, Cancel, Effort, Entry, Events, Journal, Limits, Outcome, Part, Provider, ProviderId,
         Request, Stop, ToolOutput, ToolSpec, Tools, Turn, Usage,
     };
-    use fi_store::Store;
+    use fi_store::{Format, Store};
     use serde_json::value::RawValue;
     use tokio::sync::{mpsc, watch};
 
@@ -124,7 +137,7 @@ mod tests {
     async fn a_prompt_stores_the_effort_the_message_and_the_answer() {
         let dir = std::env::temp_dir().join(format!("fi-runtime-{}", process::id()));
         let store = Store::open(&dir).unwrap();
-        let mut session = start(store, &dir, &[], Effort::High).unwrap();
+        let mut session = start(store, Format::Sqlite, &dir, &[], Effort::High).unwrap();
         let (events, _shown) = mpsc::unbounded_channel();
         let (_cancel, cancelled) = watch::channel(false);
         let mut limits = Limits {

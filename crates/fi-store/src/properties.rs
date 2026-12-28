@@ -1,0 +1,90 @@
+//! The same entries, whatever the format.
+
+use fi_core::{
+    CallId, Compaction, Content, Effort, Entry, Journal as _, Origin, Part, ProviderId, ToolResult,
+    Usage,
+};
+use proptest::prelude::*;
+use serde_json::value::RawValue;
+
+use crate::{
+    Format,
+    tests::{Scratch, json, raw},
+};
+
+/// What may be between two tokens of JSON.
+fn gap() -> impl Strategy<Value = &'static str> {
+    prop::sample::select(vec!["", " ", "\n", "\r\n", "\t", "\n\n  "])
+}
+
+/// An object with gaps, line breaks included, between its tokens.
+fn native() -> impl Strategy<Value = Box<RawValue>> {
+    let value = prop_oneof![
+        any::<String>().prop_map(|text| serde_json::to_string(&text).unwrap()),
+        prop::sample::select(vec!["1.0", "1e2", "null", r#""\u00e9\n""#, "[ ]"])
+            .prop_map(str::to_owned),
+    ];
+    let field = (gap(), gap(), value, gap());
+    prop::collection::vec(field, 0..4).prop_map(|fields| {
+        let fields: Vec<String> = fields
+            .into_iter()
+            .enumerate()
+            .map(|(n, (a, b, value, c))| format!("{a}\"k{n}\"{b}:{a}{value}{c}"))
+            .collect();
+        raw(&format!("{{{}}}", fields.join(",")))
+    })
+}
+
+fn origin() -> Origin {
+    Origin {
+        provider: ProviderId::new("p"),
+        model: "m".to_owned(),
+    }
+}
+
+fn entry() -> impl Strategy<Value = Entry> {
+    prop_oneof![
+        any::<String>().prop_map(|text| Entry::User(vec![Content::Text(text)])),
+        (any::<String>(), native()).prop_map(|(text, native)| Entry::Assistant {
+            origin: origin(),
+            parts: vec![Part::Text(text)],
+            native,
+            usage: Usage::default(),
+        }),
+        (any::<String>(), any::<bool>()).prop_map(|(text, failed)| {
+            Entry::Results(vec![ToolResult {
+                call: CallId::new("c"),
+                content: vec![Content::Text(text)],
+                failed,
+            }])
+        }),
+        native().prop_map(|native| {
+            Entry::Compaction(Compaction::Native {
+                origin: origin(),
+                native,
+            })
+        }),
+        any::<String>().prop_map(|view| Entry::Compaction(Compaction::View(view))),
+        Just(Entry::Effort(Effort::Low)),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    #[test]
+    fn both_formats_give_the_same_entries(entries in prop::collection::vec(entry(), 1..8)) {
+        let scratches = [Format::Sqlite, Format::Jsonl].map(|format| Scratch::new("same", format));
+        let [mut sqlite, mut jsonl] = scratches.each_ref().map(Scratch::session);
+        for entry in &entries {
+            sqlite.append(entry).unwrap();
+            jsonl.append(entry).unwrap();
+            // Only JSON lines changes them: a line break between two tokens becomes a space.
+            let expected: Vec<String> = json(&sqlite.context().unwrap())
+                .iter()
+                .map(|entry| entry.replace(['\n', '\r'], " "))
+                .collect();
+            prop_assert_eq!(json(&jsonl.context().unwrap()), expected);
+        }
+    }
+}

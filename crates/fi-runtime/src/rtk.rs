@@ -19,16 +19,16 @@ const ANSWER: Duration = Duration::from_secs(2);
 pub(crate) struct Rtk {
     cwd: PathBuf,
     env: Vec<(String, String)>,
-    /// rtk was not found: it is not looked for again.
-    missing: bool,
+    /// rtk is turned off, or was not found: it is not looked for again.
+    off: bool,
 }
 
 impl Rtk {
-    pub(crate) fn new(cwd: &Path, env: Vec<(String, String)>) -> Self {
+    pub(crate) fn new(cwd: &Path, env: Vec<(String, String)>, enabled: bool) -> Self {
         Self {
             cwd: cwd.to_owned(),
             env,
-            missing: false,
+            off: !enabled,
         }
     }
 
@@ -37,7 +37,7 @@ impl Rtk {
     pub(crate) async fn rewrite(&mut self, source: &str, externals: &[Range<usize>]) -> String {
         let mut accepted: Vec<Range<usize>> = Vec::new();
         for range in externals.iter().rev() {
-            if self.missing {
+            if self.off {
                 break;
             }
             if let Some(command) = source.get(range.clone())
@@ -65,7 +65,7 @@ impl Rtk {
                     && answer.stdout.strip_prefix(b"rtk ") == Some(command.as_bytes())
             }
             Ok(Err(error)) => {
-                self.missing = error.kind() == io::ErrorKind::NotFound;
+                self.off = error.kind() == io::ErrorKind::NotFound;
                 false
             }
             Err(_) => false,

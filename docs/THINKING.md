@@ -269,6 +269,16 @@ You asked on 2026-12-28 for `fi-store` not to depend on its format: SQLite by de
 | Tokens saved | none | none: the model never reads these files |
 | From Nushell | `open --raw f \| from json --objects` | `open --raw f \| lines \| each { from nuon }` |
 
+**Size and speed**, on a made-up session of 300 questions and answers, 4.5 MB, on an M-series Mac:
+
+| | SQLite | JSONL |
+|---|---|---|
+| Size | 4.9 MB | 4.6 MB |
+| Read the whole session | 10 ms | 11 ms |
+| Add an entry | 0.07 ms | 9 ms |
+
+Adding to a JSONL file reads it again, to find a line cut by a crash, and waits for the disk. Neither matters next to a request that takes seconds.
+
 ## Release build
 
 Compared with foulwaf, on the static arm64 build with Nushell linked in, in Docker on this Mac:

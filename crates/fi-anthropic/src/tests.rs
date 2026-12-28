@@ -12,11 +12,15 @@ use fi_core::{
     Preamble, Provider, ProviderId, Request, Stop, ToolOutput, ToolResult, ToolSpec, Tools, Turn,
     Usage,
 };
+use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 use serde_json::{Value, json, value::RawValue};
 use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 
-use crate::{Anthropic, AnthropicError, Credential, DEFAULT_MODEL, ID, Login, request, response};
+use crate::{
+    Anthropic, AnthropicError, CacheLifetime, Credential, DEFAULT_MODEL, ID, Login, request,
+    response,
+};
 
 const SESSION: Uuid = Uuid::from_u128(0x6f1c_2b3a_0d4e_4f5a_8b6c_7d8e_9fa0_b1c2);
 
@@ -270,6 +274,27 @@ async fn every_request_starts_with_the_one_before() {
         body["messages"][4],
         json!({"role": "system", "content": [], "output_config": {"effort": "low"}})
     );
+}
+
+#[tokio::test]
+async fn five_minutes_of_cache_change_only_the_lifetime() {
+    let mut requests: Vec<(Value, Option<String>)> = Vec::new();
+    for lifetime in [CacheLifetime::OneHour, CacheLifetime::FiveMinutes] {
+        let mock = MockHttpClient::new();
+        mock.push_message_stream(text("msg_1"));
+        let provider = Anthropic::new(mock.client(), DEFAULT_MODEL).with_cache(lifetime);
+        converse(&provider, "Be brief.", &echo(), &mut session(), "go").await;
+        let [ref request] = mock.requests()[..] else {
+            panic!("not one request");
+        };
+        let beta: Option<String> = request.header("anthropic-beta").map(str::to_owned);
+        requests.push((request.json(), beta));
+    }
+    let [(mut hour, hour_beta), (minutes, minutes_beta)] = <[_; 2]>::try_from(requests).unwrap();
+    assert_eq!(hour["cache_control"]["ttl"], "1h");
+    hour["cache_control"]["ttl"] = json!("5m");
+    assert_eq!(hour.to_string(), minutes.to_string());
+    assert_eq!(hour_beta, minutes_beta);
 }
 
 #[tokio::test]
@@ -531,4 +556,32 @@ async fn an_api_error_shows_the_message_of_the_api() {
             .map(ToString::to_string)
             .collect();
     assert!(chain.join("\n").contains("prompt is too long"), "{chain:?}");
+}
+
+#[tokio::test]
+async fn the_first_text_or_tool_input_of_a_turn_is_timed_once() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let mock = MockHttpClient::new();
+    let call = json!([{"type": "tool_use", "id": "c1", "name": "echo", "input": {"n": "1"}}]);
+    mock.push_message_stream(reply("msg_1", &call, "tool_use"));
+    mock.push_message_stream(text("msg_2"));
+    // Without either, there is nothing to time.
+    mock.push_message_stream(reply("msg_3", &json!([]), "end_turn"));
+    let provider = Anthropic::new(mock.client(), DEFAULT_MODEL);
+    for _ in 0..2_u8 {
+        converse(&provider, "Be brief.", &echo(), &mut session(), "go").await;
+    }
+    let timed: Vec<usize> = snapshotter
+        .snapshot()
+        .into_vec()
+        .into_iter()
+        .filter(|metric| metric.0.key().name() == "fi_first_token_seconds")
+        .map(|(_, _, _, value)| match value {
+            DebugValue::Histogram(values) => values.len(),
+            DebugValue::Counter(_) | DebugValue::Gauge(_) => panic!("not a histogram"),
+        })
+        .collect();
+    assert_eq!(timed, [2]);
 }

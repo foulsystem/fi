@@ -15,7 +15,7 @@ use fi_core::{
     Call, CallId, Cancel, Content, Effort, Entry, Events, Journal, Limits, Outcome, Part, Provider,
     ProviderId, Request, Stop, ToolResult, Tools, Turn, Usage,
 };
-use fi_store::Store;
+use fi_store::{Format, Store};
 use serde_json::{json, value::RawValue};
 use tokio::{
     sync::{mpsc, watch},
@@ -81,7 +81,7 @@ impl Scratch {
     /// A toolbox whose commands find programs in `path`.
     fn tools(&self, path: &str) -> Toolbox {
         let env = [("PATH".to_owned(), path.to_owned())];
-        Toolbox::new(&self.0.join("session"), &self.0.join("cwd"), env).unwrap()
+        Toolbox::new(&self.0.join("session"), &self.0.join("cwd"), env, true).unwrap()
     }
 }
 
@@ -162,11 +162,12 @@ async fn a_prompt_runs_nu_and_keeps_its_variables() {
     let cwd = scratch.0.join("cwd");
     let specs = crate::specs().unwrap();
     let store = Store::open(&scratch.0.join("data")).unwrap();
-    let mut session = crate::start(store, &cwd, &specs, Effort::High).unwrap();
+    let mut session = crate::start(store, Format::Sqlite, &cwd, &specs, Effort::High).unwrap();
     let tools = Toolbox::new(
         session.directory(),
         &cwd,
         [("PATH".to_owned(), PATH.to_owned())],
+        true,
     )
     .unwrap();
     assert_eq!(tools.specs().len(), 1);
@@ -411,6 +412,17 @@ async fn rtk_is_not_asked_about_nushell_commands() {
     nu(&tools, "^echo asked").await;
     let asked = fs::read_to_string(scratch.0.join("bin/asked")).unwrap();
     assert_eq!(asked, "echo asked\n");
+}
+
+#[tokio::test]
+async fn with_rtk_off_it_is_never_started() {
+    let scratch = Scratch::new("rtk-off");
+    let env = [("PATH".to_owned(), scratch.rtk())];
+    let (session, cwd) = (scratch.0.join("session"), scratch.0.join("cwd"));
+    let tools = Toolbox::new(&session, &cwd, env, false).unwrap();
+    let ran = nu(&tools, "^echo asked").await;
+    assert_eq!(ran, (false, "asked\n".to_owned()));
+    assert!(!scratch.0.join("bin/asked").exists());
 }
 
 #[tokio::test]
