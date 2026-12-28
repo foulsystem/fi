@@ -51,7 +51,8 @@ live:
     FI_DATA="${XDG_DATA_HOME:-$HOME/.local/share}/fi" cargo test -q --workspace --locked --message-format=short -- --ignored
 
 # Build the static release binary in Alpine, which needs Docker, and link it with mold. `target` must have the architecture of the host.
-musl target:
+# rustc runs on mimalloc: musl's own allocator makes it a third slower.
+musl target opt="3":
     #!/usr/bin/env bash
     set -euo pipefail
     if [[ "{{ target }}" != "{{ arch() }}-unknown-linux-musl" ]]; then
@@ -65,10 +66,11 @@ musl target:
         -e CARGO_TARGET_DIR=/target \
         -e CARGO_BUILD_TARGET="{{ target }}" \
         -e RUSTFLAGS="-C link-arg=-fuse-ld=mold" \
+        -e CARGO_PROFILE_RELEASE_OPT_LEVEL="{{ opt }}" \
         -e RUSTUP_TOOLCHAIN="{{ toolchain }}" \
         "rust:{{ toolchain }}-alpine" sh -euc '
-            apk add -q --no-cache musl-dev gcc g++ make file binutils mold
-            cargo build --release --locked -p fi
+            apk add -q --no-cache musl-dev gcc g++ make file binutils mold mimalloc2
+            LD_PRELOAD=/usr/lib/libmimalloc.so.2 cargo build --release --locked -p fi
             bin=$CARGO_TARGET_DIR/$CARGO_BUILD_TARGET/release/fi
             file "$bin"
             file "$bin" | grep -qE "static-pie linked|statically linked"
@@ -78,6 +80,9 @@ musl target:
             strings "$bin" | grep -q mimalloc || { echo "musl: no mimalloc in the binary" >&2; exit 1; }
             "$bin" --help
         '
+
+# The checks of `musl` on a binary built without optimisation, which takes a third of the time. For pull requests.
+musl-check target: (musl target "0")
 
 # Fail unless each dependency is audited, trusted or exempted in supply-chain/. The second run explains a failure.
 vet:
