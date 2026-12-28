@@ -386,6 +386,24 @@ You asked for it on 2026-12-27. The official SDK, 5.10.0, adds 15 crates to the 
 
 zerostack's ACP module is 2,939 lines, partly because it drives the agent itself. In fi, `fi-runtime` does that, so `fi-acp` only translates.
 
+## Claude features considered
+
+Checked on 2026-12-28 against Anthropic's documentation and SDK 0.5.0.
+
+| Feature | Verdict |
+|---|---|
+| [Fine-grained tool streaming](https://platform.claude.com/docs/en/agents-and-tools/tool-use/fine-grained-tool-streaming) | **yes, in step 6**, with `write` and `edit`. pi sends it, and a TUI can show a file while it is written |
+| [Resumable Messages](https://platform.claude.com/docs/en/build-with-claude/resumption) | not now. They continue a response cut by `max_tokens`: 1 of 119,261 Claude responses in the local pi sessions, at pi's limit of 32,000 tokens, and fi asks for 128,000. They do not help with a lost connection, since the token comes at the end of a response. The SDK can do it with `beta_max_resumes`, but its `usage` is then the total of all requests, which would trigger compaction too early |
+| [Advisor](https://platform.claude.com/docs/en/agents-and-tools/tool-use/advisor-tool) | not now. A cheaper model asks a stronger one for advice. The advice is short, but the advisor also reads the whole conversation at its own price: about 0.40 dollars per call for 100,000 tokens with Opus 5.6, uncached. fi already runs on Opus by default. To test at the pause, with Sonnet 5.6 as the model |
+| [Task budget](https://platform.claude.com/docs/en/build-with-claude/task-budgets) | not now. It tells Claude how many tokens are left, as a hint. `max_turns` is the limit that holds. After a compaction by fi, the remaining budget has to be sent again, which changes the prompt |
+| [Tool search](https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool) | already planned with `fi-mcp`. A deferred tool with `cache_control` is refused, which cannot happen here: fi's only breakpoint is at the top level |
+
+## Shell state and subagents
+
+**Calls in the same response cannot disturb each other**, because fi runs them in order. Running them in parallel would need a copy of the shell for each, and a rule for merging their changes.
+
+**Subagents** are not planned yet. They would need no process: a subagent is a second session with its own `Nu` and journal, which `fi-acp` needs anyway to run several sessions at once. Nushell's engine is already cheap to clone. Decide at the pause, once real use shows what they would save.
+
 ## Observability
 
 You asked for `tracing` and `metrics` on 2026-12-27. Both cost little: Nushell already brings `tracing` and most of `tracing-subscriber`, and `metrics` with `metrics-util` adds about 6 crates.
@@ -406,6 +424,9 @@ You listed these on 2026-12-27. "In the tree" means that Nushell or an SDK alrea
 |---|---|---|
 | [hyper](https://github.com/hyperium/hyper) | yes | used for the login callback; `reqwest` uses it for the rest |
 | [gungraun](https://github.com/gungraun/gungraun) | no, development only | used for benchmarks, in a container |
+| [clap](https://github.com/clap-rs/clap) | yes | used for the arguments of `fi` |
+| [axum](https://github.com/tokio-rs/axum) | no | no use: fi serves one route, once, for the login callback. `hyper` does it and was already there |
+| [Vector](https://github.com/vectordotdev/vector) | - | a data pipeline, so its architecture does not apply. Taken from its rules: metric labels from a fixed set, and Clippy's `await-holding-invalid-types` for `tracing` spans |
 | [rayon](https://github.com/rayon-rs/rayon) | yes | no use: fi waits for the API and for commands. Nushell's `par-each` already uses it |
 | [crossbeam](https://github.com/crossbeam-rs/crossbeam) | in part | no use: `tokio` and `std` channels are enough |
 | [zerocopy](https://github.com/google/zerocopy) | yes | no use: fi reads JSON and text, no binary format |
@@ -484,7 +505,9 @@ If all you want is a prompt with history, `reedline` is already compiled in as p
 | Idea | Why not now |
 |---|---|
 | Hash-anchored edits | extra tokens on every line read; exact unique match works in pi |
-| Command gating by syntax tree, worktree snapshots | not a security boundary; a container is, and git already has history |
+| Command gating by syntax tree | not a security boundary; a container is |
+| Snapshot of the files before each turn, to undo with the conversation | fast enough with a separate git index: 0.04 s on fi, 0.05 s on Nushell's 2,640 files (0.4 s the first time). But it misses ignored files and anything outside the repository, and restoring would overwrite what the user changed meanwhile. Come back to it with `fi-tui`, where going back is one key |
+| Repository trust store | fi runs nothing that a project provides, see [Configuration](../ARCHITECTURE.md#configuration) |
 | zstd and MessagePack payloads | plain JSON can be queried by hand, see [Other projects reviewed](#other-projects-reviewed) |
 | Full-text index for recall | a regex over one session's entries is enough; add an index when it is slow |
 | `.nu` modules as tools | the model can already `use` a module inside `nu` |

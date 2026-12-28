@@ -158,7 +158,9 @@ cache = "1h"                 # or "5m", cheaper for short sessions
 level = "info"
 ```
 
-An unknown key is an error that names it, so a typo cannot pass silently. MCP servers have their own file, [`mcp.toml`](#mcp). fi reads neither from a project: a cloned repository could then start commands or change where requests go.
+An unknown key is an error that names it, so a typo cannot pass silently. MCP servers have their own file, [`mcp.toml`](#mcp).
+
+**No trust store.** fi takes only text from a project: `AGENTS.md` and skills. It never reads `config.toml`, `mcp.toml` or extensions from one, because a cloned repository could then start commands or change where requests go. So there is nothing to ask the user to trust. Text can still mislead the model, and only isolation protects from that.
 
 ## Files
 
@@ -192,6 +194,8 @@ Everything goes to one JSON Lines file per day, `~/.local/state/fi/log/`, kept f
 | `fi_tool_seconds`, `fi_tool_output_bytes` | `tool` |
 | `fi_tool_calls_total` | `tool`, `failed` |
 | `fi_compactions_total` | `method` |
+
+Label values come from a fixed set, never from a message or from the model: a call to a tool that does not exist counts as `tool = "unknown"`.
 
 After each prompt, `fi` writes the metrics that changed to the same file, one line each, and resets them. A line is therefore the change since the previous one, and they can be summed across processes.
 
@@ -352,6 +356,7 @@ All of this section lives in `fi-anthropic`. No other crate knows a Claude heade
 - Default model `claude-opus-5-6`, adaptive thinking.
 - Effort: the first `Effort` entry of the context is the top-level value. A later one is a `system` message with empty `content` and `output_config.effort`, beta `mid-conversation-output-config-2026-07-01`.
 - Web: `web_search` and `web_fetch` are ordinary tools of fi. `fi-anthropic` implements them with a side request to `web.model`, which calls Anthropic's own web tool. See [Tools](#tools).
+- Tool input is streamed as it is written (`eager_input_streaming`), as pi does. The API then no longer checks that it is valid JSON; the SDK hands over broken input as `{"INVALID_JSON": "…"}`, which the tool refuses like any wrong argument.
 - Many tools: when some tools are marked `deferred`, `fi-anthropic` sends them with `defer_loading` and adds Anthropic's tool search tool. Claude then sees a definition only after searching for it.
 
 ### Prompt cache
@@ -490,6 +495,8 @@ The engine runs inside fi, on its own thread. Each call:
 4. Writes the final value to the log: tables, records and lists as [NUON](#nuon), anything else as text. Errors use `format_cli_error`, which shows the position, the exit code and a hint.
 
 **Timeout or cancel:** interrupt the engine and `kill_process_group` each recorded pid, again every 20 ms until the call returns, because a `try` that catches the interruption would let the next statement run. If the call has not returned 2 s later, abandon its thread and continue from the state before the call. A panic is handled the same way.
+
+**A new shell loses this state.** When a session continues in another process, or from an older entry, the engine starts again in the session's directory. The first `nu` result then begins with `new shell in <directory>: earlier variables, definitions and cd are gone`. That line is stored with the result, so nothing already sent changes.
 
 Settings: `is_mcp = true` (externals get no stdin and no terminal, so `sudo` and `ssh` cannot prompt), `PAGER=cat`, `GIT_PAGER=cat`, `GIT_EDITOR=false`.
 
@@ -649,7 +656,7 @@ Bun runs a small host script embedded in the crate. The host does not imitate pi
 | `registerProvider` | not supported: providers are crates |
 
 - An unsupported call returns an error that names it. fi lists what an extension uses and does not get when it is installed.
-- Extensions live in fi's own directory, installed by pi's package manager. fi never touches pi's directory.
+- Extensions live in fi's own directory, installed by pi's package manager. Those of a project (`.pi/extensions`) are not loaded. fi never touches pi's directory.
 - The output limit applies to their results.
 - An extension runs with the user's rights, as in pi.
 
@@ -679,9 +686,9 @@ Each step is done when its check passes. API tests use the SDK's mock client. A 
 2. **Loop, `fi-store`, `fi-anthropic` with an API key, `fi-runtime`.** No real tool yet. Checks: `fi-core` tests run the loop with a fake provider, fake tools and an in-memory journal, without building Nushell, SQLite or the SDK; a mock conversation with two tool calls produces the expected entries; the loop stops at `max_turns`, and a compaction does not reset the count; the data directory has mode 0700; each request of a mock conversation starts with the whole previous one; the static Linux binaries build in CI; live, `fi "…"` answers a question, and a second turn reads the cache after a change of effort.
 3. **`fi login`.** `hyper` serves the callback; it is already in the tree. Checks: a session started with an API key continues with a login, and back; on the mock client, the headers, betas, `system` blocks and tool names equal those pi sends for the same conversation, and each beta appears once; both login methods work; live, with a subscription token, `fi "…"` answers and the cache check of step 2 passes; two fi processes started with an expired token both succeed; `auth.json` has mode 0600.
 4. **`fi-nu`.** Checks: a table holding an error, a closure and a duration still prints; a cancelled `^sh -c 'sleep 60 & sleep 60'` returns at once and leaves no process; `^sh -c 'echo out; echo err >&2; exit 3'` reports `out`, `err` and 3; a variable set in one call is readable in the next; two sessions in different directories run at once and each sees its own; every example in the guide runs; `^git log` goes through rtk, while `ls`, `find foo` and `git log | lines` do not, and all of them still work without rtk on the `PATH`; with `ANTHROPIC_API_KEY` set, `$env` and `^env` do not show it; live, the second request of a prompt reports `cache_read_input_tokens > 0`.
-5. **`config.toml`, storage formats and observability.** Checks: the tests of `fi-store` pass on both formats; a JSONL file cut in the middle of its last line still opens; a misspelled key is reported by name; after a prompt, the log holds its spans and metrics, and a marker string placed in the prompt, a command and its output appears nowhere in it, even at `trace`.
-6. **`fi-tools` and `AGENTS.md`.** fi puts the project's `AGENTS.md` in the system prompt. Checks: the prompt is stored once and stays the same after the file changes; `read` on a PDF lets the model quote it; `edit` rejects zero, multiple and overlapping matches and leaves the file untouched; a 1 MB output is cut and its full copy is readable. From here, fi is used to build fi.
-7. **Continue, branch, delete.** Checks: `kill -9` during a tool call, then `-c`, gives a request the API accepts; a second process on a busy session fails and changes nothing; `fi -c` alone continues after `max_turns`; `fi rm` leaves nothing in the store and no file; replayed requests are byte-identical up to the new entry.
+5. **`config.toml`, storage formats and observability.** Checks: the tests of `fi-store` pass on both formats; a JSONL file cut in the middle of its last line still opens; a misspelled key is reported by name; after a prompt, the log holds its spans and metrics, and a marker string placed in the prompt, a command and its output appears nowhere in it, even at `trace`; Clippy rejects a `tracing` span guard held across an `.await`, which would put other tasks' events in the wrong span.
+6. **`fi-tools` and `AGENTS.md`.** fi puts the project's `AGENTS.md` in the system prompt. Checks: the prompt is stored once and stays the same after the file changes; `read` on a PDF lets the model quote it; `edit` rejects zero, multiple and overlapping matches and leaves the file untouched; a 1 MB output is cut and its full copy is readable; on the mock client, a call whose input is not valid JSON gets an error result and the session continues. From here, fi is used to build fi.
+7. **Continue, branch, delete.** Checks: `kill -9` during a tool call, then `-c`, gives a request the API accepts; a second process on a busy session fails and changes nothing; `fi -c` alone continues after `max_turns`; after `cd` in one process, the first `nu` result of the next one says that the shell is new; `fi rm` leaves nothing in the store and no file; replayed requests are byte-identical up to the new entry.
 8. **`fi-compaction` and `recall`.** Checks: `view` runs over every local pi session, stays within its limit, and its size is recorded in THINKING.md; `just gungraun` reports the cost of `view` and of building the context; live, a session compacted between tool calls finishes its task; compacting twice gives the same text as compacting once at the later point; a prompt sent after the cache has expired compacts from `idle_limit`; `recall` finds a tool output that the view dropped.
 9. **Skills.** Their names, descriptions and paths go in the system prompt; the model opens the file with `read`. Check: the model opens a skill when a task matches its description.
 
