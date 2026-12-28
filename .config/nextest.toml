@@ -1,0 +1,7 @@
+[profile.default]
+# A hung test fails with its name after 5 minutes, and its processes die with it.
+slow-timeout = { period = "60s", terminate-after = 5 }
+
+# `just properties`: with 65536 cases a test may take long. The job in CI has a limit of its own.
+[profile.properties]
+slow-timeout = "10m"

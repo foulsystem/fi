@@ -12,15 +12,18 @@ rapx_rev := "8d9d0a2f0389f48891b9e8bd3321a70a932e2e90"
 # The digest of `rust:<toolchain>-slim-trixie`, which `just gungraun` runs in.
 trixie_digest := "sha256:bdf548b9314415469f081d13981d641e7720fb716ca288af2006993cdf8fd819"
 
+# Each test in a process of its own, those of all crates at once. Settings in .config/nextest.toml.
+nextest := "cargo nextest run --workspace --locked --cargo-quiet --status-level fail"
+
 # List the recipes.
 default:
     @just --list
 
-# Everything a change must pass.
-check: fmt-check clippy lifetimes test deny
+# What a change must pass, with the tests of what the branch changed.
+check: fmt-check clippy lifetimes test-branch deny
 
-# `check`, and what needs a tool that only CI installs.
-ci: check vet
+# The same with every test, and what needs a tool that only CI installs.
+ci: fmt-check clippy lifetimes test deny vet
 
 # Format the code.
 fmt:
@@ -38,9 +41,34 @@ clippy:
 lifetimes:
     ! grep -rnE --include='*.rs' "for<'|'[a-z_]+: *'" apps crates
 
-# Run the tests.
+# Run every test.
 test:
-    cargo test -q --workspace --locked --message-format=short
+    {{ nextest }}
+
+# Run the tests of the crates with uncommitted changes, and of the crates that use them.
+test-changed: (_test-since "HEAD")
+
+# The same for all that changed since the branch left `base`, uncommitted changes included.
+test-branch base="origin/main": (_test-since "--merge-base" base)
+
+[positional-arguments]
+_test-since *rev:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    # Without renames, a file that moved to another crate counts for both.
+    files="$(git diff --name-only --no-renames "$@"; git ls-files --others --exclude-standard)"
+    filter=
+    if grep -qE '^(Cargo\.(toml|lock)|rust-toolchain\.toml|\.(cargo|config)/)' <<< "$files"; then
+        filter='all()'
+    else
+        # A folder has the name of its package. That of a removed crate has no manifest left.
+        for folder in $(sed -nE 's#^((apps|crates)/[^/]+)/.*#\1#p' <<< "$files" | sort -u); do
+            if [[ -f "$folder/Cargo.toml" ]]; then filter+="${filter:+ | }rdeps(=${folder##*/})"; fi
+        done
+    fi
+    if [[ -z "$filter" ]]; then echo "No crate changed: nothing to test."; exit 0; fi
+    echo "Tests of: $filter"
+    {{ nextest }} --no-tests pass -E "$filter"
 
 # Check licences, bans and sources. Advisories have their own workflow: a new one must not fail an unrelated change.
 deny *checks="licenses bans sources":
@@ -48,7 +76,7 @@ deny *checks="licenses bans sources":
 
 # Run the tests that call the real API, with the login of fi when there is one. They cost money, so `check` leaves them out.
 live:
-    FI_DATA="${XDG_DATA_HOME:-$HOME/.local/share}/fi" cargo test -q --workspace --locked --message-format=short -- --ignored
+    FI_DATA="${XDG_DATA_HOME:-$HOME/.local/share}/fi" {{ nextest }} --run-ignored only
 
 # Build the static release binary in Alpine, which needs Docker, and link it with mold. `target` must have the architecture of the host.
 # rustc runs on mimalloc: musl's own allocator makes it a third slower.
@@ -112,19 +140,19 @@ cov *report:
     set -euo pipefail
     # The pinned toolchain's own cargo first in PATH: llvm-tools belongs to it, not to Homebrew's.
     export PATH="$(dirname "$(rustup which rustc)"):$PATH"
-    cargo llvm-cov test --no-report --workspace --locked
+    cargo llvm-cov nextest --no-report --workspace --locked
     cargo llvm-cov report --summary-only --fail-under-lines 80
     if [[ $# -gt 0 ]]; then cargo llvm-cov report "$@"; fi
 
 # Run the property tests with more cases than the 256 of `just test`.
 properties cases="65536":
-    PROPTEST_CASES={{ cases }} cargo test -q --workspace --lib --locked properties::
+    PROPTEST_CASES={{ cases }} {{ nextest }} --profile properties --lib properties::
 
 # Test the mutants of the code. A mutant that hangs its test counts as noticed.
 [positional-arguments]
 mutants *args:
     mkdir -p target/mutants
-    cargo mutants --output target/mutants --timeout 60 --cargo-arg=--locked "$@"
+    cargo mutants --test-tool nextest --output target/mutants --timeout 60 --cargo-arg=--locked "$@"
 
 # Test the mutants of the code changed since `base`.
 [positional-arguments]
@@ -151,7 +179,7 @@ careful *args="--workspace": nightly-toolchain
     # A leak is no memory error, and the threads still alive at exit would report some.
     export ASAN_OPTIONS="${ASAN_OPTIONS:-detect_leaks=0}"
     if [[ $# -eq 0 ]]; then set -- --workspace; fi
-    cargo careful test --target "$host" -Zcareful-sanitizer=address --locked "$@"
+    cargo careful nextest run --target "$host" -Zcareful-sanitizer=address --locked "$@"
 
 # Fuzz a target of fuzz/fuzz_targets/ from its corpus. `fork` is the number of processes.
 fuzz target seconds="300" fork="0": nightly-toolchain

@@ -1,6 +1,6 @@
 name: ci
 
-# The required check of every pull request and push to main. rust-ci.yml of foulsystem/.github runs `just check`,
+# The required check of every pull request and push to main. rust-ci.yml of foulsystem/.github runs `just ci`,
 # `just cov`, whose report goes to code coverage, `just msrv` and `just musl` on Linux; the macos job runs the tests on
 # macOS, where process groups and signals differ. A pull request runs only what its change can break: nothing of these
 # for documentation. The ruleset names `required`.
@@ -58,8 +58,8 @@ jobs:
       # The optimised binary only on main: it takes three times as long, and the checks are the same.
       musl-recipe: ${{ needs.changes.outputs.rust != 'false' && (github.event_name == 'pull_request' && 'musl-check' || 'musl') || '' }}
       # One line: the shared Renovate preset bumps the `tool@version` pins.
-      tools: cargo-deny@0.22.3,cargo-vet@0.10.3
-      coverage-tools: cargo-llvm-cov@0.9.4
+      tools: cargo-deny@0.22.3,cargo-vet@0.10.3,cargo-nextest@0.9.154
+      coverage-tools: cargo-llvm-cov@0.9.4,cargo-nextest@0.9.154
       # Set, it blocks the egress of these jobs but to rust-ci.yml's own endpoints and these: Alpine's packages for the
       # musl build, and what cargo-vet fetches.
       allowed-endpoints: cdn.alpinelinux.org:443 crates.io:443 raw.githubusercontent.com:443
@@ -71,6 +71,9 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
+    env:
+      # renovate: datasource=crate depName=cargo-nextest
+      CARGO_NEXTEST_VERSION: "0.9.154"
     # No harden-runner: it does not run on macOS.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -84,6 +87,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+        with:
+          tool: cargo-nextest@${{ env.CARGO_NEXTEST_VERSION }}
       - run: just test
 
   # `always()`: a skipped required check counts as passed. `macos` may be skipped only when `changes` found no Rust.
