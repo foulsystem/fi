@@ -1,59 +1,56 @@
-//! [rtk](https://github.com/rtk-ai/rtk) shortens what many commands print. It is asked about one
-//! command at a time.
+//! [rtk](https://github.com/rtk-ai/rtk) shortens what many commands print.
 
 use std::{
     io,
-    ops::Range,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
 use tokio::{process::Command, time};
 
+use crate::{Extension, hook};
+
 /// How long rtk may take to answer about one command.
 const ANSWER: Duration = Duration::from_secs(2);
 
-/// rtk, as the commands would find it.
-#[derive(Debug)]
-pub struct Rtk {
+/// Puts `rtk` in front of the commands it takes. It is the rtk that commands run in `cwd` with the
+/// variables of `env` would find.
+#[must_use]
+pub fn extension(cwd: &Path, env: Vec<(String, String)>) -> Extension {
+    let rtk = Arc::new(Rtk {
+        cwd: cwd.to_owned(),
+        env,
+        missing: AtomicBool::new(false),
+    });
+    Extension {
+        command: hook(move |command| Arc::clone(&rtk).rewrite(command)),
+        ..Extension::default()
+    }
+}
+
+struct Rtk {
     cwd: PathBuf,
     env: Vec<(String, String)>,
-    /// rtk is turned off, or was not found: it is not looked for again.
-    off: bool,
+    /// rtk was not found: it is not looked for again.
+    missing: AtomicBool,
 }
 
 impl Rtk {
-    /// The rtk that commands run in `cwd` with the variables of `env` would find. It is not
-    /// started unless `enabled`.
-    #[must_use]
-    pub fn new(cwd: &Path, env: Vec<(String, String)>, enabled: bool) -> Self {
-        Self {
-            cwd: cwd.to_owned(),
-            env,
-            off: !enabled,
+    async fn rewrite(self: Arc<Self>, command: String) -> String {
+        if !self.missing.load(Ordering::Relaxed) && self.takes(&command).await {
+            format!("rtk {command}")
+        } else {
+            command
         }
-    }
-
-    /// `source` with `rtk` in front of the commands it takes among `externals`, the ranges of its
-    /// external commands, in order and apart.
-    pub async fn rewrite(&mut self, source: &str, externals: &[Range<usize>]) -> String {
-        let mut accepted: Vec<Range<usize>> = Vec::new();
-        for range in externals.iter().rev() {
-            if self.off {
-                break;
-            }
-            if let Some(command) = source.get(range.clone())
-                && self.takes(command).await
-            {
-                accepted.push(range.clone());
-            }
-        }
-        apply(source, &accepted)
     }
 
     /// Whether rtk answers that `command` is run by putting `rtk` in front of it.
-    async fn takes(&mut self, command: &str) -> bool {
+    async fn takes(&self, command: &str) -> bool {
         let mut rtk = Command::new("rtk");
         rtk.args(["rewrite", "--", command])
             .env_clear()
@@ -68,7 +65,8 @@ impl Rtk {
                     && answer.stdout.strip_prefix(b"rtk ") == Some(command.as_bytes())
             }
             Ok(Err(error)) => {
-                self.off = error.kind() == io::ErrorKind::NotFound;
+                let missing = error.kind() == io::ErrorKind::NotFound;
+                self.missing.store(missing, Ordering::Relaxed);
                 false
             }
             Err(_) => false,
@@ -76,16 +74,100 @@ impl Rtk {
     }
 }
 
-/// `source` with `rtk` in front of each accepted command, in place of its `^` when it has one.
-/// The ranges are apart and go from the last to the first, so that a change moves none of those
-/// still to do.
-pub(crate) fn apply(source: &str, accepted: &[Range<usize>]) -> String {
-    let mut changed = source.to_owned();
-    for range in accepted {
-        if let Some(before) = source.get(..range.start) {
-            let start = before.strip_suffix('^').map_or(range.start, str::len);
-            changed.replace_range(start..range.start, "rtk ");
+#[cfg(test)]
+mod tests {
+    use std::{
+        env, fs,
+        path::{Path, PathBuf},
+        process::{self, Command},
+        time::{Duration, Instant},
+    };
+
+    use super::extension;
+    use crate::Hook;
+
+    /// A `rtk` that answers `rewrite` as a test needs.
+    const RTK: &str = r#"#!/bin/sh
+[ "$1 $2" = "rewrite --" ] || exit 1
+case "$3" in
+    asked) printf "rtk $3"; exit 3 ;;
+    allowed) printf "rtk $3"; exit 0 ;;
+    other) printf "rtk ls"; exit 0 ;;
+    refused) printf "rtk $3"; exit 1 ;;
+    slow) exec sleep 10 ;;
+esac
+exit 1
+"#;
+
+    /// A directory of programs, removed when dropped.
+    struct Bin(PathBuf);
+
+    impl Bin {
+        fn new(name: &str) -> Self {
+            let path = env::temp_dir().join(format!("fi-extension-{}-{name}", process::id()));
+            drop(fs::remove_dir_all(&path));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn install_rtk(&self) {
+            let script = self.0.join("rtk.sh");
+            fs::write(&script, RTK).unwrap();
+            // Another process writes the program: a test that forks while it is open for writing
+            // here would make running it fail.
+            let installed = Command::new("install")
+                .args(["-m", "755"])
+                .args([script, self.0.join("rtk")])
+                .status()
+                .unwrap();
+            assert!(installed.success());
+        }
+
+        fn hook(&self) -> Hook<String, String> {
+            let path = format!("{}:/usr/bin:/bin", self.0.display());
+            let env = vec![("PATH".to_owned(), path)];
+            extension(Path::new("/"), env).command.unwrap()
         }
     }
-    changed
+
+    impl Drop for Bin {
+        fn drop(&mut self) {
+            drop(fs::remove_dir_all(&self.0));
+        }
+    }
+
+    #[tokio::test]
+    async fn rtk_takes_the_commands_it_answers_for() {
+        let bin = Bin::new("answers");
+        bin.install_rtk();
+        let hook = bin.hook();
+        for (command, run) in [
+            ("asked", "rtk asked"),
+            ("allowed", "rtk allowed"),
+            ("other", "other"),
+            ("refused", "refused"),
+        ] {
+            assert_eq!(hook(command.to_owned()).await, run);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_command_stays_as_written_when_rtk_does_not_answer() {
+        let bin = Bin::new("slow");
+        bin.install_rtk();
+        let start = Instant::now();
+        assert_eq!(bin.hook()("slow".to_owned()).await, "slow");
+        assert!(start.elapsed() >= Duration::from_secs(2));
+        assert!(start.elapsed() < Duration::from_secs(4));
+    }
+
+    #[tokio::test]
+    async fn a_missing_rtk_is_not_looked_for_again() {
+        let bin = Bin::new("missing");
+        let hook = bin.hook();
+        assert_eq!(hook("asked".to_owned()).await, "asked");
+        bin.install_rtk();
+        assert_eq!(hook("asked".to_owned()).await, "asked");
+        assert_eq!(bin.hook()("asked".to_owned()).await, "rtk asked");
+    }
 }

@@ -5,14 +5,21 @@
     reason = "the helpers of a test fail by a panic, as its body does"
 )]
 
-use std::{collections::VecDeque, env, fs, future, path::Path, process, sync::Mutex};
+use std::{
+    collections::VecDeque,
+    env, fs, future,
+    path::Path,
+    process,
+    sync::{Arc, Mutex},
+};
 
 use fi::log::{Level, Log};
 use fi_core::{
     Call, CallId, Effort, Events, Limits, Outcome, Part, Provider, ProviderId, Request, Stop, Turn,
     Usage,
 };
-use fi_runtime::Toolbox;
+use fi_extension::Extensions;
+use fi_runtime::{Extended, NewSession, Toolbox};
 use fi_store::{Format, Store};
 use serde_json::{Value, json, value::RawValue};
 use tokio::sync::{mpsc, watch};
@@ -112,12 +119,19 @@ async fn answer_two_prompts(log: &Log, scratch: &Path, cwd: &Path) -> Vec<i64> {
         let store = Store::open(&scratch.join("data")).unwrap();
         let specs = fi_runtime::specs().unwrap();
         let user = scratch.join("config");
-        let (mut session, _) =
-            fi_runtime::start(store, Format::Sqlite, cwd, &user, &[], &specs, Effort::High)
-                .unwrap();
+        let new = NewSession {
+            format: Format::Sqlite,
+            cwd,
+            user: &user,
+            trust: &[],
+            specs: &specs,
+            effort: Effort::High,
+        };
+        let extensions = Arc::new(Extensions::default());
+        let (mut session, _) = fi_runtime::start(store, new, &extensions).await.unwrap();
         sessions.push(session.id());
         let path = [("PATH".to_owned(), "/usr/bin:/bin".to_owned())];
-        let tools = Toolbox::new(session.directory(), cwd, path, false).unwrap();
+        let tools = Toolbox::new(session.directory(), cwd, path, Arc::clone(&extensions)).unwrap();
         let (events, _shown) = mpsc::unbounded_channel();
         let (_cancel, cancelled) = watch::channel(false);
         let mut limits = Limits {
@@ -126,7 +140,10 @@ async fn answer_two_prompts(log: &Log, scratch: &Path, cwd: &Path) -> Vec<i64> {
         };
         let ended = fi_runtime::prompt(
             &Script(Mutex::new(turns.into())),
-            &tools,
+            &Extended {
+                tools: &tools,
+                extensions: &extensions,
+            },
             &mut session,
             MARKER.to_owned(),
             &mut limits,

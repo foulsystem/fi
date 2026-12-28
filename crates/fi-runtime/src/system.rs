@@ -150,11 +150,12 @@ mod tests {
     };
 
     use fi_core::Effort;
+    use fi_extension::Extensions;
     use fi_store::{Format, Store};
     use serde_json::Value;
 
     use super::{PROMPT, Untrusted, prompt};
-    use crate::start;
+    use crate::{NewSession, start};
 
     /// A directory that holds `user`, the user's directory, removed when dropped.
     struct Scratch(PathBuf);
@@ -317,17 +318,26 @@ mod tests {
     }
 
     /// Starts a session in `scratch`, which is also its working directory.
-    fn session(scratch: &Path) -> Result<fi_store::Session, crate::StartError> {
+    async fn session(scratch: &Path) -> Result<fi_store::Session, crate::StartError> {
         let store = Store::open(&scratch.join("data")).unwrap();
         let user = scratch.join("user");
-        start(store, Format::Jsonl, scratch, &user, &[], &[], Effort::High).map(|started| started.0)
+        let new = NewSession {
+            format: Format::Jsonl,
+            cwd: scratch,
+            user: &user,
+            trust: &[],
+            specs: &[],
+            effort: Effort::High,
+        };
+        let started = start(store, new, &Extensions::default()).await;
+        started.map(|started| started.0)
     }
 
-    #[test]
-    fn the_prompt_is_stored_once() {
+    #[tokio::test]
+    async fn the_prompt_is_stored_once() {
         let scratch = Scratch::new("stored");
         scratch.write("AGENTS.md", "before");
-        let session = session(&scratch.0).unwrap();
+        let session = session(&scratch.0).await.unwrap();
         scratch.write("AGENTS.md", "after");
         let file = fs::read_to_string(session.directory().join("session.jsonl")).unwrap();
         let header: Value = serde_json::from_str(file.lines().next().unwrap()).unwrap();
@@ -339,17 +349,24 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_file_that_cannot_be_read_leaves_no_session() {
+    #[tokio::test]
+    async fn a_file_that_cannot_be_read_leaves_no_session() {
         let scratch = Scratch::new("unreadable");
         let agents = scratch.path("AGENTS.md");
         fs::create_dir_all(&agents).unwrap();
-        let error = session(&scratch.0).map(drop).unwrap_err();
+        let error = session(&scratch.0).await.map(drop).unwrap_err();
         assert_eq!(
             error.to_string(),
             format!("cannot read {}", agents.display())
         );
         fs::remove_dir(&agents).unwrap();
-        assert_eq!(session(&scratch.0).unwrap().id(), 1);
+        // A link to itself.
+        let own = scratch.path(".fi/SYSTEM.md");
+        fs::create_dir_all(scratch.path(".fi")).unwrap();
+        symlink(&own, &own).unwrap();
+        let error = session(&scratch.0).await.map(drop).unwrap_err();
+        assert_eq!(error.to_string(), format!("cannot read {}", own.display()));
+        fs::remove_file(&own).unwrap();
+        assert_eq!(session(&scratch.0).await.unwrap().id(), 1);
     }
 }

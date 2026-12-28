@@ -6,13 +6,15 @@ mod screen;
 
 use std::{
     env, error::Error, ffi::OsString, future, io, iter, path::PathBuf, process, process::ExitCode,
+    sync::Arc,
 };
 
 use clap::{CommandFactory as _, Parser, Subcommand, error::ErrorKind};
 use fi::log::{self, Level, Log, LogError};
 use fi_anthropic::{Anthropic, AnthropicError, Login, LoginError, Method};
 use fi_core::{Event, Limits, LoopError, Outcome};
-use fi_runtime::{NuError, StartError, Toolbox, Untrusted};
+use fi_extension::{Extensions, rtk};
+use fi_runtime::{Extended, NewSession, NuError, StartError, Toolbox, Untrusted};
 use fi_store::{Store, StoreError};
 use mimalloc::MiMalloc;
 use tokio::sync::{mpsc, watch};
@@ -144,7 +146,8 @@ async fn ask(prompt: String) -> Result<Outcome, FiError> {
     // First, so that a broken file leaves no session and sends no request.
     let user = xdg_dir("XDG_CONFIG_HOME", ".config")?;
     let settings = user.join("config.toml");
-    let config = Config::read(&settings)?;
+    let config: Config = config::read(&settings)?;
+    let rtk: config::Extension = config::read(&user.join("extensions/rtk.toml"))?;
     let level = log_level(env::var_os("FI_LOG"), config.log.level)?;
     let data = data_dir()?;
     // Before the store, so that a missing credential leaves no empty session.
@@ -160,15 +163,21 @@ async fn ask(prompt: String) -> Result<Outcome, FiError> {
         .map_err(io::Error::from)
         .map_err(FiError::Specs)?;
     let trust: Vec<PathBuf> = config.trust.into_iter().map(|Trusted(path)| path).collect();
-    let (mut session, untrusted) = fi_runtime::start(
-        store,
-        config.store.format,
-        &cwd,
-        &user,
-        &trust,
-        &specs,
-        config.effort,
-    )?;
+    let env = tool_env(env::vars_os());
+    let mut extensions = Extensions::default();
+    if rtk.enabled {
+        extensions.0.push(rtk::extension(&cwd, env.clone()));
+    }
+    let extensions = Arc::new(extensions);
+    let new = NewSession {
+        format: config.store.format,
+        cwd: &cwd,
+        user: &user,
+        trust: &trust,
+        specs: &specs,
+        effort: config.effort,
+    };
+    let (mut session, untrusted) = fi_runtime::start(store, new, &extensions).await?;
     eprintln!("session {}, {credential}", session.id());
     if let Some(Untrusted { file, root }) = untrusted {
         eprintln!(
@@ -178,8 +187,11 @@ async fn ask(prompt: String) -> Result<Outcome, FiError> {
             settings.display(),
         );
     }
-    let env = tool_env(env::vars_os());
-    let tools = Toolbox::new(session.directory(), &cwd, env, config.nu.rtk)?;
+    let toolbox = Toolbox::new(session.directory(), &cwd, env, Arc::clone(&extensions))?;
+    let tools = Extended {
+        tools: &toolbox,
+        extensions: &extensions,
+    };
 
     let (cancel, cancelled) = watch::channel(false);
     tokio::spawn(interrupt(cancel));

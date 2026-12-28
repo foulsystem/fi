@@ -4,13 +4,15 @@ use std::{
     error::Error,
     fs::File,
     io, iter,
+    ops::Range,
     os::unix::fs::OpenOptionsExt as _,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
 use fi_core::{Call, Cancel, Content, ToolOutput, ToolSpec, Tools};
-use fi_extension::rtk::Rtk;
+use fi_extension::Extensions;
 use fi_nu::{Ended, Nu, NuError};
 use fi_tools::{Contents, EditError, ReadError, WriteError};
 use serde_json::{Value, json, value::to_raw_value};
@@ -26,7 +28,7 @@ const MOST_OUTPUT: u64 = 1024 * 1024 * 1024;
 /// How often the size of the output is looked at.
 const LOOK: Duration = Duration::from_millis(250);
 /// The line that ends the output of a cancelled command.
-const CANCELLED: &str = "cancelled by user";
+pub(crate) const CANCELLED: &str = "cancelled by user";
 
 /// Why a call gave no result of its own. The model reads it.
 #[derive(Debug, thiserror::Error)]
@@ -129,19 +131,13 @@ fn spec(
     })
 }
 
-/// What runs a command.
-#[derive(Debug)]
-struct Shell {
-    nu: Nu,
-    rtk: Rtk,
-}
-
 /// The tools of a session.
 #[derive(Debug)]
 pub struct Toolbox {
     specs: Vec<ToolSpec>,
     /// One call at a time: each starts from what the last one left.
-    shell: Mutex<Shell>,
+    shell: Mutex<Nu>,
+    extensions: Arc<Extensions>,
     /// Where the full output of each call is saved.
     directory: PathBuf,
     /// Where a relative path starts.
@@ -150,8 +146,8 @@ pub struct Toolbox {
 
 impl Toolbox {
     /// Starts a Nushell in `cwd`, an absolute path, with the variables of `env` and no other. The
-    /// full output of each call is saved in `directory`, that of the session. Without `rtk`, rtk
-    /// is never started.
+    /// full output of each call is saved in `directory`, that of the session. The external
+    /// commands go through `extensions`.
     ///
     /// # Errors
     ///
@@ -160,16 +156,13 @@ impl Toolbox {
         directory: &Path,
         cwd: &Path,
         env: impl IntoIterator<Item = (String, String)>,
-        rtk: bool,
+        extensions: Arc<Extensions>,
     ) -> Result<Self, NuError> {
-        let env: Vec<(String, String)> = env.into_iter().collect();
-        let shell = Shell {
-            nu: Nu::new(cwd, env.clone())?,
-            rtk: Rtk::new(cwd, env, rtk),
-        };
+        let shell = Nu::new(cwd, env)?;
         Ok(Self {
             specs: specs().map_err(io::Error::from)?,
             shell: Mutex::new(shell),
+            extensions,
             directory: directory.to_owned(),
             cwd: cwd.to_owned(),
         })
@@ -214,16 +207,12 @@ impl Toolbox {
         timeout: Duration,
         cancel: &Cancel,
     ) -> Result<ToolOutput, ToolError> {
-        let mut shell = self.shell.lock().await;
-        let Shell {
-            ref mut nu,
-            ref mut rtk,
-        } = *shell;
+        let mut nu = self.shell.lock().await;
         let externals = nu.externals(command);
         let source = tokio::select! {
             biased;
             () = cancelled(cancel) => return Ok(reply(CANCELLED.to_owned(), true)),
-            source = rtk.rewrite(command, &externals) => source,
+            source = self.changed(command, &externals) => source,
         };
         let (path, log) = create_output(&self.directory)?;
         let watched: File = log
@@ -241,6 +230,30 @@ impl Toolbox {
         }
         Ok(reply(text, ended != Ended::Done))
     }
+
+    /// `source` with what the extensions make of its external commands, at `externals`.
+    async fn changed(&self, source: &str, externals: &[Range<usize>]) -> String {
+        let mut changed = source.to_owned();
+        // From the last, so that a change moves none of those still to do.
+        for range in externals.iter().rev() {
+            if let Some(command) = source.get(range.clone()) {
+                let new = self.extensions.command(command.to_owned()).await;
+                if new != command {
+                    put(&mut changed, range, &new);
+                }
+            }
+        }
+        changed
+    }
+}
+
+/// Puts `command` in place of the external command at `range`. It gets a `^` if that had none, so
+/// that it cannot name a command of Nushell.
+pub(crate) fn put(source: &mut String, range: &Range<usize>, command: &str) {
+    if let Some(before) = source.get(..range.start) {
+        let caret = if before.ends_with('^') { "" } else { "^" };
+        source.replace_range(range.clone(), &format!("{caret}{command}"));
+    }
 }
 
 impl Tools for Toolbox {
@@ -255,7 +268,7 @@ impl Tools for Toolbox {
     }
 }
 
-fn reply(text: String, failed: bool) -> ToolOutput {
+pub(crate) fn reply(text: String, failed: bool) -> ToolOutput {
     ToolOutput {
         content: vec![Content::Text(text)],
         failed,
@@ -290,7 +303,7 @@ fn create_output(directory: &Path) -> Result<(PathBuf, File), ToolError> {
 }
 
 /// Completes when the user cancels.
-async fn cancelled(cancel: &Cancel) {
+pub(crate) async fn cancelled(cancel: &Cancel) {
     // A dropped sender cancels too, so its error is the same answer.
     drop(cancel.clone().wait_for(|stop| *stop).await);
 }

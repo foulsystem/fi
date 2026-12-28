@@ -10,7 +10,7 @@ use fi::log::Level;
 use fi_anthropic::{CacheLifetime, DEFAULT_MODEL};
 use fi_core::Effort;
 use fi_store::Format;
-use serde::Deserialize;
+use serde::{Deserialize, de::DeserializeOwned};
 
 /// Why the settings could not be read.
 #[derive(Debug, thiserror::Error)]
@@ -42,7 +42,6 @@ pub(crate) struct Config {
     pub(crate) max_turns: NonZeroU32,
     pub(crate) trust: Vec<Trusted>,
     pub(crate) store: Store,
-    pub(crate) nu: Nu,
     pub(crate) anthropic: Anthropic,
     pub(crate) log: Log,
 }
@@ -89,11 +88,11 @@ enum FormatName {
     Jsonl,
 }
 
-/// `[nu]`.
+/// `extensions/<name>.toml` of an extension that fi ships.
 #[derive(Debug, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub(crate) struct Nu {
-    pub(crate) rtk: bool,
+pub(crate) struct Extension {
+    pub(crate) enabled: bool,
 }
 
 /// `[log]`.
@@ -118,56 +117,58 @@ impl Default for Config {
             max_turns: NonZeroU32::MIN.saturating_add(199),
             trust: Vec::new(),
             store: Store::default(),
-            nu: Nu::default(),
             anthropic: Anthropic::default(),
             log: Log::default(),
         }
     }
 }
 
-impl Default for Nu {
+impl Default for Extension {
     fn default() -> Self {
-        Self { rtk: true }
+        Self { enabled: true }
     }
 }
 
-impl Config {
-    /// The settings of the file at `path`, or the defaults when there is none.
-    pub(crate) fn read(path: &Path) -> Result<Self, ConfigError> {
-        match fs::read_to_string(path) {
-            Ok(text) => toml::from_str(&text).map_err(|source| ConfigError::Parse {
-                path: path.to_owned(),
-                source: Box::new(source),
-            }),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(source) => Err(ConfigError::Read {
-                path: path.to_owned(),
-                source,
-            }),
-        }
+/// The settings of the file at `path`, or the defaults when there is none.
+pub(crate) fn read<T: DeserializeOwned + Default>(path: &Path) -> Result<T, ConfigError> {
+    match fs::read_to_string(path) {
+        Ok(text) => toml::from_str(&text).map_err(|source| ConfigError::Parse {
+            path: path.to_owned(),
+            source: Box::new(source),
+        }),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(T::default()),
+        Err(source) => Err(ConfigError::Read {
+            path: path.to_owned(),
+            source,
+        }),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{error::Error as _, fs, process};
+    use std::{env, error::Error as _, fs, process};
 
     use fi::log::Level;
     use fi_anthropic::CacheLifetime;
     use fi_core::Effort;
     use fi_store::Format;
 
-    use super::{Anthropic, Config, ConfigError, Log, Nu, Store, Trusted, home};
+    use serde::de::DeserializeOwned;
+
+    use super::{Anthropic, Config, ConfigError, Extension, Log, Store, Trusted};
 
     /// Reads a `config.toml` that holds `text`, or none at all.
-    fn read(name: &str, text: Option<&str>) -> Result<Config, ConfigError> {
+    fn read<T: DeserializeOwned + Default>(
+        name: &str,
+        text: Option<&str>,
+    ) -> Result<T, ConfigError> {
         let directory = std::env::temp_dir().join(format!("fi-config-{}-{name}", process::id()));
         fs::create_dir_all(&directory).unwrap();
         let path = directory.join("config.toml");
         if let Some(text) = text {
             fs::write(&path, text).unwrap();
         }
-        let config = Config::read(&path);
+        let config = super::read(&path);
         fs::remove_dir_all(&directory).unwrap();
         config
     }
@@ -182,14 +183,13 @@ mod tests {
             store: Store {
                 format: Format::Sqlite,
             },
-            nu: Nu { rtk: true },
             anthropic: Anthropic {
                 cache: CacheLifetime::OneHour,
             },
             log: Log { level: Level::Info },
         };
-        assert_eq!(read("none", None).unwrap(), defaults);
-        assert_eq!(read("empty", Some("")).unwrap(), defaults);
+        assert_eq!(read::<Config>("none", None).unwrap(), defaults);
+        assert_eq!(read::<Config>("empty", Some("")).unwrap(), defaults);
     }
 
     #[test]
@@ -201,8 +201,6 @@ mod tests {
             trust = ["/a/b", "~/src/c"]
             [store]
             format = "jsonl"
-            [nu]
-            rtk = false
             [anthropic]
             cache = "5m"
             [log]
@@ -214,12 +212,11 @@ mod tests {
             max_turns: 1.try_into().unwrap(),
             trust: vec![
                 Trusted("/a/b".into()),
-                Trusted(home().unwrap().join("src/c")),
+                Trusted(env::home_dir().unwrap().join("src/c")),
             ],
             store: Store {
                 format: Format::Jsonl,
             },
-            nu: Nu { rtk: false },
             anthropic: Anthropic {
                 cache: CacheLifetime::FiveMinutes,
             },
@@ -227,7 +224,15 @@ mod tests {
                 level: Level::Trace,
             },
         };
-        assert_eq!(read("full", Some(text)).unwrap(), expected);
+        assert_eq!(read::<Config>("full", Some(text)).unwrap(), expected);
+    }
+
+    #[test]
+    fn an_extension_is_on_unless_its_file_says_otherwise() {
+        let enabled = |name, text| read::<Extension>(name, text).map(|read| read.enabled);
+        assert!(enabled("on", None).unwrap());
+        assert!(!enabled("off", Some("enabled = false")).unwrap());
+        enabled("typo", Some("enable = false")).unwrap_err();
     }
 
     #[test]
@@ -243,7 +248,7 @@ mod tests {
             (r#"trust = ["~"]"#, "`~`"),
             (r#"trust = ["~other/a"]"#, "`~other/a`"),
         ] {
-            let error = read("wrong", Some(text)).unwrap_err();
+            let error = read::<Config>("wrong", Some(text)).unwrap_err();
             let outer = error.to_string();
             assert!(outer.ends_with("config.toml"), "{outer}");
             let cause = error.source().unwrap().to_string();
@@ -253,7 +258,7 @@ mod tests {
 
     #[test]
     fn a_file_that_cannot_be_read_is_an_error() {
-        let error = Config::read(&std::env::temp_dir()).unwrap_err();
+        let error = super::read::<Config>(&std::env::temp_dir()).unwrap_err();
         assert!(matches!(error, ConfigError::Read { .. }), "{error:?}");
     }
 }

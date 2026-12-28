@@ -384,11 +384,30 @@ Three consequences:
 
 - **`Provider` is a trait, no longer an enum.** A crate cannot list providers it does not know. The enum moves to `fi`, where the list is closed.
 - **Turns are stored in neutral form too.** Before, the neutral form was computed from `native` when needed, which requires the code of the provider that wrote it. The price is storing the text twice.
-- **Four crates do not use `fi-core` at all** (`fi-nu`, `fi-tools`, `fi-extension`, `fi-compaction`), so they work in a program that is not an agent.
+- **Three crates do not use `fi-core` at all** (`fi-nu`, `fi-tools`, `fi-compaction`), so they work in a program that is not an agent.
 
 No crate is published until someone outside fi wants one: publishing means keeping an API stable.
 
 **`fi-runtime`**, your suggestion, holds what the command line and the TUI would otherwise both need: prompt, tools, recall and compaction. `fi` keeps arguments, paths, provider choice and printing. Another program can embed a full session without fi's command line.
+
+## Hooks of an extension
+
+The first version of `fi-extension` exported rtk, and `fi-runtime` called it by name. You asked on 2026-12-28 for extensions that the runtime knows nothing about, as in pi.
+
+pi has more than 30 events. Handlers run in order, each sees the changes of the one before, and pi skips an event without a handler. fi has six hooks, chosen from what popular pi packages use (counts of 86, see [below](#pi-extensions)):
+
+| fi | pi | Packages |
+|---|---|---|
+| `system` | `before_agent_start` | 47 |
+| `tool_call` | `tool_call` | 28 |
+| `input`, `tool_result`, `end` | `input`, `tool_result`, `agent_end` | not counted |
+| `command` | none: extensions rewrite the whole bash command in `tool_call` | - |
+
+- **`command` is fi's own.** Rewriting a whole script is what broke rtk under Nushell. This hook gets one external command that the parser found.
+- **`system` runs once per session**, while pi's event runs before each prompt: a later change would lose the cache.
+- **Left out:** `session_start` (64 packages), since an extension is built when fi starts; `context` and `before_provider_request`, which rewrite earlier messages; the events of a stream, which are for drawing.
+
+**Verified** on 2026-12-28 with a subscription login and Sonnet 5.6, in a scratch project: fi read a PDF and quoted it, edited a file, followed the project's `AGENTS.md`, and rtk shortened `git status` and `git diff` through the `command` hook. The model asked for its two independent reads in one response. The three requests after the first read 9,277 tokens from the cache and 6 at full price.
 
 ## pi extensions
 
@@ -564,7 +583,7 @@ nextest accepts `--cargo-message-format short`, but documents it as an alias of 
 | rustc on mimalloc instead of musl's allocator | 3 min 17 s |
 | the same, without optimisation | 1 min 16 s |
 
-So pull requests run the last one (`just musl-check`): the job only checks that the binary is static and starts. `main` builds the optimised one. A cache was not added, because the repository already uses the 10 GB that GitHub gives.
+So pull requests run the last one (`just musl-check`): the job only checks that the binary is static and starts. `main` builds the optimised one. A cache was not added: at 2 to 4 minutes per build it would save little. The 10 GB that GitHub gives were full on 2026-12-28, but more than half of that was sets left by earlier dependencies, which GitHub removes first.
 
 ## Terminal UI
 

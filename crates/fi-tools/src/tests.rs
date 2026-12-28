@@ -1,5 +1,6 @@
 use std::{
     fs::{self, File, Permissions},
+    io,
     num::NonZeroUsize,
     os::unix::fs::{PermissionsExt as _, symlink},
     path::{Path, PathBuf},
@@ -8,7 +9,7 @@ use std::{
 
 use tempfile::TempDir;
 
-use crate::{Contents, Edit, EditError, ReadError, edit, read, write};
+use crate::{Contents, Edit, EditError, ReadError, WriteError, edit, read, write};
 
 fn file(directory: &TempDir, name: &str, content: impl AsRef<[u8]>) -> PathBuf {
     let path = directory.path().join(name);
@@ -110,13 +111,16 @@ fn read_says_what_to_do_instead() {
         ("pdf", "%PDF-", 20_000_000, "over the limit of 20 MB"),
     ] {
         let large = file(&directory, name, head);
-        File::options()
-            .write(true)
-            .open(&large)
-            .unwrap()
-            .set_len(size + 1)
-            .unwrap();
+        let resized = File::options().write(true).open(&large).unwrap();
+        resized.set_len(size + 1).unwrap();
         assert!(said(&large, None).ends_with(end), "{name}");
+        resized.set_len(size).unwrap();
+        // The text is one long line.
+        match read(&large, None, None) {
+            Ok(Contents::Media { .. }) => assert_ne!(name, "text"),
+            Err(ReadError::LongLine { .. }) => assert_eq!(name, "text"),
+            other => panic!("{name}: {}", other.is_ok()),
+        }
     }
 }
 
@@ -143,6 +147,9 @@ fn read_knows_images_and_pdfs_by_their_first_bytes() {
             ReadError::Range { .. }
         ));
     }
+    // A sound has the same first bytes as an image.
+    let sound = file(&directory, "sound", "RIFF1234WAVE");
+    assert_eq!(lines(&sound, None, None).1, "RIFF1234WAVE");
     let path = file(&directory, "a", "%PDF-");
     assert_eq!(
         read(&path, None, None).unwrap(),
@@ -196,6 +203,11 @@ fn edit_replaces_each_old_and_numbers_the_new_lines() {
     let (said, after) = edited("a\nb\nc\nd\n", &[("d\n", "D\n"), ("a\n", "A\nA2\n")]);
     assert_eq!(after, "A\nA2\nb\nc\nD\n");
     assert_eq!(said.unwrap(), "edited lines 1-2, 5-5");
+    // The lines are those of the new file, whatever the edits before added and removed.
+    let edits = [("a\nb\n", "x\n"), ("c", "y\ny"), ("e", "z")];
+    let (said, after) = edited("a\nb\nc\nd\ne\n", &edits);
+    assert_eq!(after, "x\ny\ny\nd\nz\n");
+    assert_eq!(said.unwrap(), "edited lines 1-1, 2-3, 5-5");
     // Edits that touch do not overlap.
     let (said, after) = edited("abcd\n", &[("ab", "1"), ("cd", "2")]);
     assert_eq!(after, "12\n");
@@ -228,6 +240,11 @@ fn a_wrong_edit_changes_nothing_and_says_why() {
         assert_eq!(said.unwrap_err(), expected);
         assert_eq!(after, text);
     }
+    let (said, _) = edited(&"x\n".repeat(10), &[("x", "z")]);
+    assert!(
+        said.unwrap_err()
+            .contains("lines 1, 2, 3, 4, 5, 6, 7, 8, 9 and 10:")
+    );
     let many = "x\n".repeat(12);
     let (said, after) = edited(&many, &[("x", "z")]);
     assert!(
@@ -249,6 +266,18 @@ fn a_missing_old_shows_the_closest_lines() {
     // Less than half of the lines are equal.
     let (said, _) = edited(text, &[("fn b() {\nnine();\nfour();", "")]);
     assert_eq!(said.unwrap_err(), "edit 1: `old` was not found");
+    // Half of the lines are equal, and they are shown up to 16 KiB.
+    for (length, shown) in [(16 * 1024 - 2, true), (16 * 1024 - 1, false)] {
+        let line = "a".repeat(length);
+        let (said, _) = edited(&format!("{line}\nb"), &[(&format!("{line}\nc"), "")]);
+        let lines = if shown {
+            format!(":\n{line}\nb")
+        } else {
+            String::new()
+        };
+        let expected = format!("edit 1: `old` was not found. The closest lines are 1-2{lines}");
+        assert!(said.unwrap_err() == expected, "{length}");
+    }
 }
 
 #[test]
@@ -256,6 +285,14 @@ fn edit_takes_newlines_for_those_of_a_crlf_file() {
     let (said, after) = edited("a\r\nb\r\nc\r\n", &[("a\nb\n", "1\n2\n")]);
     assert_eq!(after, "1\r\n2\r\nc\r\n");
     assert_eq!(said.unwrap(), "edited lines 1-2");
+    // Also when `old` is one line, which is found as it is.
+    let (_, after) = edited("a\r\nb\r\n", &[("a", "1\n2")]);
+    assert_eq!(after, "1\r\n2\r\nb\r\n");
+    // Lines found with their own line ends keep them.
+    let (_, after) = edited("a\nb\r\n", &[("a\nb", "1\n2")]);
+    assert_eq!(after, "1\n2\r\n");
+    let (_, after) = edited("a\nb\n", &[("a", "1\n2")]);
+    assert_eq!(after, "1\n2\nb\n");
 }
 
 #[test]
@@ -268,6 +305,13 @@ fn write_creates_the_directories_and_counts_the_lines() {
     let plain = file(&directory, "plain", "");
     let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode();
     assert_eq!(mode(&path), mode(&plain));
+
+    // Below a file.
+    let error = write(&plain.join("a"), "").unwrap_err();
+    let WriteError::Io { ref source, .. } = error else {
+        panic!("{error:?}");
+    };
+    assert_eq!(source.kind(), io::ErrorKind::NotADirectory);
 }
 
 #[test]

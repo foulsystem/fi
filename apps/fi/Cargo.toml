@@ -12,6 +12,7 @@ publish.workspace = true
 clap.workspace = true
 fi-anthropic.workspace = true
 fi-core.workspace = true
+fi-extension.workspace = true
 fi-runtime.workspace = true
 fi-store.workspace = true
 metrics-util.workspace = true

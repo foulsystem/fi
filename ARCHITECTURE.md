@@ -15,10 +15,10 @@ One binary, no required runtime dependency, built from a workspace of small crat
 | `fi-store` | sessions and entries, in SQLite or JSONL | `fi-core` | `rusqlite` |
 | `fi-nu` | the embedded Nushell engine: run, cancel, NUON | nothing | `nu-*` |
 | `fi-tools` | `read`, `edit`, `write`, and which lines of a file the model has seen | nothing | `similar`, `tempfile`, `base64` |
-| `fi-extension` | fi's own optional additions, one module each; the first is `rtk` | nothing | `tokio` (`process`) |
+| `fi-extension` | the [hooks](#extensions) of an extension, and fi's own extensions, one module each; the first is `rtk` | `fi-core` | `tokio` (`process`) |
 | `fi-compaction` | the compacted view, one module per algorithm | nothing | none |
 | `fi-runtime` | a working session: system prompt, built-in tools, `recall`, when to compact | all above except `fi-anthropic` | none of its own |
-| `fi` | the binary: arguments, paths, choice of provider, printing | `fi-core`, `fi-store`, `fi-runtime`, `fi-anthropic` | `clap` |
+| `fi` | the binary: arguments, paths, choice of provider, printing | `fi-core`, `fi-store`, `fi-extension`, `fi-runtime`, `fi-anthropic` | `clap` |
 
 Later: `fi-mcp` (MCP servers), `fi-acp` (editors, through the Agent Client Protocol), `fi-pi` (pi session files), `fi-piext` (pi extensions) and `fi-tui`.
 
@@ -41,7 +41,7 @@ Rules:
 - Every crate may emit `tracing` and `metrics`. Only `fi` decides where they go.
 - `deny.toml` allows `anthropic` only under `fi-anthropic`, `nu-command` only under `fi-nu`, `rmcp` only under `fi-mcp`, and `agent-client-protocol` only under `fi-acp`.
 - A new crate needs a use on its own, or a heavy dependency to contain. Otherwise it is a module.
-- `fi-extension` takes what fi works without and a setting turns off. `fi-runtime` calls each one where it acts. There is no common trait until two of them act at the same place. Extensions written by others are for `fi-piext` and `fi-mcp`.
+- `fi-extension` takes what fi works without and a setting turns off. `fi-runtime` calls the hooks and names no extension; only `fi` knows which ones there are. Extensions written by others are for `fi-piext` and `fi-mcp`.
 
 Dependencies:
 
@@ -154,9 +154,6 @@ idle_limit = 100000          # tokens, once the cache has expired
 [store]
 format = "sqlite"            # or "jsonl", for new sessions
 
-[nu]
-rtk = true                   # filter command output, when rtk is installed
-
 [read]
 skip_shown = true            # leave out the lines the model has already seen
 
@@ -167,7 +164,7 @@ cache = "1h"                 # or "5m", cheaper for short sessions
 level = "info"
 ```
 
-An unknown key is an error that names it, so a typo cannot pass silently. A key exists from the step that uses it: until then it is unknown too. MCP servers have their own file, [`mcp.toml`](#mcp).
+An unknown key is an error that names it, so a typo cannot pass silently. A key exists from the step that uses it: until then it is unknown too. MCP servers have their own file, [`mcp.toml`](#mcp), and so does each extension: `extensions/<name>.toml`, where `enabled = false` turns it off.
 
 **Trust.** From any project, fi takes only text that is added to the prompt: `AGENTS.md` or `CLAUDE.md`, and skills. `.fi/SYSTEM.md` replaces the prompt, so it is read only under a directory listed in `trust`, such as `"~/src/github.com/spnngl"`. An entry is absolute or starts with `~/`, and covers everything below it. Both sides are compared as real paths, so a link cannot get around the list.
 
@@ -185,7 +182,7 @@ Built once, when a session starts, then [stored](#append-only):
 
 | Path | Holds |
 |---|---|
-| `~/.config/fi/` | `config.toml`, `mcp.toml`, `SYSTEM.md`, `AGENTS.md` |
+| `~/.config/fi/` | `config.toml`, `mcp.toml`, `SYSTEM.md`, `AGENTS.md`, and `extensions/<name>.toml` |
 | `~/.local/share/fi/` | `fi.db`, `auth.json`, MCP tokens |
 | `~/.local/share/fi/sessions/<id>/` | `lock`, one file per tool call with its full output, and `session.jsonl` in that format |
 | `~/.local/state/fi/log/` | logs |
@@ -552,7 +549,7 @@ rtk expects bash, so fi never gives it a whole script. Nushell's parser finds th
 - **Left alone:** Nushell's own commands (`ls`, `find`), pipelines, `let x = (…)`, `| complete` and code inside blocks. Their output is data for the script, and a filter would change it.
 - **Accepted:** only an answer of `rtk rewrite -- "<command>"` that is exactly `rtk` followed by the same command. Anything else, an error, or no answer within 2 s runs the original.
 
-`fi-nu` says where these commands are; `fi-extension` asks rtk and changes the source; `fi-runtime` joins them. The entry keeps the command as the model wrote it. rtk stores the full output of what it cuts and prints the `rtk recall <hash>` that reads it.
+`fi-nu` says where these commands are, `fi-runtime` gives each one to the `command` [hook](#extensions), and rtk's extension only fills in that hook. A changed command always runs as an external one: `fi-runtime` puts `^` in front of it. The entry keeps the command as the model wrote it. rtk stores the full output of what it cuts and prints the `rtk recall <hash>` that reads it.
 
 #### NUON
 
@@ -671,6 +668,25 @@ fi export 42 > out.jsonl    opens with `pi --session out.jsonl`
 
 - **Import:** each pi assistant message is stored with the provider id `pi`, so the replay rule already covers it. Images become a text placeholder.
 - **Export:** written from `parts`. Reasoning is left out, because its signature is bound to fi's prompt and tools.
+
+## Extensions
+
+An extension is a struct of optional functions. fi skips those that are `None`:
+
+| Hook | Gets | Returns |
+|---|---|---|
+| `system` | the system prompt of a new session | the prompt to store |
+| `input` | the user's message | the message to store |
+| `tool_call` | a call, before it runs | the call to run, or why it is refused, which the model reads |
+| `command` | one external command of a Nushell script | the command to run |
+| `tool_result` | the call and its output | the output to store |
+| `end` | the outcome of a prompt, or nothing when it failed | nothing |
+
+- Extensions run in the order of the list, and each gets what the one before returned. The first refusal stops the others.
+- Hooks are async closures, not plain function pointers, because an extension has its own state: rtk needs a directory and an environment.
+- `tool_call` and `tool_result` wrap the tools of the session, whatever their source. A cancel does not wait for a hook. The entry keeps the call as the model wrote it.
+- No hook can change an entry already stored, so none can break [append-only](#append-only).
+- A new hook is added when something needs it.
 
 ## pi extensions
 

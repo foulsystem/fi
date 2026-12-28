@@ -14,20 +14,22 @@ fn a_prompt_uses_the_xdg_directories_and_an_error_says_its_cause() {
     drop(fs::remove_dir_all(&scratch));
     let settings = scratch.join("config/fi/config.toml");
     fs::create_dir_all(settings.parent().unwrap()).unwrap();
-    // The API of this test refuses the one request it gets, so it is not sent again.
+    // The API of this test is busy, then refuses the request, so it is sent twice.
     let api = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", api.local_addr().unwrap());
     thread::spawn(move || {
-        let (mut stream, _) = api.accept().unwrap();
-        stream.read_exact(&mut [0]).unwrap();
-        stream
-            .write_all(
-                b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+        for status in ["503 Service Unavailable", "400 Bad Request"] {
+            let (mut stream, _) = api.accept().unwrap();
+            stream.read_exact(&mut [0]).unwrap();
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
             )
             .unwrap();
-        stream.shutdown(Shutdown::Write).unwrap();
-        // Closing with the request unread would reset the connection.
-        io::copy(&mut stream, &mut io::sink()).unwrap();
+            stream.shutdown(Shutdown::Write).unwrap();
+            // Closing with the request unread would reset the connection.
+            io::copy(&mut stream, &mut io::sink()).unwrap();
+        }
     });
     // Returns the exit code and stderr.
     let ask = || {
@@ -64,6 +66,7 @@ fn a_prompt_uses_the_xdg_directories_and_an_error_says_its_cause() {
     let (code, said) = ask();
     assert_eq!(code, Some(1_i32), "{said}");
     assert!(said.starts_with("session 1, API key\n"), "{said}");
+    assert!(said.contains("; trying again in "), "{said}");
     assert!(said.contains("400"), "{said}");
     assert!(scratch.join("data/fi/sessions/1/session.jsonl").is_file());
     assert_eq!(

@@ -2,7 +2,13 @@ use std::{env, fs, process};
 
 use proptest::prelude::*;
 
-use crate::output::limited;
+use crate::{output::limited, toolbox::put};
+
+/// Code around external commands. It does not end with `^`, which would belong to the command after
+/// it.
+const OUTSIDE: &str = "((.|\n){0,6}[^^])?";
+/// A command, never empty.
+const COMMAND: &str = "(.|\n){1,6}";
 
 /// Any bytes, and any text, of up to 40 KiB.
 fn saved() -> impl Strategy<Value = Vec<u8>> {
@@ -15,6 +21,30 @@ fn saved() -> impl Strategy<Value = Vec<u8>> {
 }
 
 proptest! {
+    #[test]
+    fn only_the_changed_commands_change(
+        pieces in prop::collection::vec((OUTSIDE, any::<bool>(), COMMAND, COMMAND), 0..6),
+        tail in OUTSIDE,
+    ) {
+        let (mut source, mut expected) = (String::new(), String::new());
+        let mut changes = Vec::new();
+        for (outside, caret, command, new) in pieces {
+            source.push_str(&outside);
+            if caret {
+                source.push('^');
+            }
+            let start = source.len();
+            source.push_str(&command);
+            expected = expected + &outside + "^" + &new;
+            changes.push((start..source.len(), new));
+        }
+        source.push_str(&tail);
+        for (range, new) in changes.into_iter().rev() {
+            put(&mut source, &range, &new);
+        }
+        prop_assert_eq!(source, expected + &tail);
+    }
+
     #[test]
     fn the_output_limit_keeps_both_ends(bytes in saved()) {
         let path = env::temp_dir().join(format!("fi-properties-{}", process::id()));
