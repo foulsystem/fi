@@ -1,7 +1,9 @@
 name: ci
 
 # The required check of every pull request and push to main. rust-ci.yml of foulsystem/.github runs `just check`,
-# `just cov`, whose report goes to code coverage, `just msrv` and `just musl` on Linux; the macos job runs the tests on macOS, where process groups and signals differ. The ruleset names `required`.
+# `just cov`, whose report goes to code coverage, `just msrv` and `just musl` on Linux; the macos job runs the tests on
+# macOS, where process groups and signals differ. A pull request runs only what its change can break: nothing of these
+# for documentation. The ruleset names `required`.
 on:
   push:
     branches:
@@ -15,15 +17,46 @@ concurrency:
 permissions: {}
 
 jobs:
+  # What the change can break.
+  changes:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      check: ${{ steps.changes.outputs.check }}
+      rust: ${{ steps.changes.outputs.rust }}
+    steps:
+      - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The merge commit and its parents.
+          fetch-depth: 2
+      - id: changes
+        # Named, so that it sets `pipefail`: the default shell would pass over a failure of the script.
+        shell: bash
+        run: .github/changes-rust.sh | tee -a "$GITHUB_OUTPUT"
+
   rust-ci:
+    needs: changes
     permissions:
       # A called workflow's job asks for its permissions whether it runs or not.
       code-quality: write
       contents: read
     uses: foulsystem/.github/.github/workflows/rust-ci.yml@main
     with:
+      # Empty, each skips its job.
+      check-recipe: ${{ needs.changes.outputs.check != 'false' && 'ci' || '' }}
+      coverage-recipe: ${{ needs.changes.outputs.rust != 'false' && 'cov' || '' }}
+      msrv-recipe: ${{ needs.changes.outputs.rust != 'false' && 'msrv' || '' }}
+      musl-recipe: ${{ needs.changes.outputs.rust != 'false' && 'musl' || '' }}
       # One line: the shared Renovate preset bumps the `tool@version` pins.
-      check-recipe: ci
       tools: cargo-deny@0.22.3,cargo-vet@0.10.3
       coverage-tools: cargo-llvm-cov@0.9.4
       # Set, it blocks the egress of these jobs but to rust-ci.yml's own endpoints and these: Alpine's packages for the
@@ -31,6 +64,8 @@ jobs:
       allowed-endpoints: cdn.alpinelinux.org:443 crates.io:443 raw.githubusercontent.com:443
 
   macos:
+    needs: changes
+    if: needs.changes.outputs.rust != 'false'
     runs-on: macos-26
     timeout-minutes: 30
     permissions:
@@ -50,10 +85,10 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: just test
 
-  # `always()`: a skipped required check counts as passed.
+  # `always()`: a skipped required check counts as passed. `macos` may be skipped only when `changes` found no Rust.
   required:
     if: always()
-    needs: [rust-ci, macos]
+    needs: [changes, rust-ci, macos]
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions: {}
@@ -66,5 +101,7 @@ jobs:
         env:
           NEEDS: ${{ toJSON(needs) }}
         run: |
-          failed=$(jq -r 'to_entries[] | select(.value.result != "success") | "::error::\(.key): \(.value.result)"' <<< "$NEEDS")
+          failed=$(jq -r '(.changes.outputs.rust == "false") as $no_rust | to_entries[]
+            | select(.value.result != "success" and ($no_rust and .key == "macos" and .value.result == "skipped" | not))
+            | "::error::\(.key): \(.value.result)"' <<< "$NEEDS")
           [ -z "$failed" ] || { echo "$failed"; exit 1; }

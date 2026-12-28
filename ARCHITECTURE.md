@@ -106,6 +106,8 @@ CI calls the reusable workflows of `foulsystem/.github`, as foulwaf does, and fo
 
 macOS needs its own test job because process groups and signals differ there, and `rust-ci.yml` runs only on Linux.
 
+A pull request that changes only documentation builds and tests nothing: `.github/changes-rust.sh` reads the changed paths, and `ci.yml` and `careful.yml` skip their jobs. Everything under `apps/` and `crates/` counts as code, since fi compiles its prompt and its guide, which are Markdown.
+
 ### Slow checks
 
 Ported from foulwaf. They need tools that `just check` does not, so CI runs them.
