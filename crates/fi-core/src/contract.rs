@@ -151,6 +151,13 @@ pub enum Event {
     },
     /// A response ended.
     Usage(Usage),
+    /// A compaction was stored.
+    Compacted {
+        /// The size of the context it replaces.
+        tokens: u64,
+        /// The size of what replaces it.
+        bytes: usize,
+    },
     /// The provider says the start of the request changed, so the cache was lost.
     CacheMiss {
         /// What changed, in the provider's words.

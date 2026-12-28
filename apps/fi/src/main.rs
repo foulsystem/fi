@@ -13,9 +13,11 @@ use std::{
 use clap::{CommandFactory as _, Parser, Subcommand, error::ErrorKind};
 use fi::log::{self, Level, Log, LogError};
 use fi_anthropic::{Anthropic, AnthropicError, Login, LoginError, Method};
-use fi_core::{Event, Journal as _, Limits, LoopError, Outcome};
+use fi_core::{Event, Journal as _, LoopError, Outcome};
 use fi_extension::{Extensions, rtk};
-use fi_runtime::{Extended, NewSession, NuError, ResumeError, StartError, Toolbox, Untrusted};
+use fi_runtime::{
+    Extended, Limits, NewSession, NuError, ResumeError, StartError, Toolbox, Untrusted,
+};
 use fi_store::{Session, Store, StoreError};
 use mimalloc::MiMalloc;
 use tokio::sync::{mpsc, watch};
@@ -29,8 +31,6 @@ use crate::{
 #[global_allocator]
 static ALLOCATOR: MiMalloc = MiMalloc;
 
-/// The context size that stops the loop: none, since nothing compacts yet.
-const CONTEXT: u64 = u64::MAX;
 /// The exit code of a prompt stopped by a limit or a refusal.
 const STOPPED: u8 = 3;
 /// The exit code of a cancelled prompt.
@@ -109,6 +109,8 @@ enum FiError {
     Log(#[from] LogError),
     #[error("cannot read the working directory")]
     Cwd(#[source] io::Error),
+    #[error("cannot find the program of fi")]
+    Exe(#[source] io::Error),
     #[error("no credential: run fi login, or set ANTHROPIC_API_KEY")]
     NoCredential,
     #[error(transparent)]
@@ -282,7 +284,8 @@ async fn ask(target: Target) -> Result<Outcome, FiError> {
     }
     let shared = Arc::clone(&extensions);
     let skip_shown = config.read.skip_shown;
-    let toolbox = Toolbox::new(session.directory(), &cwd, env, shared, resumed, skip_shown)?;
+    let fi = env::current_exe().map_err(FiError::Exe)?;
+    let toolbox = Toolbox::new(&session, &fi, &cwd, env, shared, resumed, skip_shown)?;
     // Last of what can fail before the loop, since it is the first to write in the session.
     if resumed {
         let effort = prompt.is_some().then_some(config.effort);
@@ -294,8 +297,13 @@ async fn ask(target: Target) -> Result<Outcome, FiError> {
         tools: &toolbox,
         extensions: &extensions,
     };
-    let turns: u32 = config.max_turns.get();
-    let outcome = run_loop(&provider, &tools, &mut session, prompt, turns).await;
+    let limits = Limits {
+        turns: config.max_turns.get(),
+        limit: config.compaction.limit.0,
+        idle_limit: config.compaction.idle_limit.0,
+        cache_lifetime: config.anthropic.cache.duration(),
+    };
+    let outcome = run_loop(&provider, &tools, &mut session, prompt, limits).await;
     if let Some(log) = log {
         log.write_metrics();
     }
@@ -308,25 +316,15 @@ async fn run_loop(
     tools: &Extended<'_, Toolbox>,
     session: &mut Session,
     prompt: Option<String>,
-    turns: u32,
+    limits: Limits,
 ) -> Result<Outcome, FiError> {
     let (cancel, cancelled) = watch::channel(false);
     tokio::spawn(interrupt(cancel));
     let (events, mut shown) = mpsc::unbounded_channel::<Event>();
-    let mut limits = Limits {
-        turns,
-        context: CONTEXT,
-    };
     let mut screen = Screen::default();
     let answer = async {
         let outcome = fi_runtime::prompt(
-            provider,
-            tools,
-            session,
-            prompt,
-            &mut limits,
-            &events,
-            &cancelled,
+            provider, tools, session, prompt, limits, &events, &cancelled,
         )
         .await;
         // Ends the display.

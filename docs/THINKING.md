@@ -213,7 +213,33 @@ Limits of that study: one session, mostly one local model (Qwen3.8-27B), written
 
 It shares an idea with pi-vcc, not code or format, and it is not published until something else uses it.
 
-**Expected size.** In 12 of your large pi sessions, user and assistant text is 1% to 15% of the conversation (median about 7%), tool output most of the rest. A 200k-token session should give a view of roughly 25k tokens. This is an estimate; step 8 measures it.
+**Size.** `view` over your 496 pi sessions, each taken whole, with the limit of 160 KiB:
+
+| | |
+|---|---|
+| Median | 36 KiB |
+| 90% are below | 144 KiB |
+| Leave something out | 46 sessions |
+| Lose messages of the user | 3 sessions |
+| Slowest | 3.4 ms |
+
+An estimate before that gave 44 sessions that lose messages of the user, when room was given from the newest entry back whatever its kind. That is why what the user said gets room first.
+
+**PENpi-bench.** [It](https://github.com/penfieldlabs/PENpi-bench) (read at `75029d9`) asks for exact facts after the context was cut, 20 sessions for each agent. PENpi drops old messages without a summary and lets the model search them; pi summarises:
+
+| | Facts recalled | Cost |
+|---|---|---|
+| PENpi, search | 159 of 160 | $4.54 |
+| pi, summary | 45 of 160 | $4.18 |
+
+- **What fi takes from it.** Keep what the user said, make everything else searchable, and say so in the header. PENpi's one miss came from a search that showed the 10 newest of 11 matches, so `recall` has no such cap.
+- **Its limits.** Made-up facts, one model (DeepSeek V4.1 Flash), a window lowered to 200k tokens, and written by the authors of PENpi. Both agents did about as well on its small coding tasks. In another of its studies, pi with its full window of 1M recalled everything, at 57% more cost.
+
+**Live checks**, on 2026-12-28 with a subscription:
+
+- With `limit = 20000`, a session that reads eight files was compacted after the sixth, from 23,547 tokens to 7 KiB. The model used `recall` unasked for the codes it had read before, got all eight right, and followed an instruction given at the start.
+- With a cache of 5 minutes and `idle_limit = 20000`, a prompt sent at once compacted nothing, and one sent after 310 s did.
+- `recall` first showed the results of six `read` calls without their files, and the model had to go by position. Each result is now under its call.
 
 **Lost either way:** reasoning. A decision that Claude made only in its thinking does not survive.
 
@@ -577,6 +603,28 @@ Checked on 2026-12-28 against Anthropic's documentation and SDK 0.5.0.
 **Calls in the same response cannot disturb each other**, because fi runs them in order. Running them in parallel would need a copy of the shell for each, and a rule for merging their changes.
 
 **Subagents** are not planned yet. They would need no process: a subagent is a second session with its own `Nu` and journal, which `fi-acp` needs anyway to run several sessions at once. Nushell's engine is already cheap to clone. Decide at the pause, once real use shows what they would save.
+
+### Ideas for after the pause
+
+Notes of 2026-12-28. Nothing here is decided, and the build order does not change.
+
+| Use | Splits well? | What it needs |
+|---|---|---|
+| Debug a network from metrics, traces, logs and profiles | best: each source is read apart, nothing is written | read-only children that return findings |
+| Build fi faster | in part: steps 10 to 14 are mostly one crate each, but share `apps/fi`, `Cargo.lock` and the documents | a worktree for each child, a commit as result, `just check` |
+| Watch a Kubernetes cluster | not needed: a schedule or an alert starts one agent | read-only rights, changes as pull requests |
+
+- **Children.** One tool starts a session. The whole tree shares its limits: depth, agents at once, tokens. A child returns findings, with their source, query and time range so that the parent can check them, or a commit in its own worktree. Read-only children come first, since there is nothing to merge.
+- **Task tree.** A table: parent, starting commit, result, outcome of the check. Git holds the content and already is a Merkle tree, so no library.
+- **Test.** The same real incidents and tasks with one session and with children, compared on success, cost and time.
+
+**[ractor](https://github.com/slawlor/ractor)** (read at `b7098b7`) supervises actors in memory. fi's state is on disk and a session resumes in a new process, so `tokio` is enough to start, watch and cancel children. Its README says that `ractor_cluster` "shouldn't be considered production ready". Reconsider it if agents have to send each other messages while they work.
+
+**[kagent](https://github.com/kagent-dev/kagent)** (read at v1.1.0), three ways, from the least work:
+
+1. Its own agents, without fi: schedules, Kubernetes tools, and approval for each tool. Enough for a daily check of a cluster.
+2. A local fi uses the cluster through `fi-mcp`, since kagent serves its agents over MCP.
+3. fi as an image in the cluster, in a crate `fi-a2a`: A2A over gRPC, state in `/data`, the rest lost between turns. fi does not ask before it acts, so the rights of its service account are the only limit. It needs an API key, not a personal subscription.
 
 ## Observability
 

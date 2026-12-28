@@ -72,7 +72,11 @@ fn told(mut shown: UnboundedReceiver<Event>) -> (Vec<String>, Vec<u64>) {
         match event {
             Event::Text(text) => texts.push(text),
             Event::Retry { wait, .. } => waits.push(wait.as_secs()),
-            Event::Call(_) | Event::Ran { .. } | Event::Usage(_) | Event::CacheMiss { .. } => {}
+            Event::Call(_)
+            | Event::Ran { .. }
+            | Event::Usage(_)
+            | Event::CacheMiss { .. }
+            | Event::Compacted { .. } => {}
         }
     }
     (texts, waits)

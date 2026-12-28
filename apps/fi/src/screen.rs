@@ -40,6 +40,11 @@ impl Screen {
                 total.cache_read = total.cache_read.saturating_add(usage.cache_read);
                 total.cache_write = total.cache_write.saturating_add(usage.cache_write);
             }
+            Event::Compacted { tokens, bytes } => {
+                self.end_line()?;
+                let kib = bytes.div_ceil(1024);
+                eprintln!("compacted {tokens} tokens into {kib} KiB");
+            }
             Event::CacheMiss { reason, tokens } => {
                 self.end_line()?;
                 eprintln!("cache lost: {reason}, about {tokens} tokens");

@@ -22,7 +22,7 @@ impl Shell {
         fs::create_dir_all(&dir).unwrap();
         let dir = dir.canonicalize().unwrap();
         let set = ["PATH", "HOME"].map(|name| (name.to_owned(), env::var(name).unwrap()));
-        let nu = Nu::new(&dir, set).unwrap();
+        let nu = Nu::new(&dir, set, "").unwrap();
         Self { nu, dir }
     }
 
@@ -482,5 +482,21 @@ mod properties {
                 end = range.end;
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn the_startup_script_defines_commands_and_its_errors_are_those_of_new() {
+    let mut shell = Shell::new("startup");
+    let startup = "def twice [n: int] { $n * 2 }\n$env.STARTED = 'yes'";
+    shell.nu = Nu::new(&shell.dir, [], startup).unwrap();
+    for _ in 0..2_u8 {
+        let (ended, output) = shell
+            .stopped_after("$'(twice 21) ($env.STARTED)'", Duration::from_secs(60))
+            .await;
+        assert_eq!((ended, output.as_str()), (Ended::Done, "42 yes\n"));
+    }
+    for wrong in ["def", "error make {msg: 'no'}"] {
+        assert!(Nu::new(&shell.dir, [], wrong).is_err(), "{wrong}");
     }
 }

@@ -1,5 +1,6 @@
 //! A session: how it starts or is resumed, and how a prompt is answered.
 
+mod compact;
 mod extended;
 mod input;
 mod output;
@@ -11,13 +12,14 @@ mod toolbox;
 use std::path::{Path, PathBuf};
 
 use fi_core::{
-    Cancel, Content, Effort, Entry, Events, Journal, Limits, LoopError, Outcome, Part, Preamble,
-    Provider, ToolResult, ToolSpec,
+    Cancel, Content, Effort, Entry, Events, Journal, LoopError, Outcome, Part, Preamble, Provider,
+    ToolResult, ToolSpec,
 };
 use fi_extension::Extensions;
-use fi_store::{Format, Session, Store, StoreError};
+use fi_store::{Format, Record, Session, Store, StoreError};
 use tracing::{Instrument as _, field, info_span};
 
+pub use compact::Limits;
 pub use extended::Extended;
 pub use fi_nu::NuError;
 pub use system::{SystemError, Untrusted};
@@ -94,15 +96,18 @@ pub fn resume(
     effort: Option<Effort>,
 ) -> Result<(), ResumeError> {
     // Read before the branch, so that a refusal leaves the head where it is.
-    let last: Option<Entry> = match from {
-        Some(entry) => Some(session.entry(entry)?),
-        // An effort is stored before its prompt, and fi may have ended between the two.
-        None => session
-            .context()?
-            .into_iter()
-            .rfind(|entry| !matches!(*entry, Entry::Effort(_))),
-    };
-    let unanswered: Vec<ToolResult> = if let Some(Entry::Assistant { ref parts, .. }) = last {
+    let path: Vec<Record> = session.history(from)?;
+    let mut back = path.iter().rev().map(|record| &record.entry);
+    // An effort is stored before its prompt, and fi may have ended between the two.
+    let mut last: Option<&Entry> =
+        back.find(|entry| from.is_some() || !matches!(**entry, Entry::Effort(_)));
+    // fi may have ended between a compaction and the response to it: what came before decides.
+    if matches!(last, Some(&Entry::Compaction(_))) {
+        last = back.find(|entry| !matches!(**entry, Entry::Effort(_) | Entry::Compaction(_)));
+    }
+    let unanswered: Vec<ToolResult> = if let Some(last) = last
+        && let Entry::Assistant { ref parts, .. } = *last
+    {
         parts.iter().filter_map(interrupted).collect()
     } else {
         Vec::new()
@@ -146,7 +151,8 @@ fn interrupted(part: &Part) -> Option<ToolResult> {
 }
 
 /// Appends the user's message, if there is one, with the notes of the files that changed since the
-/// model saw them, and runs the loop.
+/// model saw them, and runs the loop. The session is compacted before that if its context passed
+/// a limit of `limits`, and each time the loop finds it full.
 ///
 /// # Errors
 ///
@@ -156,12 +162,14 @@ pub async fn prompt<P: Provider>(
     tools: &Extended<'_, Toolbox>,
     session: &mut Session,
     text: Option<String>,
-    limits: &mut Limits,
+    limits: Limits,
     events: &Events,
     cancel: &Cancel,
 ) -> Result<Outcome, LoopError<P::Error, StoreError>> {
     let span = info_span!("prompt", session = session.id(), outcome = field::Empty);
     let answer = async {
+        // Before the message, which is then no part of the view.
+        compact::when_passed(session, tools.tools, limits, events).map_err(LoopError::Journal)?;
         if let Some(text) = text {
             let text = tokio::select! {
                 biased;
@@ -185,7 +193,20 @@ pub async fn prompt<P: Provider>(
             system: &system,
             tools: &specs,
         };
-        fi_core::run(provider, tools, session, preamble, limits, events, cancel).await
+        let mut left = fi_core::Limits {
+            turns: limits.turns,
+            context: limits.limit,
+        };
+        loop {
+            let outcome = fi_core::run(
+                provider, tools, session, preamble, &mut left, events, cancel,
+            )
+            .await?;
+            if outcome != Outcome::ContextFull {
+                return Ok(outcome);
+            }
+            compact::now(session, tools.tools, limits.limit, events).map_err(LoopError::Journal)?;
+        }
     };
     let ended = answer.instrument(span.clone()).await;
     match ended {
@@ -205,10 +226,11 @@ mod tests {
         path::{Path, PathBuf},
         process,
         sync::Arc,
+        time::Duration,
     };
 
     use fi_core::{
-        Call, CallId, Content, Effort, Entry, Events, Journal, Limits, Origin, Outcome, Part,
+        Call, CallId, Compaction, Content, Effort, Entry, Events, Journal, Origin, Outcome, Part,
         Provider, ProviderId, Request, Stop, ToolResult, Turn, Usage,
     };
     use fi_extension::{Extension, Extensions, hook};
@@ -216,7 +238,15 @@ mod tests {
     use serde_json::value::RawValue;
     use tokio::sync::{mpsc, watch};
 
-    use super::{Extended, NewSession, ResumeError, Toolbox, prompt, resume, start};
+    use super::{Extended, Limits, NewSession, ResumeError, Toolbox, prompt, resume, start};
+
+    /// Nine turns, and nothing compacted.
+    const LIMITS: Limits = Limits {
+        turns: 9,
+        limit: u64::MAX,
+        idle_limit: u64::MAX,
+        cache_lifetime: Duration::ZERO,
+    };
 
     /// Answers once, without a call.
     struct Hello;
@@ -246,9 +276,18 @@ mod tests {
         }
     }
 
-    /// The tools of a session in `dir`. No test here makes a call.
-    fn toolbox(dir: &Path) -> Toolbox {
-        Toolbox::new(dir, dir, [], Arc::default(), false, true).unwrap()
+    /// The tools of `session`. No test here makes a call.
+    fn toolbox(session: &Session, dir: &Path) -> Toolbox {
+        Toolbox::new(
+            session,
+            Path::new("fi"),
+            dir,
+            [],
+            Arc::default(),
+            false,
+            true,
+        )
+        .unwrap()
     }
 
     #[tokio::test]
@@ -277,19 +316,15 @@ mod tests {
         let (mut session, _) = start(store, new, &extensions).await.unwrap();
         let (events, _shown) = mpsc::unbounded_channel();
         let (_cancel, cancelled) = watch::channel(false);
-        let mut limits = Limits {
-            turns: 9,
-            context: u64::MAX,
-        };
         let outcome = prompt(
             &Hello,
             &Extended {
-                tools: &toolbox(&dir),
+                tools: &toolbox(&session, &dir),
                 extensions: &extensions,
             },
             &mut session,
             Some("hi".to_owned()),
-            &mut limits,
+            LIMITS,
             &events,
             &cancelled,
         )
@@ -393,6 +428,34 @@ mod tests {
     }
 
     #[test]
+    fn a_compaction_leaves_what_waited_before_it_waiting() {
+        let compaction = || Entry::Compaction(Compaction::View("view".to_owned()));
+        for (name, before, waits) in [
+            ("compacted-user", user(), true),
+            ("compacted-results", Entry::Results(Vec::new()), true),
+            ("compacted-answer", assistant(&[]), false),
+        ] {
+            // Ended before the effort that follows a compaction, and after it.
+            let (mut session, dir) = empty(name);
+            append(&mut session, &[before, compaction()]);
+            for effort in [None, Some(Entry::Effort(Effort::High))] {
+                append(&mut session, effort.as_slice());
+                let stored = context(&session);
+                // From the head, and from the compaction, which is entry 2.
+                for from in [None, Some(2)] {
+                    let resumed = resume(&mut session, from, None);
+                    assert_eq!(resumed.is_ok(), waits, "{name} {from:?}");
+                    assert!(matches!(resumed, Ok(()) | Err(ResumeError::Nothing)));
+                }
+                if !waits {
+                    assert_eq!(context(&session), stored);
+                }
+            }
+            fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
     fn calls_without_a_result_get_one_before_the_new_effort() {
         for (name, effort, after) in [
             ("cut", None, None),
@@ -485,12 +548,8 @@ mod tests {
         }]);
         let (events, _shown) = mpsc::unbounded_channel();
         let (_cancel, cancelled) = watch::channel(false);
-        let mut limits = Limits {
-            turns: 9,
-            context: u64::MAX,
-        };
         let tools = Extended {
-            tools: &toolbox(&dir),
+            tools: &toolbox(&session, &dir),
             extensions: &extensions,
         };
         let outcome = prompt(
@@ -498,7 +557,7 @@ mod tests {
             &tools,
             &mut session,
             None,
-            &mut limits,
+            LIMITS,
             &events,
             &cancelled,
         )

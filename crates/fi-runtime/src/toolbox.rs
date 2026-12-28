@@ -17,6 +17,7 @@ use std::{
 use fi_core::{Call, Cancel, Content, Entry, Part, ToolOutput, ToolSpec, Tools};
 use fi_extension::Extensions;
 use fi_nu::{Ended, Nu, NuError};
+use fi_store::Session;
 use fi_tools::{Contents, EditError, Looks, ReadError, Shown, WriteError};
 use serde_json::{Value, json, value::to_raw_value};
 use tokio::{sync::Mutex, time};
@@ -30,6 +31,9 @@ use crate::{
 const MOST_OUTPUT: u64 = 1024 * 1024 * 1024;
 /// How often the size of the output is looked at.
 const LOOK: Duration = Duration::from_millis(250);
+/// What the description of `nu` adds to the guide of Nushell: `recall` is a command of fi.
+const RECALL: &str = "`recall 'regex'` searches earlier entries of this session, ignoring \
+                      case. `recall 1253` shows one in full.";
 /// The line that ends the output of a cancelled command.
 pub(crate) const CANCELLED: &str = "cancelled by user";
 
@@ -81,7 +85,7 @@ pub fn specs() -> Result<Vec<ToolSpec>, serde_json::Error> {
     Ok(vec![
         spec(
             NU,
-            fi_nu::GUIDE,
+            &format!("{}\n{RECALL}\n", fi_nu::GUIDE),
             &json!({
                 "command": text,
                 "timeout_secs": {"type": "integer", "minimum": 1_u64, "description": timeout},
@@ -115,6 +119,21 @@ pub fn specs() -> Result<Vec<ToolSpec>, serde_json::Error> {
             &["path", "content"],
         )?,
     ])
+}
+
+/// The script that defines `recall` for session `session`.
+fn recall(fi: &Path, session: i64) -> String {
+    // A path that is not UTF-8 makes `recall` say that there is no such program.
+    let fi = fi.to_string_lossy();
+    // A raw string ends at a quote followed by as many `#` as it starts with.
+    let mut hashes = "#".to_owned();
+    while fi.contains(&format!("'{hashes}")) {
+        hashes.push('#');
+    }
+    // The path last, so that nothing in it is replaced.
+    include_str!("recall.nu")
+        .replace("@session@", &session.to_string())
+        .replace("@fi@", &format!("r{hashes}'{fi}'{hashes}"))
 }
 
 /// A tool that takes an object of `properties`, of which `required` must be given.
@@ -164,31 +183,32 @@ pub struct Toolbox {
 }
 
 impl Toolbox {
-    /// Starts a Nushell in `cwd`, an absolute path, with the variables of `env` and no other. The
-    /// full output of each call is saved in `directory`, that of the session. The external
-    /// commands go through `extensions`. In a `resumed` session, the first command that runs says
-    /// that what earlier ones left in the shell is gone. `read` leaves out the lines the model has
-    /// seen when `skip_shown`.
+    /// Starts a Nushell in `cwd`, an absolute path, with the variables of `env` and no other, and
+    /// `recall`, which reads `session` through the binary at `fi`. The full output of each call is
+    /// saved in the directory of the session. The external commands go through `extensions`. In a
+    /// `resumed` session, the first command that runs says that what earlier ones left in the shell
+    /// is gone. `read` leaves out the lines the model has seen when `skip_shown`.
     ///
     /// # Errors
     ///
     /// When Nushell does not start.
     pub fn new(
-        directory: &Path,
+        session: &Session,
+        fi: &Path,
         cwd: &Path,
         env: impl IntoIterator<Item = (String, String)>,
         extensions: Arc<Extensions>,
         resumed: bool,
         skip_shown: bool,
     ) -> Result<Self, NuError> {
-        let shell = Nu::new(cwd, env)?;
+        let shell = Nu::new(cwd, env, &recall(fi, session.id()))?;
         Ok(Self {
             specs: specs().map_err(io::Error::from)?,
             shell: Mutex::new(shell),
             files: sync::Mutex::default(),
             skip_shown,
             extensions,
-            directory: directory.to_owned(),
+            directory: session.directory().to_owned(),
             cwd: cwd.to_owned(),
             new_shell: AtomicBool::new(resumed),
         })

@@ -31,7 +31,12 @@ pub(crate) enum ConfigError {
     Relative(String),
     #[error("cannot find the home directory for `{0}`")]
     NoHome(String),
+    #[error("a limit is at least {LEAST_TOKENS} tokens, not {0}")]
+    FewTokens(u64),
 }
+
+/// The smallest limit of `[compaction]`.
+const LEAST_TOKENS: u64 = 20_000;
 
 /// The settings.
 #[derive(Debug, PartialEq, Deserialize)]
@@ -41,6 +46,7 @@ pub(crate) struct Config {
     pub(crate) effort: Effort,
     pub(crate) max_turns: NonZeroU32,
     pub(crate) trust: Vec<Trusted>,
+    pub(crate) compaction: Compaction,
     pub(crate) store: Store,
     pub(crate) read: Read,
     pub(crate) anthropic: Anthropic,
@@ -71,6 +77,31 @@ impl TryFrom<String> for Trusted {
 /// The home directory, when it is an absolute path.
 pub(crate) fn home() -> Option<PathBuf> {
     env::home_dir().filter(|home| home.is_absolute())
+}
+
+/// `[compaction]`.
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct Compaction {
+    pub(crate) limit: Tokens,
+    pub(crate) idle_limit: Tokens,
+}
+
+/// The size of a context above which it is compacted.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(try_from = "u64")]
+pub(crate) struct Tokens(pub(crate) u64);
+
+impl TryFrom<u64> for Tokens {
+    type Error = ConfigError;
+
+    fn try_from(tokens: u64) -> Result<Self, ConfigError> {
+        if tokens < LEAST_TOKENS {
+            Err(ConfigError::FewTokens(tokens))
+        } else {
+            Ok(Self(tokens))
+        }
+    }
 }
 
 /// `[store]`.
@@ -125,10 +156,20 @@ impl Default for Config {
             effort: Effort::High,
             max_turns: NonZeroU32::MIN.saturating_add(199),
             trust: Vec::new(),
+            compaction: Compaction::default(),
             store: Store::default(),
             read: Read::default(),
             anthropic: Anthropic::default(),
             log: Log::default(),
+        }
+    }
+}
+
+impl Default for Compaction {
+    fn default() -> Self {
+        Self {
+            limit: Tokens(200_000),
+            idle_limit: Tokens(100_000),
         }
     }
 }
@@ -171,7 +212,9 @@ mod tests {
 
     use serde::de::DeserializeOwned;
 
-    use super::{Anthropic, Config, ConfigError, Extension, Log, Read, Store, Trusted};
+    use super::{
+        Anthropic, Compaction, Config, ConfigError, Extension, Log, Read, Store, Tokens, Trusted,
+    };
 
     /// Reads a `config.toml` that holds `text`, or none at all.
     fn read<T: DeserializeOwned + Default>(
@@ -196,6 +239,10 @@ mod tests {
             effort: Effort::High,
             max_turns: 200.try_into().unwrap(),
             trust: Vec::new(),
+            compaction: Compaction {
+                limit: Tokens(200_000),
+                idle_limit: Tokens(100_000),
+            },
             store: Store {
                 format: Format::Sqlite,
             },
@@ -216,6 +263,9 @@ mod tests {
             effort = "low"
             max_turns = 1
             trust = ["/a/b", "~/src/c"]
+            [compaction]
+            limit = 20000
+            idle_limit = 30000
             [store]
             format = "jsonl"
             [read]
@@ -233,6 +283,10 @@ mod tests {
                 Trusted("/a/b".into()),
                 Trusted(env::home_dir().unwrap().join("src/c")),
             ],
+            compaction: Compaction {
+                limit: Tokens(20_000),
+                idle_limit: Tokens(30_000),
+            },
             store: Store {
                 format: Format::Jsonl,
             },
@@ -263,6 +317,9 @@ mod tests {
             ("[wbe]", "wbe"),
             (r#"effort = "hihg""#, "hihg"),
             ("max_turns = 0", "max_turns = 0"),
+            ("[compaction]\nlimit = 19999", "limit = 19999"),
+            ("[compaction]\nidle_limit = 19999", "idle_limit = 19999"),
+            ("[compaction]\nmethod = \"vcc\"", "method"),
             ("max_turns = -1", "max_turns = -1"),
             (r#"trust = ["src/a"]"#, "`src/a`"),
             (r#"trust = ["~"]"#, "`~`"),

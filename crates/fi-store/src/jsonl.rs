@@ -8,6 +8,7 @@ use std::{
     error::Error,
     fs::{self, File},
     io::{self, BufRead as _, BufReader, Read as _, Write},
+    iter,
     os::unix::fs::OpenOptionsExt as _,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
@@ -15,7 +16,7 @@ use std::{
 
 use serde_json::value::RawValue;
 
-use crate::{NewSession, StoreError, Stored};
+use crate::{NewSession, Row, StoreError, Stored};
 
 /// The name of the file, in the directory of the session.
 pub(crate) const FILE: &str = "session.jsonl";
@@ -43,6 +44,18 @@ pub(crate) struct Journal {
 struct Tree<'a> {
     entries: BTreeMap<i64, v1::Entry<'a>>,
     head: Option<i64>,
+}
+
+impl<'a> Tree<'a> {
+    /// Takes the entries from `last` back through their parents, newest first.
+    fn path(mut self, last: Option<i64>) -> impl Iterator<Item = (i64, v1::Entry<'a>)> {
+        let mut next: Option<i64> = last;
+        iter::from_fn(move || {
+            let (id, entry) = self.entries.remove_entry(&next?)?;
+            next = entry.parent;
+            Some((id, entry))
+        })
+    }
 }
 
 impl Journal {
@@ -83,22 +96,34 @@ impl Journal {
     /// The kind and body of each entry from the last compaction to the head, oldest first.
     pub(crate) fn context(&self) -> Result<Vec<(String, String)>, StoreError> {
         let bytes: Vec<u8> = self.read()?;
-        let mut tree = self.tree(&bytes)?;
+        let tree = self.tree(&bytes)?;
+        let head: Option<i64> = tree.head;
         let mut context: Vec<(String, String)> = Vec::new();
-        let mut next: Option<i64> = tree.head;
-        while let Some(entry) = next.and_then(|id| tree.entries.remove(&id)) {
-            next = entry.parent.filter(|_| entry.kind != "compaction");
+        for (_, entry) in tree.path(head) {
             context.push((entry.kind.to_owned(), entry.body.get().to_owned()));
+            if entry.kind == "compaction" {
+                break;
+            }
         }
         context.reverse();
         Ok(context)
     }
 
-    /// The kind and body of entry `id`, on the branch of the head or not.
-    pub(crate) fn entry(&self, id: i64) -> Result<Option<(String, String)>, StoreError> {
+    /// Each entry from the first to `to`, or to the head, oldest first. Nothing when the file has
+    /// no entry `to`.
+    pub(crate) fn history(&self, to: Option<i64>) -> Result<Vec<Row>, StoreError> {
         let bytes: Vec<u8> = self.read()?;
-        let entry = self.tree(&bytes)?.entries.remove(&id);
-        Ok(entry.map(|entry| (entry.kind.to_owned(), entry.body.get().to_owned())))
+        let tree = self.tree(&bytes)?;
+        let last: Option<i64> = to.or(tree.head);
+        let mut history: Vec<Row> = tree
+            .path(last)
+            .map(|(id, entry)| {
+                let (kind, body) = (entry.kind.to_owned(), entry.body.get().to_owned());
+                (id, entry.created_at, kind, body)
+            })
+            .collect();
+        history.reverse();
+        Ok(history)
     }
 
     /// Writes the lines that have their end.
@@ -118,10 +143,11 @@ impl Journal {
                 .map_or(1, |last| last.saturating_add(1));
             let entry = v1::Entry {
                 parent: tree.head,
+                created_at: now(),
                 kind,
                 body,
             };
-            (Some(v1::entry(id, now(), &entry)), id)
+            (Some(v1::entry(id, &entry)), id)
         })
     }
 

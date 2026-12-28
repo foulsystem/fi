@@ -1,9 +1,9 @@
 //! What the tools learn of files, live and from the entries, and what they say of it.
 
-use std::{fs, future, sync::Arc};
+use std::{fs, future, path::Path, sync::Arc, time::Duration};
 
 use fi_core::{
-    Call, CallId, Compaction, Content, Effort, Entry, Journal as _, Limits, Part, Stop, ToolOutput,
+    Call, CallId, Compaction, Content, Effort, Entry, Journal as _, Part, Stop, ToolOutput,
     ToolResult, Tools,
 };
 use fi_extension::{Extension, Extensions, hook};
@@ -17,7 +17,7 @@ use tokio::{
 };
 
 use super::{PATH, Scratch, Script, call, turn};
-use crate::{Extended, NewSession, toolbox::Toolbox};
+use crate::{Extended, Limits, NewSession, toolbox::Toolbox};
 
 /// What the model has seen, as `tools` hold it.
 fn shown(tools: &Toolbox) -> Shown {
@@ -144,8 +144,8 @@ async fn without_skip_shown_a_read_gives_everything_and_the_rest_stays() {
     let scratch = Scratch::new("skip-off");
     let cwd = scratch.0.join("cwd");
     let env = [("PATH".to_owned(), PATH.to_owned())];
-    let session = scratch.0.join("session");
-    let tools = Toolbox::new(&session, &cwd, env, Arc::default(), false, false).unwrap();
+    let (session, fi) = (scratch.session(), Path::new("fi"));
+    let tools = Toolbox::new(&session, fi, &cwd, env, Arc::default(), false, false).unwrap();
     fs::write(cwd.join("a"), numbered(20)).unwrap();
     for _ in 0..3_u8 {
         let read = run(&tools, "read", json!({"path": "a"})).await;
@@ -238,7 +238,7 @@ async fn session(scratch: &Scratch, extensions: &Arc<Extensions>) -> (Session, T
     let (session, _) = crate::start(store, new, extensions).await.unwrap();
     let env = [("PATH".to_owned(), PATH.to_owned())];
     let shared = Arc::clone(extensions);
-    let tools = Toolbox::new(session.directory(), &cwd, env, shared, false, true).unwrap();
+    let tools = Toolbox::new(&session, Path::new("fi"), &cwd, env, shared, false, true).unwrap();
     (session, tools)
 }
 
@@ -253,16 +253,18 @@ async fn prompt(session: &mut Session, tools: &Extended<'_, Toolbox>, calls: Vec
     let provider = Script(std::sync::Mutex::new(turns.into()));
     let (events, _shown) = mpsc::unbounded_channel();
     let (_sender, cancel) = watch::channel(false);
-    let mut limits = Limits {
+    let limits = Limits {
         turns: 99,
-        context: u64::MAX,
+        limit: u64::MAX,
+        idle_limit: u64::MAX,
+        cache_lifetime: Duration::ZERO,
     };
     crate::prompt(
         &provider,
         tools,
         session,
         Some("go".to_owned()),
-        &mut limits,
+        limits,
         &events,
         &cancel,
     )

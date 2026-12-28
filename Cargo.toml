@@ -15,6 +15,7 @@ anthropic = { version = "=0.5.0", default-features = false, features = ["rustls"
 base64 = { version = "0.23", default-features = false, features = ["alloc"] }
 clap = { version = "4.6.10", features = ["derive"] }
 fi-anthropic = { path = "crates/fi-anthropic" }
+fi-compaction = { path = "crates/fi-compaction" }
 fi-core = { path = "crates/fi-core" }
 fi-extension = { path = "crates/fi-extension" }
 fi-nu = { path = "crates/fi-nu" }

@@ -10,7 +10,7 @@ use std::{
     io::{self, Write},
     os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _},
     path::{Path, PathBuf},
-    time::SystemTime,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use fi_core::{Entry, Journal, Preamble, ToolSpec};
@@ -81,6 +81,9 @@ pub enum StoreError {
     /// No session has this number.
     #[error("no session {0}")]
     NoSession(i64),
+    /// An entry says it was written at a time that cannot be.
+    #[error("an entry was written {0} seconds after 1970")]
+    Time(u64),
     /// The session has no entry with this number.
     #[error("entry {entry} is not of session {session}")]
     NoEntry {
@@ -158,6 +161,20 @@ struct Stored {
     system: String,
     /// The specs of the tools, as JSON.
     tools: String,
+}
+
+/// An entry of a history as stored: its number, when in seconds since 1970, its kind and its body.
+type Row = (i64, u64, String, String);
+
+/// An entry of a session, with where and when it was stored.
+#[derive(Debug)]
+pub struct Record {
+    /// Its number.
+    pub id: i64,
+    /// When it was stored, to the second.
+    pub created_at: SystemTime,
+    /// The entry.
+    pub entry: Entry,
 }
 
 /// All sessions.
@@ -476,17 +493,35 @@ impl Session {
         &self.cwd
     }
 
-    /// Entry `entry` of the session, on the branch of its head or not.
+    /// Each entry from the first of the session to `to`, or to the head, through compactions,
+    /// oldest first.
     ///
     /// # Errors
     ///
-    /// When the session has no such entry, or it cannot be read.
-    pub fn entry(&self, entry: i64) -> Result<Entry, StoreError> {
-        let stored = match self.journal {
-            Backend::Sqlite(ref journal) => journal.entry(entry)?,
-            Backend::Jsonl(ref journal) => journal.entry(entry)?,
+    /// When the session has no entry `to`, or it cannot be read.
+    pub fn history(&self, to: Option<i64>) -> Result<Vec<Record>, StoreError> {
+        let stored: Vec<Row> = match self.journal {
+            Backend::Sqlite(ref journal) => journal.history(to)?,
+            Backend::Jsonl(ref journal) => journal.history(to)?,
         };
-        stored.map_or_else(|| Err(self.no_entry(entry)), decode)
+        if let Some(to) = to
+            && stored.is_empty()
+        {
+            return Err(self.no_entry(to));
+        }
+        stored
+            .into_iter()
+            .map(|(id, seconds, kind, body)| {
+                let since = Duration::from_secs(seconds);
+                Ok(Record {
+                    id,
+                    created_at: UNIX_EPOCH
+                        .checked_add(since)
+                        .ok_or(StoreError::Time(seconds))?,
+                    entry: decode((kind, body))?,
+                })
+            })
+            .collect()
     }
 
     /// Moves the head to `entry`: what is appended next follows it. No entry changes.
@@ -570,7 +605,7 @@ mod tests {
         os::unix::fs::PermissionsExt as _,
         path::{Path, PathBuf},
         process,
-        time::{SystemTime, UNIX_EPOCH},
+        time::{Duration, SystemTime, UNIX_EPOCH},
     };
 
     use diesel::{
@@ -811,6 +846,7 @@ mod tests {
         a_branch_goes_on_from_an_older_entry,
         a_removed_session_leaves_nothing_behind,
         an_interrupted_deletion_can_be_finished,
+        the_history_goes_through_compactions_along_one_branch,
     );
 
     /// What a session is, as the loop and the runtime see it.
@@ -953,10 +989,9 @@ mod tests {
         let branched = json(&[text("a"), text("d")]);
         assert_eq!(json(&session.context().unwrap()), branched);
         assert_eq!(scratch.numbers(id).len(), 4);
-        assert_eq!(
-            json(&[session.entry(numbers[2]).unwrap()]),
-            json(&[text("c")])
-        );
+        let left = session.history(Some(numbers[2])).unwrap();
+        let last = std::slice::from_ref(&left.last().unwrap().entry);
+        assert_eq!(json(last), json(&[text("c")]));
 
         let foreign = *scratch.numbers(other.id()).last().unwrap();
         let before = scratch.exported(id);
@@ -968,7 +1003,7 @@ mod tests {
             );
         };
         refused(session.branch(foreign));
-        refused(session.entry(foreign).map(drop));
+        refused(session.history(Some(foreign)).map(drop));
         assert_eq!(scratch.exported(id), before);
         drop(session);
         let resumed = scratch.resume(id).unwrap();
@@ -1214,6 +1249,61 @@ mod tests {
             json(&session.context().unwrap()),
             json(&[view("last"), text("c")])
         );
+    }
+
+    fn the_history_goes_through_compactions_along_one_branch(format: Format) {
+        let scratch = Scratch::new("history", format);
+        let mut other = scratch.session();
+        // More than this session will have: JSON lines numbers each session from 1.
+        append(&mut other, &["other"; 10]);
+        let mut session = scratch.session();
+        assert!(session.history(None).unwrap().is_empty());
+        let view = |view: &str| Entry::Compaction(Compaction::View(view.to_owned()));
+        let entries = [text("a"), view("first"), text("b"), view("last"), text("c")];
+        // The times are whole seconds.
+        let before = SystemTime::now() - Duration::from_secs(1);
+        for entry in &entries {
+            session.append(entry).unwrap();
+        }
+        let ids = scratch.numbers(session.id());
+        let history = |session: &Session, to: Option<i64>| {
+            let records = session.history(to).unwrap();
+            assert!(records.iter().all(|record| {
+                record.created_at >= before && record.created_at <= SystemTime::now()
+            }));
+            let (ids, entries): (Vec<i64>, Vec<Entry>) = records
+                .into_iter()
+                .map(|record| (record.id, record.entry))
+                .unzip();
+            (ids, json(&entries))
+        };
+        assert_eq!(history(&session, None), (ids.clone(), json(&entries)));
+        assert_eq!(
+            history(&session, Some(ids[2])),
+            (ids[..3].to_vec(), json(&entries[..3]))
+        );
+
+        session.branch(ids[1]).unwrap();
+        append(&mut session, &["d"]);
+        let added = scratch.numbers(session.id())[5];
+        assert_eq!(
+            history(&session, None),
+            (
+                vec![ids[0], ids[1], added],
+                json(&[text("a"), view("first"), text("d")])
+            )
+        );
+        // The branch left behind is still there.
+        assert_eq!(history(&session, Some(ids[4])).0, ids);
+
+        let of_other = scratch.numbers(other.id())[9];
+        for unknown in [of_other, added + 1] {
+            let refused = session.history(Some(unknown)).map(drop);
+            assert!(
+                matches!(refused, Err(StoreError::NoEntry { entry, .. }) if entry == unknown),
+                "{refused:?}"
+            );
+        }
     }
 
     fn two_sessions_do_not_see_each_other(format: Format) {

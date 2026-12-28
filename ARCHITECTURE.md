@@ -2,7 +2,7 @@
 
 A minimal coding agent: a loop, four tools, Nushell built in as the shell, SQLite as the default memory, Claude as the first provider.
 
-Status: steps 1 to 7 of the build order are in place. The live checks of steps 2 and 3 passed on 2026-12-27, those of steps 4 to 7 on 2026-12-28. Read [docs/THINKING.md](docs/THINKING.md) before reversing a decision here: it holds the measurements and the options already rejected.
+Status: steps 1 to 8 of the build order are in place. The live checks of steps 2 and 3 passed on 2026-12-27, those of steps 4 to 8 on 2026-12-28. Read [docs/THINKING.md](docs/THINKING.md) before reversing a decision here: it holds the measurements and the options already rejected.
 
 ## Shape
 
@@ -465,7 +465,7 @@ pub enum Kind<'a> {
     Output(&'a str),
 }
 
-/// Renders `items` in order, dropping the oldest ones to stay within `max_bytes`.
+/// Renders `items` in order, leaving some out to stay within `max_bytes`.
 pub fn view(items: &[Item<'_>], max_bytes: usize) -> String
 ```
 
@@ -473,12 +473,19 @@ pub fn view(items: &[Item<'_>], max_bytes: usize) -> String
 
 Built from the original entries every time, never from an earlier view, so repeated compactions do not degrade it. In order:
 
-- A header: tool output and reasoning were removed, the rest is verbatim, earlier claims need checking against the files, and `recall` finds what is missing. It says when to use `recall`: before relying on a detail that the view does not show. Models rarely do it unasked.
+- A header: tool output and reasoning were removed, the rest is verbatim, earlier claims need checking against the files, and `recall` finds what is missing. It says when to use `recall`: before relying on a detail that the view does not show. Models rarely do it unasked. It also says that what the user asked for still applies, unless a later message changes it.
 - Every user message and all visible assistant text, verbatim, each with its entry number (`#1253`).
 - One line per tool call: name, shortened input, and whether it failed.
-- When compacting between tool calls, the latest results in full.
+- When compacting between tool calls, the results still to be read. An image among them is replaced by a line that says to call the tool again.
 
-Limit: 160 KiB, or `compaction.limit` taken as bytes when that is smaller, so that a low limit does not compact again at once. It is filled from the newest entry back. The first user message is always kept. Omitted entries become one line with their number range, and a text longer than a quarter of the limit loses its middle.
+Limit: 160 KiB, or `compaction.limit` taken as bytes when that is smaller, so that a low limit does not compact again at once. When not everything fits, room goes in this order, each from the newest back:
+
+1. The first user message, which is always there, then the last one.
+2. The results still to be read.
+3. The other user messages.
+4. Assistant text and tool calls.
+
+It stops at the first item that does not fit. Each gap becomes one line, `[left out: #12 to #340]`, and a text longer than a quarter of the limit loses its middle.
 
 The notes of changed files that fi adds to a user message are left out: they are out of date by then.
 
@@ -490,6 +497,8 @@ The notes of changed files that fi adds to a user message are left out: they are
 recall "auth token"    # entries of this session matching a regex, with their numbers
 recall 1253            # one entry in full
 ```
+
+A search gives every match, and the [output limit](#tools) of the tools applies to it. An entry with tool calls ends with the number of the entry that holds their results, and each result is shown under its call.
 
 ## Tools
 
@@ -616,7 +625,7 @@ Data
 - Closures name their parameter: {|f| $f.name }
 - Case-insensitive match: =~ '(?i)text'
 
-recall 'regex' searches earlier entries of this session. recall 1253 shows one in full.
+recall 'regex' searches earlier entries of this session, ignoring case. recall 1253 shows one in full.
 ```
 
 A guide for writing `.nu` scripts is a skill, not part of this text: it is needed rarely, and this text is in every request.
@@ -771,7 +780,7 @@ Each step is done when its check passes. API tests use the SDK's mock client. A 
 8. **`fi-compaction` and `recall`.** Checks: `view` runs over every local pi session, stays within its limit, and its size is recorded in THINKING.md; `just gungraun` reports the cost of `view` and of building the context; live, a session compacted between tool calls finishes its task; compacting twice gives the same text as compacting once at the later point; a prompt sent after the cache has expired compacts from `idle_limit`; `recall` finds a tool output that the view dropped.
 9. **Skills.** Their names, descriptions and paths go in the system prompt; the model opens the file with `read`. Check: the model opens a skill when a task matches its description.
 
-**Pause here.** Use fi for real work, then run the same ten tasks with fi and with pi, on the same model and effort. Compare success, cost, time and the rate of Nushell errors, and record them in THINKING.md. If fi makes more Nushell errors than pi, extend the guide. Run fi again with effort `medium`, with `compaction.limit = 100000` and with `read.skip_shown = false`, and compare the cost of a completed task, not of a request. Then decide which of the next steps are still wanted.
+**Pause here.** Use fi for real work, then run the same ten tasks with fi and with pi, on the same model and effort. Fix what counts as a success before the first run, alternate fi and pi on the same day, and check that the instructions were followed, not only that the task succeeded. Compare success, cost, time and the rate of Nushell errors, and record them in THINKING.md. So few tasks only show large differences. If fi makes more Nushell errors than pi, extend the guide. Run fi again with effort `medium`, with `compaction.limit = 100000` and with `read.skip_shown = false`, and compare the cost of a completed task, not of a request. Then decide which of the next steps are still wanted.
 
 10. **Web tools.** Checks: live, a question that needs a search is answered with its source; a long page is cut and its full copy is readable; the side request's tokens appear under `purpose = "web"`; both work with `web.model` set to Haiku 5.5 and to Sonnet 5.6.
 11. **`fi-mcp`.** Checks: the official `server-everything` lists its tools and `echo` answers; a remote server works after an OAuth login; live, Claude finds and calls a deferred tool, and the next request reads the cache; on the mock client, a turn that ends with `Pause` continues; a session resumes after a server has added and lost a tool; a server that never answers does not block the start.

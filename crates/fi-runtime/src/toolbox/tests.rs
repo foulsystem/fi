@@ -5,18 +5,18 @@ use std::{
     fs::File,
     future,
     os::unix::fs::PermissionsExt as _,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{self, Command},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
 use fi_core::{
-    Call, CallId, Cancel, Content, Effort, Entry, Events, Journal, Limits, Outcome, Part, Provider,
+    Call, CallId, Cancel, Content, Effort, Entry, Events, Journal, Outcome, Part, Provider,
     ProviderId, Request, Stop, ToolResult, Tools, Turn, Usage,
 };
 use fi_extension::{Extension, Extensions, hook};
-use fi_store::{Format, Store};
+use fi_store::{Format, Session, Store};
 use serde_json::{Value, json, value::RawValue};
 use tokio::{
     sync::{mpsc, watch},
@@ -24,14 +24,14 @@ use tokio::{
 };
 
 use super::{Toolbox, overflows};
-use crate::{Extended, NewSession};
+use crate::{Extended, Limits, NewSession};
 
 mod shown;
 
 /// Where the tools of these tests look for programs.
 const PATH: &str = "/usr/bin:/bin";
 
-/// A directory with a working directory and a session directory, removed when dropped.
+/// A directory with a working directory, removed when dropped.
 struct Scratch(PathBuf);
 
 impl Scratch {
@@ -39,7 +39,6 @@ impl Scratch {
         let path = env::temp_dir().join(format!("fi-runtime-{}-{name}", process::id()));
         drop(fs::remove_dir_all(&path));
         fs::create_dir_all(path.join("cwd")).unwrap();
-        fs::create_dir_all(path.join("session")).unwrap();
         Self(path)
     }
 
@@ -51,8 +50,16 @@ impl Scratch {
     fn extended(&self, extension: Extension) -> Toolbox {
         let env = [("PATH".to_owned(), PATH.to_owned())];
         let extensions = Arc::new(Extensions(vec![extension]));
-        let session = self.0.join("session");
-        Toolbox::new(&session, &self.0.join("cwd"), env, extensions, false, true).unwrap()
+        let (session, fi, cwd) = (self.session(), Path::new("fi"), self.0.join("cwd"));
+        Toolbox::new(&session, fi, &cwd, env, extensions, false, true).unwrap()
+    }
+
+    /// A new session in it.
+    fn session(&self) -> Session {
+        let store = Store::open(&self.0.join("data")).unwrap();
+        store
+            .create(Format::Sqlite, &self.0.join("cwd"), "system", &[])
+            .unwrap()
     }
 }
 
@@ -145,7 +152,8 @@ async fn a_prompt_runs_nu_and_keeps_its_variables() {
     let extensions = Arc::new(Extensions::default());
     let (mut session, _) = crate::start(store, new, &extensions).await.unwrap();
     let tools = Toolbox::new(
-        session.directory(),
+        &session,
+        Path::new("fi"),
         &cwd,
         [("PATH".to_owned(), PATH.to_owned())],
         Arc::clone(&extensions),
@@ -177,9 +185,11 @@ async fn a_prompt_runs_nu_and_keeps_its_variables() {
     ));
     let (events, _shown) = mpsc::unbounded_channel();
     let (_sender, cancel) = watch::channel(false);
-    let mut limits = Limits {
+    let limits = Limits {
         turns: 9,
-        context: u64::MAX,
+        limit: u64::MAX,
+        idle_limit: u64::MAX,
+        cache_lifetime: Duration::ZERO,
     };
     let outcome = crate::prompt(
         &provider,
@@ -189,7 +199,7 @@ async fn a_prompt_runs_nu_and_keeps_its_variables() {
         },
         &mut session,
         Some("hi".to_owned()),
-        &mut limits,
+        limits,
         &events,
         &cancel,
     )
@@ -228,9 +238,10 @@ async fn a_prompt_runs_nu_and_keeps_its_variables() {
 #[tokio::test]
 async fn a_resumed_session_says_once_that_its_shell_is_new() {
     let scratch = Scratch::new("new-shell");
-    let (session, cwd) = (scratch.0.join("session"), scratch.0.join("cwd"));
+    let (session, cwd) = (scratch.session(), scratch.0.join("cwd"));
     let env = [("PATH".to_owned(), PATH.to_owned())];
-    let tools = Toolbox::new(&session, &cwd, env, Arc::default(), true, true).unwrap();
+    let fi = Path::new("fi");
+    let tools = Toolbox::new(&session, fi, &cwd, env, Arc::default(), true, true).unwrap();
     // A call cancelled before it ran leaves the line for the next one.
     let (_sender, cancel) = watch::channel(true);
     let cancelled = answer(&tools, &call("c", "nu", r#"{"command":"1"}"#), &cancel).await;
@@ -242,9 +253,30 @@ async fn a_resumed_session_says_once_that_its_shell_is_new() {
         cwd.display()
     );
     assert!(text.starts_with(&line), "{text}");
-    let saved = fs::read_to_string(session.join("1.txt")).unwrap();
+    let saved = fs::read_to_string(session.directory().join("1.txt")).unwrap();
     assert_eq!(text, line + &saved);
     assert_eq!(nu(&tools, "1").await, (false, "1\n".to_owned()));
+}
+
+#[tokio::test]
+async fn recall_asks_the_fi_it_is_given_for_its_session() {
+    let scratch = Scratch::new("recall");
+    // Its path ends a raw string of Nushell too early, if that has one `#`.
+    let fi = scratch.0.join("it's '# fi");
+    let script = r#"#!/bin/sh
+echo '{}'
+echo "{\"id\":1,\"user\":[{\"text\":\"$*\"}]}"
+"#;
+    fs::write(&fi, script).unwrap();
+    fs::set_permissions(&fi, fs::Permissions::from_mode(0o700)).unwrap();
+    let (session, cwd) = (scratch.session(), scratch.0.join("cwd"));
+    let env = [("PATH".to_owned(), PATH.to_owned())];
+    let tools = Toolbox::new(&session, &fi, &cwd, env, Arc::default(), false, true).unwrap();
+    let (failed, said) = nu(&tools, "recall 1").await;
+    assert_eq!(
+        (failed, said.trim_end().to_owned()),
+        (false, format!("#1 user\nentries {}", session.id()))
+    );
 }
 
 #[tokio::test]
@@ -311,8 +343,10 @@ async fn the_reason_of_a_stop_has_its_own_line() {
 #[tokio::test]
 async fn a_missing_session_directory_is_an_error() {
     let scratch = Scratch::new("missing");
-    let tools = scratch.tools();
-    fs::remove_dir(scratch.0.join("session")).unwrap();
+    let session = scratch.session();
+    let (fi, cwd) = (Path::new("fi"), scratch.0.join("cwd"));
+    let tools = Toolbox::new(&session, fi, &cwd, [], Arc::default(), false, true).unwrap();
+    fs::remove_dir_all(session.directory()).unwrap();
     let (failed, text) = nu(&tools, "1").await;
     assert!(failed);
     assert!(text.starts_with("cannot create the output file"), "{text}");
@@ -385,7 +419,12 @@ async fn a_wrong_call_says_what_is_wrong() {
         assert!(failed, "{input}");
         assert!(text.contains(said), "{input}: {text}");
     }
-    assert_eq!(fs::read_dir(scratch.0.join("session")).unwrap().count(), 0);
+    // No call saved an output.
+    let sessions = scratch.0.join("data/sessions/1");
+    let saved = fs::read_dir(sessions)
+        .unwrap()
+        .filter(|file| file.as_ref().unwrap().path().extension() == Some("txt".as_ref()));
+    assert_eq!(saved.count(), 0);
 }
 
 #[tokio::test]
@@ -395,7 +434,7 @@ async fn each_call_saves_its_output_in_its_own_file() {
     nu(&tools, "'first'").await;
     nu(&tools, "'second'").await;
     for (file, written) in [("1.txt", "first\n"), ("2.txt", "second\n")] {
-        let path = scratch.0.join("session").join(file);
+        let path = scratch.0.join("data/sessions/1").join(file);
         assert_eq!(fs::read_to_string(&path).unwrap(), written);
         let mode = fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);

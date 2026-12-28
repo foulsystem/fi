@@ -9,11 +9,13 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+fi-compaction.workspace = true
 fi-core.workspace = true
 fi-extension.workspace = true
 fi-nu.workspace = true
 fi-store.workspace = true
 fi-tools.workspace = true
+metrics.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "sync", "time"] }
