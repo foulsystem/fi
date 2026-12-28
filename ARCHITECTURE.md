@@ -117,7 +117,7 @@ Ported from foulwaf. They need tools that `just check` does not, so CI runs them
 | `just properties` | rare inputs, with more cases | pull requests and every night |
 | `just fuzz` | inputs nobody wrote, for the entries and for the commands rtk may see | every night |
 | `just valgrind` | memory errors in SQLite, through the tests of `fi-store` | every night |
-| `just gungraun-diff` | slower code | pull requests that change what it measures |
+| `just gungraun-diff` | slower code | pushes to `main` that change what it measures |
 | `just rapx` | double frees, by static analysis; mostly false alarms on async code | every week |
 
 After a change of `Cargo.lock`, `just vet-exempt` records the crates that nobody has audited.

@@ -104,7 +104,7 @@ repository:
         results: {}
       - name: RAPx
         type: SAST
-        comment: Memory errors, on pull requests that change Rust and weekly (rapx.yml).
+        comment: Memory errors, weekly (rapx.yml).
         rulesets: [default]
         integration: { adhoc: true, ci: true, release: false }
         results: {}
