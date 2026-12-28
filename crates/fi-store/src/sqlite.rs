@@ -368,6 +368,7 @@ mod tests {
     use diesel::{
         Connection as _, ExpressionMethods as _, JoinOnDsl as _, NullableExpressionMethods as _,
         QueryDsl as _, RunQueryDsl as _, SqliteConnection, connection::SimpleConnection as _,
+        dsl::sql, sql_types::Text,
     };
     use uuid::Uuid;
 
@@ -376,6 +377,7 @@ mod tests {
         schema::{entry, session},
         upgrade, v1,
     };
+    use crate::StoreError;
 
     fn uuids(database: &mut SqliteConnection) -> Vec<Uuid> {
         let stored: Vec<String> = session::table
@@ -412,6 +414,32 @@ mod tests {
         // Only once.
         assert_eq!(upgrade(&mut database).unwrap(), VERSION);
         assert_eq!(uuids(&mut database), given);
+    }
+
+    #[test]
+    fn only_a_database_of_this_version_gets_a_wal() {
+        let path = env::temp_dir().join(format!("fi-wal-{}.db", process::id()));
+        let mode = |connection: &mut SqliteConnection| -> String {
+            sql::<Text>("pragma journal_mode")
+                .get_result(connection)
+                .unwrap()
+        };
+        let database = Database::open(path.clone()).unwrap();
+        assert_eq!(mode(&mut database.0.get()), "wal");
+        assert_eq!(format!("{database:?}"), "Database(Connection)");
+        drop(database);
+
+        fs::remove_file(&path).unwrap();
+        let mut newer = SqliteConnection::establish(path.to_str().unwrap()).unwrap();
+        newer.batch_execute("pragma user_version = 9").unwrap();
+        let refused = Database::open(path.clone());
+        assert!(
+            matches!(refused, Err(StoreError::Version { found: 9, .. })),
+            "{refused:?}"
+        );
+        assert_eq!(mode(&mut newer), "delete");
+        drop(newer);
+        fs::remove_file(&path).unwrap();
     }
 
     #[test]
