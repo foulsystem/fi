@@ -4,16 +4,32 @@ all-features = true
 
 [advisories]
 unmaintained = "all"
+ignore = [
+    { id = "RUSTSEC-2025-0141", reason = "bincode, through Nushell: no upgrade" },
+    { id = "RUSTSEC-2026-0542", reason = "humantime, through Nushell: no upgrade" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono, through Nushell: no upgrade" },
+]
 yanked = "deny"
 
 [licenses]
 allow = ["Apache-2.0", "BSD-3-Clause", "ISC", "MIT", "Unicode-3.0", "Zlib"]
+# Each only for the crates of Nushell that need it.
+exceptions = [
+    { crate = "notify", allow = ["CC0-1.0"] },
+    { crate = "nucleo-matcher", allow = ["MPL-2.0"] },
+    { crate = "option-ext", allow = ["MPL-2.0"] },
+    { crate = "pwd", allow = ["CC-PDDC"] },
+    { crate = "xxhash-rust", allow = ["BSL-1.0"] },
+]
 
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
 allow-wildcard-paths = true
-deny = [{ crate = "anthropic", wrappers = ["fi-anthropic"] }]
+deny = [
+    { crate = "anthropic", wrappers = ["fi-anthropic"] },
+    { crate = "nu-command", wrappers = ["fi-nu"] },
+]
 
 [sources]
 unknown-registry = "deny"

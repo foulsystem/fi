@@ -10,10 +10,14 @@ publish.workspace = true
 
 [dependencies]
 fi-core.workspace = true
+fi-nu.workspace = true
 fi-store.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "process", "sync", "time"] }
 
 [dev-dependencies]
-serde_json.workspace = true
+proptest.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync"] }
 
 [lints]

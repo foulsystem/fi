@@ -3,13 +3,14 @@
 mod login;
 mod screen;
 
-use std::{env, error::Error, future, io, iter, path::PathBuf, process, process::ExitCode};
+use std::{
+    env, error::Error, ffi::OsString, future, io, iter, path::PathBuf, process, process::ExitCode,
+};
 
 use clap::{CommandFactory as _, Parser, Subcommand, error::ErrorKind};
 use fi_anthropic::{Anthropic, AnthropicError, DEFAULT_MODEL, Login, LoginError, Method};
-use fi_core::{
-    Call, Cancel, Content, Effort, Event, Limits, LoopError, Outcome, ToolOutput, ToolSpec, Tools,
-};
+use fi_core::{Effort, Event, Limits, LoopError, Outcome};
+use fi_runtime::{NuError, Toolbox};
 use fi_store::{Store, StoreError};
 use mimalloc::MiMalloc;
 use tokio::sync::{mpsc, watch};
@@ -30,6 +31,8 @@ const CONTEXT: u64 = u64::MAX;
 const STOPPED: u8 = 3;
 /// The exit code of a cancelled prompt.
 const CANCELLED: u8 = 130;
+/// The variables of fi that commands do not get.
+const SECRETS: [&str; 2] = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"];
 
 /// A minimal coding agent.
 #[derive(Debug, Parser)]
@@ -70,24 +73,12 @@ enum FiError {
     Store(#[from] StoreError),
     #[error(transparent)]
     Loop(#[from] LoopError<AnthropicError, StoreError>),
+    #[error("cannot describe the tools")]
+    Specs(#[source] io::Error),
+    #[error(transparent)]
+    Nu(#[from] NuError),
     #[error("cannot write the answer")]
     Write(#[source] io::Error),
-}
-
-/// No tool yet.
-struct NoTools;
-
-impl Tools for NoTools {
-    fn specs(&self) -> &[ToolSpec] {
-        &[]
-    }
-
-    fn run(&self, call: &Call, _: &Cancel) -> impl Future<Output = ToolOutput> + Send {
-        future::ready(ToolOutput {
-            content: vec![Content::Text(format!("unknown tool {}", call.name))],
-            failed: true,
-        })
-    }
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -142,8 +133,12 @@ async fn ask(prompt: String) -> Result<Outcome, FiError> {
     let (provider, credential) = provider(Login::at(&data))?;
     let store = Store::open(&data)?;
     let cwd: PathBuf = env::current_dir().map_err(FiError::Cwd)?;
-    let mut session = fi_runtime::start(store, &cwd, &NoTools, EFFORT)?;
+    let specs = fi_runtime::specs()
+        .map_err(io::Error::from)
+        .map_err(FiError::Specs)?;
+    let mut session = fi_runtime::start(store, &cwd, &specs, EFFORT)?;
     eprintln!("session {}, {credential}", session.id());
+    let tools = Toolbox::new(session.directory(), &cwd, tool_env(env::vars_os()))?;
 
     let (cancel, cancelled) = watch::channel(false);
     tokio::spawn(interrupt(cancel));
@@ -156,7 +151,7 @@ async fn ask(prompt: String) -> Result<Outcome, FiError> {
     let answer = async {
         let outcome = fi_runtime::prompt(
             &provider,
-            &NoTools,
+            &tools,
             &mut session,
             prompt,
             &mut limits,
@@ -178,6 +173,14 @@ async fn ask(prompt: String) -> Result<Outcome, FiError> {
     let ended = screen.end();
     displayed.and(ended).map_err(FiError::Write)?;
     Ok(outcome?)
+}
+
+/// The variables commands get: those of `vars` that are UTF-8 and not in [`SECRETS`].
+fn tool_env(vars: impl IntoIterator<Item = (OsString, OsString)>) -> Vec<(String, String)> {
+    vars.into_iter()
+        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
+        .filter(|variable| !SECRETS.contains(&variable.0.as_str()))
+        .collect()
 }
 
 /// The first Ctrl-C cancels, the second exits at once.
@@ -217,4 +220,24 @@ fn report(outcome: Outcome) -> ExitCode {
     };
     eprintln!("{why}");
     ExitCode::from(code)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt as _};
+
+    use super::tool_env;
+
+    #[test]
+    fn commands_get_no_api_credential() {
+        let not_utf8 = || OsString::from_vec(vec![0xff]);
+        let vars = [
+            ("ANTHROPIC_API_KEY".into(), "key".into()),
+            ("ANTHROPIC_AUTH_TOKEN".into(), "token".into()),
+            ("PATH".into(), "/bin".into()),
+            (not_utf8(), "value".into()),
+            ("NAME".into(), not_utf8()),
+        ];
+        assert_eq!(tool_env(vars), [("PATH".to_owned(), "/bin".to_owned())]);
+    }
 }

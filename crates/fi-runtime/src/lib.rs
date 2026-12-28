@@ -1,5 +1,11 @@
 //! A session: how it starts, and how a prompt is answered.
 
+mod output;
+#[cfg(test)]
+mod properties;
+mod rtk;
+mod toolbox;
+
 use std::path::Path;
 
 use fi_core::{
@@ -7,6 +13,9 @@ use fi_core::{
     Provider, ToolSpec, Tools,
 };
 use fi_store::{Session, Store, StoreError};
+
+pub use fi_nu::NuError;
+pub use toolbox::{Toolbox, specs};
 
 /// The system prompt, without what differs between sessions.
 const PROMPT: &str = include_str!("prompt.md");
@@ -16,15 +25,15 @@ const PROMPT: &str = include_str!("prompt.md");
 /// # Errors
 ///
 /// When the session cannot be stored.
-pub fn start<T: Tools>(
+pub fn start(
     store: Store,
     cwd: &Path,
-    tools: &T,
+    specs: &[ToolSpec],
     effort: Effort,
 ) -> Result<Session, StoreError> {
     // Nothing that changes, such as a date: it would cost the cache.
     let system = format!("{PROMPT}\nWorking directory: {}", cwd.display());
-    let mut session = store.create(cwd, &system, tools.specs())?;
+    let mut session = store.create(cwd, &system, specs)?;
     session.append(&Entry::Effort(effort))?;
     Ok(session)
 }
@@ -114,7 +123,7 @@ mod tests {
     async fn a_prompt_stores_the_effort_the_message_and_the_answer() {
         let dir = std::env::temp_dir().join(format!("fi-runtime-{}", process::id()));
         let store = Store::open(&dir).unwrap();
-        let mut session = start(store, &dir, &NoTools, Effort::High).unwrap();
+        let mut session = start(store, &dir, &[], Effort::High).unwrap();
         let (events, _shown) = mpsc::unbounded_channel();
         let (_cancel, cancelled) = watch::channel(false);
         let mut limits = Limits {
