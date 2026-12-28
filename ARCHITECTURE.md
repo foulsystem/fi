@@ -35,7 +35,7 @@ Rules:
 
 - `fi-core` names no provider, database or shell.
 - Crates below `fi-runtime` do not depend on each other, only on `fi-core`. `fi-runtime` joins them.
-- `fi-runtime` is generic over `Provider`, so it works without Claude. It also accepts extra tools: `fi` lists the sources it ships (web, MCP, extensions) in an enum that implements `Tools` by `match`.
+- `fi-runtime` is generic over `Provider`, so it works without Claude. Extra tools (web, MCP, pi) come from [extensions](#extensions), so it does not know their source either.
 - Only `fi`, `fi-acp` and `fi-tui` write to stdout or stderr. Only `fi` reads arguments, environment variables and configuration, or chooses paths.
 - A session has its own working directory, passed in. No crate reads or changes the directory of the process, because `fi acp` runs several sessions at once.
 - Every crate may emit `tracing` and `metrics`. Only `fi` decides where they go.
@@ -688,9 +688,17 @@ An extension is a struct of optional functions. fi skips those that are `None`:
 - No hook can change an entry already stored, so none can break [append-only](#append-only).
 - A new hook is added when something needs it.
 
+**Tools**, from step 10 on. An extension can also provide tools: a list of definitions, each with the function that runs it, which gets the call and the cancel. The web tools, MCP servers and pi extensions are all extensions, so nothing else lists the sources.
+
+- A tool with a new name is added after fi's own.
+- A tool named like one of fi's own replaces it, at the same place in the list. fi says so on stderr, because a replaced `edit` or `nu` changes what every session can do.
+- When two extensions provide the same name, the first wins, and fi says which one was left out.
+- The hooks apply to these tools too.
+- The list is stored when a session starts, like the rest of what is [sent first](#append-only). A tool that appears or goes away later is a `Tools` entry.
+
 ## pi extensions
 
-`fi-piext` runs pi extensions unmodified, as many as possible. It needs Bun and pi's npm package (126 MB) at run time, so it is separate from `fi-pi`, and fi starts Bun only when an extension is installed.
+`fi-piext` runs pi extensions unmodified, as many as possible. It is a layer over `fi-extension`: it starts Bun and gives one [`Extension`](#extensions), whose hooks and tools forward to pi's runner. `fi-runtime` does not know that pi exists. It needs Bun and pi's npm package (126 MB) at run time, so it is separate from `fi-pi`, and fi starts Bun only when an extension is installed.
 
 Bun runs a small host script embedded in the crate. The host does not imitate pi: it uses pi's own loader and `ExtensionRunner`, from `@earendil-works/pi-coding-agent` pinned to 1.12.0. fi supplies what the runner calls, over JSON lines. The host reports the mode `rpc`, which pi already defines for running without a terminal UI, so extensions know what is missing.
 
@@ -709,6 +717,9 @@ Bun runs a small host script embedded in the crate. The host does not imitate pi
 | `context`, `before_provider_request` | run, but their changes are ignored with a warning, because they rewrite [earlier messages](#append-only) |
 | `registerProvider` | not supported: providers are crates |
 
+- pi's events name pi's tools, so the shim translates: `nu` is `bash` to an extension, and the fields of `edit` get pi's names. An extension that parses bash still misreads Nushell.
+- `before_agent_start` runs before every prompt, while the `system` hook runs once per session: it needs a hook of its own that adds entries.
+- What an extension asks of fi (`ctx.ui`, `ctx.sessionManager`, `ctx.modelRegistry`) goes the other way, and the shim answers it.
 - An unsupported call returns an error that names it. fi lists what an extension uses and does not get when it is installed.
 - Extensions live in fi's own directory, installed by pi's package manager. Those of a project (`.pi/extensions`) are not loaded. fi never touches pi's directory.
 - The output limit applies to their results.

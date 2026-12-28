@@ -407,6 +407,8 @@ pi has more than 30 events. Handlers run in order, each sees the changes of the 
 - **`system` runs once per session**, while pi's event runs before each prompt: a later change would lose the cache.
 - **Left out:** `session_start` (64 packages), since an extension is built when fi starts; `context` and `before_provider_request`, which rewrite earlier messages; the events of a stream, which are for drawing.
 
+**Tools from extensions**, agreed on 2026-12-28. Before, `fi` was to list every source of tools in an enum. An extension that brings its own tools makes that list useless, and `fi-piext` becomes a layer over `fi-extension`. Adding and replacing follow pi: the tool of an extension replaces the built-in one of the same name, and between extensions the first wins. The `nushell` extension of pi-ext replaces pi's `bash` that way.
+
 **Verified** on 2026-12-28 with a subscription login and Sonnet 5.6, in a scratch project: fi read a PDF and quoted it, edited a file, followed the project's `AGENTS.md`, and rtk shortened `git status` and `git diff` through the `command` hook. The model asked for its two independent reads in one response. The three requests after the first read 9,277 tokens from the cache and 6 at full price.
 
 ## pi extensions
