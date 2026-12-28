@@ -254,6 +254,8 @@ This table is not comparable with the first: it replaces your real compactions w
 
 **Verified** on 2026-12-27 with a subscription login: `just live` passes, so the second turn reads the cache after a change of effort. Extra usage did not go up.
 
+**Continued sessions**, on 2026-12-28 with Sonnet 5.6: `fi -c` in a new process reads the cache, also after a change of effort, after `kill -9` during a command, and on a branch. After a change of model, nothing is read and fi says about how many tokens that cost.
+
 ## Retries
 
 Measured on your pi sessions: how long requests kept failing before one succeeded, without a new message from you.
