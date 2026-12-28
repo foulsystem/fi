@@ -1,3 +1,7 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
 //! `fi "<prompt>"`: one prompt, answered in a new session, or with `-c` or `-s` in a stored one.
 //! `fi entries`, `fi rm`, `fi login` and `fi logout`.
 

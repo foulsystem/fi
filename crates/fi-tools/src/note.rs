@@ -1,3 +1,7 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
 //! Whether files are still as the model saw them, and the notes that say which are not.
 //!
 //! A note is `<path> changed: <status>` followed by the text of a `read`, or `<path> changed`, or

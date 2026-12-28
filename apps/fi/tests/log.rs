@@ -1,3 +1,7 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
 //! What the log says of prompts answered with a real toolbox, and what it leaves out. It is a
 //! test binary of its own, and one test, since a process has one log.
 #![expect(

@@ -1,3 +1,7 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
 //! What the tools learn of files, live and from the entries, and what they say of it.
 
 use std::{fs, future, path::Path, sync::Arc, time::Duration};

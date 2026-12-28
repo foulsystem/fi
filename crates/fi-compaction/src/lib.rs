@@ -1,3 +1,7 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
 //! Compaction views: what was said so far, rendered from the entries, without a model. One module
 //! per algorithm, each with one function of the same signature.
 

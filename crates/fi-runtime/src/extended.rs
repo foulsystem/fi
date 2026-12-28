@@ -1,3 +1,7 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
 //! The tools of a session as the model meets them: with what the extensions change.
 
 use fi_core::{Call, Cancel, ToolOutput, ToolSpec, Tools};
