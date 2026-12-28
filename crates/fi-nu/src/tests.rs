@@ -94,6 +94,12 @@ async fn the_output_of_every_statement_is_in_order() {
 }
 
 #[tokio::test]
+async fn print_has_a_help_page() {
+    let help = Shell::new("help").out("help print").await;
+    assert!(help.contains("Write values to the output."), "{help}");
+}
+
+#[tokio::test]
 async fn an_error_is_shown_with_its_place() {
     let mut shell = Shell::new("error");
     for (source, shown) in [
@@ -232,6 +238,7 @@ async fn jobs_live_until_the_shell_goes() {
 async fn values_that_nuon_refuses_are_replaced() {
     let mut shell = Shell::new("values");
     for (source, written) in [
+        ("[0sec 1250ms]", "[\"0ns\",\"1.3sec\"]\n"),
         (
             "{a: 1.5sec, b: 90sec, c: -2ms, d: 3ns, e: 1hr}",
             "{a:\"1.5sec\",b:\"1.5min\",c:\"-2ms\",d:\"3ns\",e:\"1hr\"}\n",
