@@ -17,7 +17,7 @@ One binary, no required runtime dependency, built from a workspace of small crat
 | `fi-tools` | `read`, `edit`, `write`, and which lines of a file the model has seen | nothing | `similar`, `tempfile`, `base64` |
 | `fi-extension` | the [hooks](#extensions) of an extension, and fi's own extensions, one module each; the first is `rtk` | `fi-core` | `tokio` (`process`) |
 | `fi-compaction` | the compacted view, one module per algorithm | nothing | none |
-| `fi-runtime` | a working session: system prompt, built-in tools, `recall`, when to compact | all above except `fi-anthropic` | `globset`, `serde-saphyr` |
+| `fi-runtime` | a working session: system prompt, built-in tools, `recall`, when to compact | all above except `fi-anthropic` | `globset`, `ignore`, `serde-saphyr` |
 | `fi` | the binary: arguments, paths, choice of provider, printing | `fi-core`, `fi-store`, `fi-extension`, `fi-runtime`, `fi-anthropic` | `clap`, `toml`, `tempfile` |
 
 Later: `fi-mcp` (MCP servers), `fi-acp` (editors, through the Agent Client Protocol), `fi-pi` (pi session files), `fi-piext` (pi extensions) and `fi-tui`.
@@ -191,8 +191,9 @@ Built once, when a session starts, then [stored](#append-only):
 
 1. The first of these that exists and is not blank: the nearest `.fi/SYSTEM.md` from the working directory up to the root of the repository, if [trusted](#configuration); `~/.config/fi/SYSTEM.md`; fi's own prompt. A `SYSTEM.md` replaces all of fi's prompt, but nothing below.
 2. The instructions: those of `~/.config/fi/`, then, if trusted, those of each directory from the root of the repository down to the working directory. In each, `AGENTS.md`, or `CLAUDE.md` when there is none.
-3. The [skills](#skills), when there are any.
-4. The working directory.
+3. In a trusted repository, the paths of those below the working directory, without what git ignores: the 100 nearest. The model reads them before it works there.
+4. The [skills](#skills), when there are any.
+5. The working directory.
 
 ### Skills
 
