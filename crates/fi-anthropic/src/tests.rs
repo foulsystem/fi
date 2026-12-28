@@ -9,9 +9,9 @@ use anthropic::{
     types::beta::messages::BetaMessage,
 };
 use fi_core::{
-    Call, CallId, Cancel, Content, Effort, Entry, Event, Journal, Limits, Origin, Outcome, Part,
-    Preamble, Provider, ProviderId, Request, Stop, ToolOutput, ToolResult, ToolSpec, Tools, Turn,
-    Usage,
+    Call, CallId, Cancel, Compaction, Content, Effort, Entry, Event, Journal, Limits, Origin,
+    Outcome, Part, Preamble, Provider, ProviderId, Request, Stop, ToolOutput, ToolResult, ToolSpec,
+    Tools, Turn, Usage,
 };
 use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 use serde_json::{Value, json, value::RawValue};
@@ -296,6 +296,8 @@ async fn five_minutes_of_cache_change_only_the_lifetime() {
     hour["cache_control"]["ttl"] = json!("5m");
     assert_eq!(hour.to_string(), minutes.to_string());
     assert_eq!(hour_beta, minutes_beta);
+    assert_eq!(CacheLifetime::OneHour.duration().as_secs(), 3600);
+    assert_eq!(CacheLifetime::FiveMinutes.duration().as_secs(), 300);
 }
 
 #[tokio::test]
@@ -649,4 +651,26 @@ async fn the_first_text_or_tool_input_of_a_turn_is_timed_once() {
         })
         .collect();
     assert_eq!(timed, [2]);
+}
+
+#[tokio::test]
+async fn a_compacted_session_sends_its_view_then_the_prompt() {
+    let mock = MockHttpClient::new();
+    mock.push_message_stream(text("msg_1"));
+    let mut journal = Memory::default();
+    let view = Compaction::View("what was said".to_owned());
+    journal.append(&Entry::Compaction(view)).unwrap();
+    journal.append(&Entry::Effort(Effort::Low)).unwrap();
+    say(&mock, &echo(), &mut journal, "and now").await;
+
+    let body = mock.requests()[0].json();
+    // Two in the request: the API reads messages of the same role in a row as one.
+    assert_eq!(
+        body["messages"],
+        json!([
+            {"role": "user", "content": [{"type": "text", "text": "what was said"}]},
+            {"role": "user", "content": [{"type": "text", "text": "and now"}]},
+        ])
+    );
+    assert_eq!(body["output_config"], json!({"effort": "low"}));
 }

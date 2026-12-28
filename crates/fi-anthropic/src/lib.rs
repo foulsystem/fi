@@ -55,6 +55,17 @@ pub enum CacheLifetime {
     FiveMinutes,
 }
 
+impl CacheLifetime {
+    /// The same, as a time.
+    #[must_use]
+    pub fn duration(self) -> Duration {
+        match self {
+            Self::OneHour => Duration::from_hours(1),
+            Self::FiveMinutes => Duration::from_mins(5),
+        }
+    }
+}
+
 /// What the requests are sent with, which decides what they look like.
 #[derive(Clone, Copy, Debug)]
 enum Credential {

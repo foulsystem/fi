@@ -11,6 +11,7 @@ on:
       - main
     # `deep.yml` holds Valgrind's pin.
     paths:
+      - "crates/fi-compaction/**"
       - "crates/fi-core/**"
       - "crates/fi-store/**"
       - "crates/fi-tools/**"

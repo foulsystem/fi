@@ -15,12 +15,12 @@ use std::{
 };
 
 use diesel::{
-    Connection as _, ExpressionMethods as _, OptionalExtension as _, QueryDsl as _, QueryResult,
-    QueryableByName, RunQueryDsl as _, SelectableHelper as _, SqliteConnection,
+    Connection as _, ExpressionMethods as _, QueryDsl as _, QueryResult, QueryableByName,
+    RunQueryDsl as _, SelectableHelper as _, SqliteConnection,
     connection::SimpleConnection as _,
     dsl::{exists, max, select, sql},
     sql_query,
-    sql_types::{BigInt, Integer, Text},
+    sql_types::{BigInt, Integer, Nullable, Text},
 };
 // Builds SQLite into the program.
 use libsqlite3_sys as _;
@@ -29,7 +29,7 @@ use uuid::Uuid;
 
 use self::schema::{entry, session};
 use crate::{
-    NewSession, StoreError, Stored,
+    NewSession, Row, StoreError, Stored,
     jsonl::{now, v1 as line},
 };
 
@@ -47,6 +47,16 @@ with recursive path(id, parent, kind, body) as (
   union all
   select e.id, e.parent, e.kind, e.body from path p join entry e on e.id = p.parent where p.kind <> 'compaction'
 ) select kind, body from path order by id
+";
+
+/// From an entry of a session, or from its head, back to its first, oldest first.
+const HISTORY: &str = "
+with recursive path(id, parent, created_at, kind, body) as (
+  select e.id, e.parent, e.created_at, e.kind, e.body from session s
+  join entry e on e.id = coalesce(?2, s.head) and e.session = s.id where s.id = ?1
+  union all
+  select e.id, e.parent, e.created_at, e.kind, e.body from path p join entry e on e.id = p.parent
+) select id, created_at, kind, body from path order by id
 ";
 
 /// The database.
@@ -78,7 +88,20 @@ impl fmt::Debug for Connection {
 
 /// An entry as [`CONTEXT`] gives it.
 #[derive(QueryableByName)]
-struct Row {
+struct Current {
+    #[diesel(sql_type = Text)]
+    kind: String,
+    #[diesel(sql_type = Text)]
+    body: String,
+}
+
+/// An entry as [`HISTORY`] gives it.
+#[derive(QueryableByName)]
+struct Past {
+    #[diesel(sql_type = BigInt)]
+    id: i64,
+    #[diesel(sql_type = BigInt)]
+    created_at: i64,
     #[diesel(sql_type = Text)]
     kind: String,
     #[diesel(sql_type = Text)]
@@ -196,10 +219,11 @@ impl Database {
             let body: &RawValue = serde_json::from_str(&body).map_err(StoreError::Encode)?;
             let entry = line::Entry {
                 parent,
+                created_at: seconds(created_at),
                 kind: &kind,
                 body,
             };
-            lines.push_str(&line::entry(id, seconds(created_at), &entry));
+            lines.push_str(&line::entry(id, &entry));
         }
         lines.extend(head.map(line::head));
         out.write_all(lines.as_bytes()).map_err(StoreError::Write)
@@ -271,15 +295,18 @@ impl Journal {
         context(&self.connection, self.session)
     }
 
-    /// The kind and body of an entry of the session, on the branch of the head or not.
-    pub(crate) fn entry(&self, id: i64) -> Result<Option<(String, String)>, StoreError> {
-        entry::table
-            .find(id)
-            .filter(entry::session.eq(self.session))
-            .select((entry::kind, entry::body))
-            .first(&mut *self.connection.get())
-            .optional()
-            .map_err(|source| StoreError::Context(source.into()))
+    /// Each entry from the first to `to`, or to the head, oldest first. Nothing when `to` is not
+    /// one of the session.
+    pub(crate) fn history(&self, to: Option<i64>) -> Result<Vec<Row>, StoreError> {
+        let rows: Vec<Past> = sql_query(HISTORY)
+            .bind::<BigInt, _>(self.session)
+            .bind::<Nullable<BigInt>, _>(to)
+            .load(&mut *self.connection.get())
+            .map_err(|source| StoreError::Context(source.into()))?;
+        Ok(rows
+            .into_iter()
+            .map(|past| (past.id, seconds(past.created_at), past.kind, past.body))
+            .collect())
     }
 
     /// Moves the head to entry `id`. False when it is not one of the session.
@@ -322,7 +349,7 @@ impl Journal {
 
 /// The kind and body of each entry from the last compaction to the head of `session`, oldest first.
 fn context(connection: &Connection, session: i64) -> Result<Vec<(String, String)>, StoreError> {
-    let rows: Vec<Row> = sql_query(CONTEXT)
+    let rows: Vec<Current> = sql_query(CONTEXT)
         .bind::<BigInt, _>(session)
         .load(&mut *connection.get())
         .map_err(|source| StoreError::Context(source.into()))?;

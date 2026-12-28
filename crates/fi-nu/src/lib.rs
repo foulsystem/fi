@@ -54,6 +54,9 @@ pub enum NuError {
     /// Nushell did not start.
     #[error("cannot start Nushell")]
     Start(#[source] Box<ShellError>),
+    /// The startup script is not Nushell.
+    #[error("cannot parse the startup script of Nushell: {0}")]
+    Script(String),
     /// The log or the thread failed.
     #[error("cannot run the command")]
     Io(#[from] io::Error),
@@ -89,14 +92,16 @@ impl std::fmt::Debug for Nu {
 }
 
 impl Nu {
-    /// Starts in `cwd`, an absolute path, with the variables of `env` and no other.
+    /// Starts in `cwd`, an absolute path, with the variables of `env` and no other, and runs
+    /// `startup`: what it defines is there in every command.
     ///
     /// # Errors
     ///
-    /// When Nushell refuses its own setup.
+    /// When Nushell refuses its own setup, or `startup` fails.
     pub fn new(
         cwd: &Path,
         env: impl IntoIterator<Item = (String, String)>,
+        startup: &str,
     ) -> Result<Self, NuError> {
         let mut engine =
             nu_command::add_shell_command_context(nu_cmd_lang::create_default_context());
@@ -126,13 +131,13 @@ impl Nu {
         }
         engine.add_env_var("PWD".to_owned(), text(&cwd.to_string_lossy()));
         engine.generate_nu_constant();
-        Ok(Self {
-            state: State {
-                engine,
-                // `input` and its like fail at once instead of taking the terminal of the program.
-                stack: Stack::new().suppress_stdin(),
-            },
-        })
+        // `input` and its like fail at once instead of taking the terminal of the program.
+        let mut state = State {
+            engine,
+            stack: Stack::new().suppress_stdin(),
+        };
+        run_startup(&mut state, startup)?;
+        Ok(Self { state })
     }
 
     /// Runs `source`. What it prints and its last value go to `log`, which must be open for
@@ -269,6 +274,30 @@ impl Drop for Nu {
             }
         }
     }
+}
+
+/// Runs the startup script. Its value is dropped.
+fn run_startup(state: &mut State, source: &str) -> Result<(), NuError> {
+    let (block, delta) = {
+        let mut working = StateWorkingSet::new(&state.engine);
+        let block = nu_parser::parse(&mut working, None, source.as_bytes(), false);
+        if let Some(error) = working.parse_errors.first() {
+            return Err(NuError::Script(error.to_string()));
+        }
+        if let Some(error) = working.compile_errors.first() {
+            return Err(NuError::Script(error.to_string()));
+        }
+        (block, working.render())
+    };
+    state.engine.merge_delta(delta).map_err(start)?;
+    let State {
+        ref engine,
+        ref mut stack,
+    } = *state;
+    nu_engine::eval_block::<WithoutDebug>(engine, stack, &block, PipelineData::empty())
+        .and_then(|output| output.body.into_value(Span::unknown()))
+        .map_err(start)?;
+    Ok(())
 }
 
 fn start(error: ShellError) -> NuError {

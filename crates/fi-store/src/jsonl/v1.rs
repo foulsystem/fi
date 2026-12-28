@@ -13,6 +13,8 @@ pub(super) const VERSION: i64 = 1;
 #[derive(Debug)]
 pub(crate) struct Entry<'a> {
     pub(crate) parent: Option<i64>,
+    /// Seconds since 1970.
+    pub(crate) created_at: u64,
     pub(crate) kind: &'a str,
     pub(crate) body: &'a RawValue,
 }
@@ -40,8 +42,13 @@ pub(crate) fn header(session: &NewSession<'_>, created_at: u64) -> String {
 }
 
 /// The line of an entry.
-pub(crate) fn entry(id: i64, created_at: u64, entry: &Entry<'_>) -> String {
-    let Entry { parent, kind, body } = *entry;
+pub(crate) fn entry(id: i64, entry: &Entry<'_>) -> String {
+    let Entry {
+        parent,
+        created_at,
+        kind,
+        body,
+    } = *entry;
     let parent = json!(parent);
     one_line(&format!(
         r#"{{"id":{id},"parent":{parent},"created_at":{created_at},"{kind}":{body}}}"#
@@ -80,9 +87,13 @@ pub(super) fn line(json: &[u8]) -> Option<Line<'_>> {
     }
     let id: i64 = serde_json::from_str(fields.remove("id")?.get()).ok()?;
     let parent: Option<i64> = serde_json::from_str(fields.remove("parent")?.get()).ok()?;
-    fields.remove("created_at")?;
+    let created_at: u64 = serde_json::from_str(fields.remove("created_at")?.get()).ok()?;
     let (kind, body) = fields.pop_first()?;
-    fields
-        .is_empty()
-        .then_some(Line::Entry(id, Entry { parent, kind, body }))
+    let entry = Entry {
+        parent,
+        created_at,
+        kind,
+        body,
+    };
+    fields.is_empty().then_some(Line::Entry(id, entry))
 }

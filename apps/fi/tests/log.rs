@@ -11,15 +11,15 @@ use std::{
     path::Path,
     process,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use fi::log::{Level, Log};
 use fi_core::{
-    Call, CallId, Effort, Events, Limits, Outcome, Part, Provider, ProviderId, Request, Stop, Turn,
-    Usage,
+    Call, CallId, Effort, Events, Outcome, Part, Provider, ProviderId, Request, Stop, Turn, Usage,
 };
 use fi_extension::Extensions;
-use fi_runtime::{Extended, NewSession, Toolbox};
+use fi_runtime::{Extended, Limits, NewSession, Toolbox};
 use fi_store::{Format, Store};
 use serde_json::{Value, json, value::RawValue};
 use tokio::sync::{mpsc, watch};
@@ -132,12 +132,16 @@ async fn answer_two_prompts(log: &Log, scratch: &Path, cwd: &Path) -> Vec<i64> {
         sessions.push(session.id());
         let path = [("PATH".to_owned(), "/usr/bin:/bin".to_owned())];
         let shared = Arc::clone(&extensions);
-        let tools = Toolbox::new(session.directory(), cwd, path, shared, false, true).unwrap();
+        let tools =
+            Toolbox::new(&session, Path::new("fi"), cwd, path, shared, false, true).unwrap();
         let (events, _shown) = mpsc::unbounded_channel();
         let (_cancel, cancelled) = watch::channel(false);
-        let mut limits = Limits {
+        // Below the first turn of each prompt, so that each compacts.
+        let limits = Limits {
             turns: 9,
-            context: u64::MAX,
+            limit: 5,
+            idle_limit: 5,
+            cache_lifetime: Duration::ZERO,
         };
         let ended = fi_runtime::prompt(
             &Script(Mutex::new(turns.into())),
@@ -147,7 +151,7 @@ async fn answer_two_prompts(log: &Log, scratch: &Path, cwd: &Path) -> Vec<i64> {
             },
             &mut session,
             Some(MARKER.to_owned()),
-            &mut limits,
+            limits,
             &events,
             &cancelled,
         )
@@ -184,6 +188,7 @@ fn check_metrics(lines: &[Value], tool_bytes: &Value) {
         ),
         ("fi_tool_seconds", "tool=nu", "count", &[1]),
         ("fi_tool_output_bytes", "tool=nu", "count", &[1]),
+        ("fi_compactions_total", "method=vcc", "value", &[1, 1]),
     ] {
         let counted: Vec<u64> = measured(lines, metric, labels)
             .iter()
@@ -270,6 +275,17 @@ async fn the_log_says_what_a_prompt_did_and_none_of_its_text() {
 
     check_metrics(&lines, &tools[0]["span"]["bytes"]);
 
+    let compactions = closed(&lines, "compaction");
+    assert_eq!(
+        compactions.iter().map(|line| of(line)).collect::<Vec<_>>(),
+        [first, second]
+    );
+    assert_eq!(compactions[0]["span"]["method"], "vcc");
+    assert_eq!(compactions[0]["span"]["tokens"], 10_u64);
+    // The effort, the message, the response and its result.
+    assert_eq!(compactions[0]["span"]["entries"], 4_u64);
+    assert!(compactions[0]["span"]["bytes"].as_u64() > Some(0));
+
     let stored: Vec<&Value> = lines
         .iter()
         .filter(|line| line["message"] == "stored" && of(line) == first)
@@ -278,7 +294,17 @@ async fn the_log_says_what_a_prompt_did_and_none_of_its_text() {
         .iter()
         .filter_map(|line| line["kind"].as_str())
         .collect();
-    assert_eq!(kinds, ["user", "assistant", "results", "assistant"]);
+    assert_eq!(
+        kinds,
+        [
+            "user",
+            "assistant",
+            "results",
+            "compaction",
+            "effort",
+            "assistant"
+        ]
+    );
     assert!(stored.iter().all(|line| line["entry"].is_i64()));
 
     fs::remove_dir_all(&scratch).unwrap();

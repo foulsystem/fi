@@ -1,0 +1,21 @@
+[package]
+name = "fi-compaction"
+description = "What was said in a session, rendered from its entries in a limited size."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dev-dependencies]
+gungraun.workspace = true
+proptest.workspace = true
+
+# Under gungraun: `just gungraun`.
+[[bench]]
+name = "view"
+harness = false
+
+[lints]
+workspace = true

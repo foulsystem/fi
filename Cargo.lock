@@ -1434,6 +1434,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "fi-compaction"
+version = "0.0.0"
+dependencies = [
+ "gungraun",
+ "proptest",
+]
+
+[[package]]
 name = "fi-core"
 version = "0.0.0"
 dependencies = [
@@ -1476,11 +1484,13 @@ dependencies = [
 name = "fi-runtime"
 version = "0.0.0"
 dependencies = [
+ "fi-compaction",
  "fi-core",
  "fi-extension",
  "fi-nu",
  "fi-store",
  "fi-tools",
+ "metrics",
  "proptest",
  "serde_json",
  "thiserror 2.0.24",

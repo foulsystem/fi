@@ -1,0 +1,379 @@
+use std::{
+    collections::VecDeque,
+    convert::Infallible,
+    env, fs, future,
+    path::{Path, PathBuf},
+    process,
+    sync::{Arc, Mutex},
+    time::{Duration, SystemTime},
+};
+
+use fi_core::{
+    Call, CallId, Compaction, Content, Effort, Entry, Events, Journal as _, Origin, Outcome, Part,
+    Provider, ProviderId, Request, Stop, ToolResult, Turn, Usage,
+};
+use fi_extension::Extensions;
+use fi_store::{Format, Record, Session, Store};
+use serde_json::value::RawValue;
+use tokio::sync::{mpsc, watch};
+
+use super::{HEADER, Limits, view};
+use crate::{Extended, Toolbox, prompt};
+
+const HOUR: Duration = Duration::from_hours(1);
+
+fn raw() -> Box<RawValue> {
+    RawValue::from_string("{}".to_owned()).unwrap()
+}
+
+/// A usage of `tokens` in all.
+fn usage(tokens: u64) -> Usage {
+    Usage {
+        input: tokens - 3,
+        output: 1,
+        cache_read: 1,
+        cache_write: 1,
+    }
+}
+
+fn call(id: &str) -> Part {
+    Part::Call(Call {
+        id: CallId::new(id),
+        name: "read".to_owned(),
+        input: RawValue::from_string(r#"{"path":"a.txt"}"#.to_owned()).unwrap(),
+    })
+}
+
+fn assistant(parts: Vec<Part>, tokens: u64) -> Entry {
+    Entry::Assistant {
+        origin: Origin {
+            provider: ProviderId::new("script"),
+            model: "m".to_owned(),
+        },
+        parts,
+        native: raw(),
+        usage: usage(tokens),
+    }
+}
+
+fn text(text: &str) -> Content {
+    Content::Text(text.to_owned())
+}
+
+fn result(call: &str, content: Vec<Content>, failed: bool) -> ToolResult {
+    ToolResult {
+        call: CallId::new(call),
+        content,
+        failed,
+    }
+}
+
+fn compaction() -> Entry {
+    Entry::Compaction(Compaction::View("an earlier view".to_owned()))
+}
+
+fn record(id: i64, seconds: u64, entry: Entry) -> Record {
+    Record {
+        id,
+        created_at: SystemTime::UNIX_EPOCH + Duration::from_secs(seconds),
+        entry,
+    }
+}
+
+/// Entries numbered from 1.
+fn records(entries: Vec<Entry>) -> Vec<Record> {
+    (1..)
+        .zip(entries)
+        .map(|(id, entry)| record(id, 0, entry))
+        .collect()
+}
+
+/// A prompt, two rounds of calls, and the results of the last one.
+fn calls() -> Vec<Entry> {
+    let image = Content::Media {
+        mime: "image/png".to_owned(),
+        data: "AAAA".to_owned(),
+    };
+    vec![
+        Entry::Effort(Effort::High),
+        Entry::User(vec![text("read it"), text("a.txt changed")]),
+        assistant(
+            vec![Part::Text("I do.".to_owned()), call("a"), call("b")],
+            9,
+        ),
+        Entry::Results(vec![
+            result("a", vec![text("old output")], false),
+            result("b", vec![text("old error")], true),
+        ]),
+        assistant(vec![call("c"), call("d")], 9),
+        Entry::Results(vec![
+            result("c", vec![text("status"), text("latest")], false),
+            result("d", vec![image], false),
+        ]),
+    ]
+}
+
+#[test]
+fn between_calls_the_view_has_the_latest_results_and_no_older_one() {
+    let read = r#"read {"path":"a.txt"}"#;
+    let expected = format!(
+        "#2 user\nread it\n\n\
+         #3 assistant\nI do.\n{read}\n{read} (failed)\n\n\
+         #5 assistant\n{read}\n\n\
+         #6 output\nstatus\nlatest\n\n\
+         #5 assistant\n{read}\n\n\
+         #6 output\n[image/png, not seen yet: call the tool again]\n"
+    );
+    let mut entries = calls();
+    assert_eq!(view(&records(entries.clone()), 4096), expected);
+    // Whether or not fi ended right after it compacted.
+    entries.extend([compaction(), Entry::Effort(Effort::High)]);
+    assert_eq!(view(&records(entries.clone()), 4096), expected);
+    // Once they are answered, they are gone.
+    entries.push(assistant(vec![Part::Text("Done.".to_owned())], 9));
+    let answered = view(&records(entries), 4096);
+    assert!(!answered.contains("output"), "{answered}");
+    assert!(answered.ends_with("\nDone.\n"), "{answered}");
+}
+
+#[test]
+fn compacting_twice_gives_what_compacting_once_gives() {
+    let mut twice = records(calls());
+    let mut once = records(calls());
+    twice.push(record(7, 0, compaction()));
+    twice.push(record(8, 0, Entry::Effort(Effort::High)));
+    for history in [&mut twice, &mut once] {
+        history.push(record(9, 0, assistant(vec![call("e")], 9)));
+        let answer = result("e", vec![text("new")], false);
+        history.push(record(10, 0, Entry::Results(vec![answer])));
+    }
+    assert_eq!(view(&twice, 4096), view(&once, 4096));
+}
+
+#[test]
+fn a_context_passes_above_its_limit_or_the_idle_one_once_the_cache_expired() {
+    let history = [
+        record(1, 100, Entry::User(vec![text("go")])),
+        record(2, 150, assistant(vec![call("a")], 1000)),
+        record(3, 155, Entry::Results(Vec::new())),
+    ];
+    let at = |seconds| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
+    let passed = |limit, idle_limit, now, history: &[Record]| {
+        let limits = Limits {
+            turns: 1,
+            limit,
+            idle_limit,
+            cache_lifetime: Duration::from_secs(60),
+        };
+        limits.passed(history, at(now))
+    };
+    assert!(passed(999, 999, 100, &history));
+    assert!(!passed(1000, 1000, 1000, &history));
+    // The lifetime counts from the start of the request, not from the response.
+    assert!(passed(1000, 999, 160, &history));
+    assert!(!passed(1000, 999, 159, &history));
+    // Without a response there is nothing to compact.
+    assert!(!passed(0, 0, 1000, &history[..1]));
+    let compacted = [
+        record(1, 100, assistant(Vec::new(), 1000)),
+        record(2, 100, compaction()),
+    ];
+    assert!(!passed(0, 0, 1000, &compacted));
+}
+
+/// Gives its turns in order.
+struct Script(Mutex<VecDeque<Turn>>);
+
+impl Provider for Script {
+    type Error = Infallible;
+
+    fn id(&self) -> ProviderId {
+        ProviderId::new("script")
+    }
+
+    fn model(&self) -> &'static str {
+        "m"
+    }
+
+    fn turn(
+        &self,
+        _: Request<'_>,
+        _: &Events,
+    ) -> impl Future<Output = Result<Turn, Infallible>> + Send {
+        future::ready(Ok(self.0.lock().unwrap().pop_front().unwrap()))
+    }
+}
+
+/// A turn that reads `a.txt` and reports `tokens` in the context.
+fn reads(id: &str, tokens: u64) -> Turn {
+    Turn {
+        parts: vec![call(id)],
+        native: raw(),
+        stop: Stop::Tools,
+        usage: usage(tokens),
+    }
+}
+
+fn done() -> Turn {
+    Turn {
+        parts: vec![Part::Text("done".to_owned())],
+        native: raw(),
+        stop: Stop::Done,
+        usage: usage(10),
+    }
+}
+
+const LINES: &str = "the first line of this file\nthe second line of this file\nthe third line of this file\n\
+                     the fourth line of this file\nthe fifth line of this file\nthe sixth line of this file\n";
+
+/// A new session with `a.txt` in its working directory, and its tools.
+fn scratch(name: &str) -> (Session, Toolbox, PathBuf) {
+    let dir = env::temp_dir().join(format!("fi-compact-{}-{name}", process::id()));
+    drop(fs::remove_dir_all(&dir));
+    let store = Store::open(&dir).unwrap();
+    // Enough lines that `read` leaves them out once they are shown.
+    fs::write(dir.join("a.txt"), LINES).unwrap();
+    let session = store.create(Format::Sqlite, &dir, "system", &[]).unwrap();
+    let extensions = Arc::new(Extensions::default());
+    let tools = Toolbox::new(&session, Path::new("fi"), &dir, [], extensions, false, true).unwrap();
+    (session, tools, dir)
+}
+
+async fn run(
+    session: &mut Session,
+    tools: &Toolbox,
+    turns: Vec<Turn>,
+    message: Option<&str>,
+    limits: Limits,
+) -> Outcome {
+    let (events, _shown) = mpsc::unbounded_channel();
+    let (_sender, cancel) = watch::channel(false);
+    let extensions = Extensions::default();
+    let tools = Extended {
+        tools,
+        extensions: &extensions,
+    };
+    let provider = Script(Mutex::new(turns.into()));
+    let message = message.map(str::to_owned);
+    prompt(
+        &provider, &tools, session, message, limits, &events, &cancel,
+    )
+    .await
+    .unwrap()
+}
+
+/// The view of a compaction.
+fn view_of(entry: &Entry) -> &str {
+    let Entry::Compaction(Compaction::View(ref view)) = *entry else {
+        panic!("not a view: {entry:?}");
+    };
+    assert!(view.starts_with(HEADER), "{view}");
+    view
+}
+
+#[test]
+fn a_view_fills_160_kib_when_the_limit_is_above() {
+    let (mut session, tools, dir) = scratch("most");
+    // Four fit, with their headings.
+    let long = "x".repeat(40_000);
+    for _ in 0..10_u8 {
+        session.append(&Entry::User(vec![text(&long)])).unwrap();
+    }
+    let (events, _shown) = mpsc::unbounded_channel();
+    super::now(&mut session, &tools, 200_000, &events).unwrap();
+    let context = session.context().unwrap();
+    assert_eq!(view_of(&context[0]).matches(&long).count(), 4);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_prompt_compacts_first_when_a_limit_is_passed() {
+    for (limit, idle_limit, cache_lifetime, compacts) in [
+        (999, 999, HOUR, true),
+        (1000, 1000, Duration::ZERO, false),
+        (1000, 999, Duration::ZERO, true),
+        (1000, 999, HOUR, false),
+    ] {
+        for message in [Some("next"), None] {
+            let (mut session, tools, dir) = scratch("start");
+            for entry in [
+                Entry::Effort(Effort::Low),
+                Entry::User(vec![text("go")]),
+                assistant(vec![call("a")], 1000),
+                Entry::Results(vec![result("a", vec![text("out")], false)]),
+            ] {
+                session.append(&entry).unwrap();
+            }
+            let limits = Limits {
+                turns: 9,
+                limit,
+                idle_limit,
+                cache_lifetime,
+            };
+            run(&mut session, &tools, vec![done()], message, limits).await;
+
+            let context = session.context().unwrap();
+            let case = format!("{limit} {idle_limit} {cache_lifetime:?} {message:?}");
+            if compacts {
+                // The view, the effort, the message if there is one, and the answer.
+                assert_eq!(context.len(), 3 + usize::from(message.is_some()), "{case}");
+                let view = view_of(&context[0]);
+                assert!(view.contains("#4 output\nout\n"), "{view}");
+                assert!(!view.contains("next"), "{view}");
+                assert!(matches!(context[1], Entry::Effort(Effort::Low)), "{case}");
+            } else {
+                assert_eq!(context.len(), 5 + usize::from(message.is_some()), "{case}");
+            }
+            fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_full_context_is_compacted_and_the_loop_goes_on() {
+    let (mut session, tools, dir) = scratch("full");
+    session.append(&Entry::Effort(Effort::High)).unwrap();
+    let limits = Limits {
+        turns: 9,
+        limit: 999,
+        idle_limit: 999,
+        cache_lifetime: HOUR,
+    };
+    let turns = vec![reads("a", 1000), reads("b", 10), done()];
+
+    let outcome = run(&mut session, &tools, turns, Some("go"), limits).await;
+
+    assert_eq!(outcome, Outcome::Done);
+    let context = session.context().unwrap();
+    let [
+        ref compacted,
+        Entry::Effort(Effort::High),
+        Entry::Assistant { .. },
+        Entry::Results(ref again),
+        Entry::Assistant { .. },
+    ] = context[..]
+    else {
+        panic!("unexpected entries: {context:?}");
+    };
+    assert!(view_of(compacted).contains(LINES));
+    // The model no longer sees the file, so the same `read` returns every line of it.
+    assert_eq!(again[0].content[1], text(LINES));
+
+    // The turns before a compaction and after it count together.
+    let limits = Limits { turns: 3, ..limits };
+    let turns = vec![reads("c", 1000), reads("d", 1000), reads("e", 1000)];
+    let before = session.history(None).unwrap().len();
+    let outcome = run(&mut session, &tools, turns, Some("more"), limits).await;
+    assert_eq!(outcome, Outcome::MaxTurns);
+    let history = session.history(None).unwrap();
+    let count = |wanted: fn(&Entry) -> bool| {
+        history
+            .iter()
+            .skip(before)
+            .filter(|record| wanted(&record.entry))
+            .count()
+    };
+    assert_eq!(count(|entry| matches!(*entry, Entry::Assistant { .. })), 3);
+    assert_eq!(count(|entry| matches!(*entry, Entry::Compaction(_))), 2);
+    fs::remove_dir_all(&dir).unwrap();
+}
