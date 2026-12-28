@@ -7,6 +7,11 @@ Output
   `^cmd | complete`, which returns stdout, stderr and exit_code.
 - Commands have no terminal and no stdin.
 
+Search
+- `^rg 'a|b'` searches the contents of files, and leaves out those git ignores. Without rg:
+  `idx init . --wait --no-watch | ignore; idx search --regex 'a|b' --limit 1000`. Run both
+  each time: the index does not follow changes.
+
 From bash
 - `a && b`         a; b
 - `a || b`         try { a } catch { b }

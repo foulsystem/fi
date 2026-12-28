@@ -411,6 +411,22 @@ pi has more than 30 events. Handlers run in order, each sees the changes of the 
 
 **Verified** on 2026-12-28 with a subscription login and Sonnet 5.6, in a scratch project: fi read a PDF and quoted it, edited a file, followed the project's `AGENTS.md`, and rtk shortened `git status` and `git diff` through the `command` hook. The model asked for its two independent reads in one response. The three requests after the first read 9,277 tokens from the cache and 6 at full price.
 
+## Searching files
+
+The model runs `rg` through `nu`. In 91,832 shell calls of your pi sessions, about 21,600 name `rg` and 11,700 `grep`.
+
+**ripgrep's code in fi, rejected** on 2026-12-28. Only its search engine is a library; its options belong to the program, so fi would have to write them again. It is not faster: 33 to 66 ms on Nushell's repository, against 39 to 46 ms for the program.
+
+**Without `rg`**, Nushell's own `idx` does it, and is already compiled in. It gives the same number of matches. Indexing and searching in one call takes 58 to 76 ms on Nushell's repository and 184 to 295 ms on pi's.
+
+The guide asks for a new index each time, and fi starts none itself, for three reasons:
+
+- **The watcher is late.** Right after a file was replaced, a search returned its new line cut at the old length, and missed a new file. Both were right between 0.1 and 0.5 s later. An `edit` and a search in one response would fall in that gap, and `idx` has no command to update one file.
+- **One index per process.** A second session that searches gets the files of the first one, without an error.
+- **Most sessions would not use it**, since `rg` is there.
+
+`idx search` stops at 50 matches unless told otherwise, and does not say so: hence `--limit`.
+
 ## Deleting a session
 
 Measured on 2026-12-28 on a database of 490 MB, 200 sessions of 600 entries: deleting one session takes 63 s with foreign keys on, and 0.4 s with them off. `entry.parent` has no index, so SQLite looks for children in the whole table for each deleted entry. An index would cost space and time on every append, for something done rarely. The deletion removes every entry of the session, and an entry never has a parent in another session, so nothing is left dangling: `pragma foreign_key_check` finds nothing.
