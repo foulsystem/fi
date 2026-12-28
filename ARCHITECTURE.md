@@ -236,6 +236,8 @@ pub trait Provider {
 pub trait Tools {
     fn specs(&self) -> &[ToolSpec];
     fn run(&self, call: &Call, cancel: &Cancel) -> impl Future<Output = ToolOutput> + Send;
+    /// Learns what is stored for a call. Does nothing by default.
+    fn seen(&self, call: &Call, output: &ToolOutput) {}
 }
 
 pub trait Journal {
@@ -515,10 +517,10 @@ PDFs need no `read_pdf` tool: Claude reads them directly. `read` refuses a file 
 `fi-tools` knows which lines of which file are in the context, and at which numbers they were shown. Three things use it:
 
 - **`read` leaves out what was already shown**, compared by content, so lines that moved still count. The first text lists the ranges: `lines 1-900 of 900; already shown: 1-10, 12-500 (as 11-499)`. In the second, one line stands for each range. Runs shorter than 5 lines are sent. The same `read` again returns everything, for a model that no longer finds the earlier text.
-- **A note after `nu`** names the files that no longer match what the model saw. It has the form of a `read` of the file when that takes at most 2 KiB, else only the name.
+- **A note** names each file that no longer matches what the model saw. It has the form of a `read` when the model knew the whole file and the reply takes at most 2 KiB, else it is only the name. It is added to the result of a `nu` call, and to the user's next message for what changed between two prompts.
 - **`write` refuses** to replace a file that changed since the model saw it, and returns the same note.
 
-Nothing is stored for this. The state is computed from the entries: `read` results, notes, and the input of successful `write` and `edit` calls. The same functions run on a live call and on a stored one, so a resumed or branched session gets the same state. An `edit` whose `old` is not within the known lines makes fi forget the file, which only costs a full `read`. A compaction empties the state, since the text is no longer in the context.
+Nothing is stored for this. The state is computed from the entries: `read` results, notes, and the input of successful `write` and `edit` calls. The same function takes a live call and a stored one: the loop gives the tools each call as the model wrote it, with the output as stored, so a hook that changed either cannot make the two differ. A resumed or branched session gets the same state. An `edit` whose `old` is not within the known lines makes fi forget the file, which only costs a full `read`. A compaction empties the state, since the text is no longer in the context.
 
 ### Nushell
 
