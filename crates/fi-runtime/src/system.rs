@@ -1,3 +1,7 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
 //! The system prompt of a new session: fi's prompt or the `SYSTEM.md` that replaces it, the
 //! `APPEND_SYSTEM.md`, the instructions, the list of skills, and the working directory. From the project, only what the
 //! user trusts.

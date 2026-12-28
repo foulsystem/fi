@@ -1,3 +1,7 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
 # `recall`: the entries of this session, read through `fi entries`. fi-runtime puts in the path of
 # fi and the number of the session.
 

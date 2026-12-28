@@ -1,3 +1,7 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
 //! What the model has seen of files: the lines that are in its context, with their numbers.
 //!
 //! Only what a stored entry holds changes it, and no file is looked at, so the same entries always

@@ -1,3 +1,7 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
 //! The line that says what a `read` gave, written by `read` and read back from stored entries.
 //!
 //! `lines 1-900 of 900; already shown: 1-10, 12-500 (as 11-499), continue at offset 901`

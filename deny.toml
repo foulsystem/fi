@@ -12,6 +12,8 @@ ignore = [
 yanked = "deny"
 
 [licenses]
+# The crates of fi, which are not published: `allow` is for the dependencies.
+private = { ignore = true }
 allow = ["Apache-2.0", "BSD-3-Clause", "ISC", "MIT", "Unicode-3.0", "Zlib"]
 # Each only for the crates of Nushell that need it.
 exceptions = [

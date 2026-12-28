@@ -1,3 +1,7 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
 //! What fi sends. Everything but `messages` and `diagnostics` is the same all session, so that
 //! each request finds the previous one in the prompt cache. What a subscription changes is in
 //! `claude_code`.

@@ -1,3 +1,7 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
 //! The loop's contracts: what a provider, a set of tools and a journal must do.
 
 use std::{error::Error, future::Future, time::Duration};

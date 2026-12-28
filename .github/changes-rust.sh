@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
 # For GITHUB_OUTPUT: `rust=false` if nothing changed that the build or the tests read, and `check=false` if only
 # documentation did, which `just ci` does not read either. Else true.
 # Always true but on a pull request, whose checkout is the merge commit and its parents: the first is the base.

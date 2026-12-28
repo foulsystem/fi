@@ -1,3 +1,7 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
 //! All sessions in `fi.db`. Its schema has one module per version, each changing what the one
 //! before it left. A released module never changes, so every database gets the same schema, new
 //! or old.
