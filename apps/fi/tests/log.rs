@@ -131,7 +131,8 @@ async fn answer_two_prompts(log: &Log, scratch: &Path, cwd: &Path) -> Vec<i64> {
         let (mut session, _) = fi_runtime::start(store, new, &extensions).await.unwrap();
         sessions.push(session.id());
         let path = [("PATH".to_owned(), "/usr/bin:/bin".to_owned())];
-        let tools = Toolbox::new(session.directory(), cwd, path, Arc::clone(&extensions)).unwrap();
+        let shared = Arc::clone(&extensions);
+        let tools = Toolbox::new(session.directory(), cwd, path, shared, false).unwrap();
         let (events, _shown) = mpsc::unbounded_channel();
         let (_cancel, cancelled) = watch::channel(false);
         let mut limits = Limits {
@@ -145,7 +146,7 @@ async fn answer_two_prompts(log: &Log, scratch: &Path, cwd: &Path) -> Vec<i64> {
                 extensions: &extensions,
             },
             &mut session,
-            MARKER.to_owned(),
+            Some(MARKER.to_owned()),
             &mut limits,
             &events,
             &cancelled,

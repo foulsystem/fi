@@ -7,7 +7,10 @@ use std::{
     ops::Range,
     os::unix::fs::OpenOptionsExt as _,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -142,12 +145,15 @@ pub struct Toolbox {
     directory: PathBuf,
     /// Where a relative path starts.
     cwd: PathBuf,
+    /// Whether the next command that runs has to say that the shell is new.
+    new_shell: AtomicBool,
 }
 
 impl Toolbox {
     /// Starts a Nushell in `cwd`, an absolute path, with the variables of `env` and no other. The
     /// full output of each call is saved in `directory`, that of the session. The external
-    /// commands go through `extensions`.
+    /// commands go through `extensions`. In a `resumed` session, the first command that runs says
+    /// that what earlier ones left in the shell is gone.
     ///
     /// # Errors
     ///
@@ -157,6 +163,7 @@ impl Toolbox {
         cwd: &Path,
         env: impl IntoIterator<Item = (String, String)>,
         extensions: Arc<Extensions>,
+        resumed: bool,
     ) -> Result<Self, NuError> {
         let shell = Nu::new(cwd, env)?;
         Ok(Self {
@@ -165,6 +172,7 @@ impl Toolbox {
             extensions,
             directory: directory.to_owned(),
             cwd: cwd.to_owned(),
+            new_shell: AtomicBool::new(resumed),
         })
     }
 
@@ -222,6 +230,12 @@ impl Toolbox {
         let stop = async { why = Some(must_stop(cancel, timeout, &watched).await) };
         let ended = nu.run(&source, log, stop).await.map_err(ToolError::Run)?;
         let mut text = limited(&path).map_err(|source| ToolError::Output { path, source })?;
+        if self.new_shell.swap(false, Ordering::Relaxed) {
+            let cwd = self.cwd.display();
+            text = format!(
+                "new shell in {cwd}: earlier variables, definitions and cd are gone\n{text}"
+            );
+        }
         if let Some(why) = why {
             if !text.ends_with('\n') {
                 text.push('\n');

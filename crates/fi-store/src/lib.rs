@@ -1404,22 +1404,24 @@ mod tests {
                 .unwrap()
                 .as_secs()
         };
-        let scratch = Scratch::new("times", Format::Jsonl);
-        let before = now();
-        let mut session = scratch.session();
-        session.append(&text("a")).unwrap();
-        let after = now();
-        let file = fs::read_to_string(scratch.file(session.id())).unwrap();
-        let times: Vec<u64> = file
-            .lines()
-            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
-            .filter_map(|line| line["created_at"].as_u64())
-            .collect();
-        assert_eq!(times.len(), 2);
-        assert!(
-            times.iter().all(|time| (before..=after).contains(time)),
-            "{times:?}"
-        );
+        for format in [Format::Sqlite, Format::Jsonl] {
+            let scratch = Scratch::new("times", format);
+            let before = now();
+            let mut session = scratch.session();
+            session.append(&text("a")).unwrap();
+            let after = now();
+            let times: Vec<u64> = scratch
+                .exported(session.id())
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .filter_map(|line| line["created_at"].as_u64())
+                .collect();
+            assert_eq!(times.len(), 2);
+            assert!(
+                times.iter().all(|time| (before..=after).contains(time)),
+                "{times:?}"
+            );
+        }
     }
 
     #[test]

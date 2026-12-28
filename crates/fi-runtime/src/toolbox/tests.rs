@@ -50,7 +50,7 @@ impl Scratch {
         let env = [("PATH".to_owned(), PATH.to_owned())];
         let extensions = Arc::new(Extensions(vec![extension]));
         let session = self.0.join("session");
-        Toolbox::new(&session, &self.0.join("cwd"), env, extensions).unwrap()
+        Toolbox::new(&session, &self.0.join("cwd"), env, extensions, false).unwrap()
     }
 }
 
@@ -147,6 +147,7 @@ async fn a_prompt_runs_nu_and_keeps_its_variables() {
         &cwd,
         [("PATH".to_owned(), PATH.to_owned())],
         Arc::clone(&extensions),
+        false,
     )
     .unwrap();
     let names: Vec<&str> = tools
@@ -184,7 +185,7 @@ async fn a_prompt_runs_nu_and_keeps_its_variables() {
             extensions: &extensions,
         },
         &mut session,
-        "hi".to_owned(),
+        Some("hi".to_owned()),
         &mut limits,
         &events,
         &cancel,
@@ -219,6 +220,28 @@ async fn a_prompt_runs_nu_and_keeps_its_variables() {
         second.iter().map(line).collect::<Vec<_>>(),
         [r#"b false "42\n""#]
     );
+}
+
+#[tokio::test]
+async fn a_resumed_session_says_once_that_its_shell_is_new() {
+    let scratch = Scratch::new("new-shell");
+    let (session, cwd) = (scratch.0.join("session"), scratch.0.join("cwd"));
+    let env = [("PATH".to_owned(), PATH.to_owned())];
+    let tools = Toolbox::new(&session, &cwd, env, Arc::default(), true).unwrap();
+    // A call cancelled before it ran leaves the line for the next one.
+    let (_sender, cancel) = watch::channel(true);
+    let cancelled = answer(&tools, &call("c", "nu", r#"{"command":"1"}"#), &cancel).await;
+    assert_eq!(cancelled, (true, "cancelled by user".to_owned()));
+    let (failed, text) = nu(&tools, "^false").await;
+    assert!(failed);
+    let line = format!(
+        "new shell in {}: earlier variables, definitions and cd are gone\n",
+        cwd.display()
+    );
+    assert!(text.starts_with(&line), "{text}");
+    let saved = fs::read_to_string(session.join("1.txt")).unwrap();
+    assert_eq!(text, line + &saved);
+    assert_eq!(nu(&tools, "1").await, (false, "1\n".to_owned()));
 }
 
 #[tokio::test]
