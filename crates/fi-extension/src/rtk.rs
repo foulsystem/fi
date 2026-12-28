@@ -16,7 +16,7 @@ const ANSWER: Duration = Duration::from_secs(2);
 
 /// rtk, as the commands would find it.
 #[derive(Debug)]
-pub(crate) struct Rtk {
+pub struct Rtk {
     cwd: PathBuf,
     env: Vec<(String, String)>,
     /// rtk is turned off, or was not found: it is not looked for again.
@@ -24,7 +24,10 @@ pub(crate) struct Rtk {
 }
 
 impl Rtk {
-    pub(crate) fn new(cwd: &Path, env: Vec<(String, String)>, enabled: bool) -> Self {
+    /// The rtk that commands run in `cwd` with the variables of `env` would find. It is not
+    /// started unless `enabled`.
+    #[must_use]
+    pub fn new(cwd: &Path, env: Vec<(String, String)>, enabled: bool) -> Self {
         Self {
             cwd: cwd.to_owned(),
             env,
@@ -32,9 +35,9 @@ impl Rtk {
         }
     }
 
-    /// `source` with `rtk` in front of the commands it takes among `externals`, the ranges of
-    /// [`fi_nu::Nu::externals`].
-    pub(crate) async fn rewrite(&mut self, source: &str, externals: &[Range<usize>]) -> String {
+    /// `source` with `rtk` in front of the commands it takes among `externals`, the ranges of its
+    /// external commands, in order and apart.
+    pub async fn rewrite(&mut self, source: &str, externals: &[Range<usize>]) -> String {
         let mut accepted: Vec<Range<usize>> = Vec::new();
         for range in externals.iter().rev() {
             if self.off {

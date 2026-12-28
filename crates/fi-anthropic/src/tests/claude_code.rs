@@ -193,6 +193,55 @@ async fn a_tool_of_claude_code_keeps_its_own_name_in_parts() {
 }
 
 #[tokio::test]
+async fn every_tool_of_fi_streams_its_input_and_keeps_its_name() {
+    let mock = MockHttpClient::new();
+    let scratch = logged_in("four");
+    let names_of_fi = ["nu", "read", "edit", "write"];
+    let sent = ["nu", "Read", "Edit", "Write"];
+    let tools = Echo(
+        names_of_fi
+            .map(|name| ToolSpec {
+                name: name.to_owned(),
+                description: String::new(),
+                input: raw(r#"{"type":"object"}"#),
+            })
+            .into(),
+    );
+    let calls: Vec<Value> = sent
+        .iter()
+        .map(|name| json!({"type": "tool_use", "id": name, "name": name, "input": {}}))
+        .collect();
+    let eager = |body: &Value| {
+        let tools = body["tools"].as_array().unwrap();
+        tools
+            .iter()
+            .all(|tool| tool["eager_input_streaming"] == true)
+    };
+    for (provider, expected) in [
+        (with_login(&mock, &scratch), sent),
+        (Anthropic::new(mock.client(), DEFAULT_MODEL), names_of_fi),
+    ] {
+        mock.push_message_stream(reply("msg_1", &json!(calls), "tool_use"));
+        mock.push_message_stream(text("msg_2"));
+        let mut journal = session();
+        converse(&provider, "", &tools, &mut journal, "go").await;
+
+        let body = mock.last_request().json();
+        assert_eq!(names(&body), expected);
+        assert!(eager(&body), "{body}");
+    }
+    // What the login answered comes back under the names of fi.
+    let mut journal = session();
+    mock.push_message_stream(reply("msg_3", &json!(calls), "tool_use"));
+    mock.push_message_stream(text("msg_4"));
+    converse(&with_login(&mock, &scratch), "", &tools, &mut journal, "go").await;
+    let stored: Value = serde_json::from_str(&journal.0[2]).unwrap();
+    let parts = stored["assistant"]["parts"].as_array().unwrap();
+    let back: Vec<&Value> = parts.iter().map(|part| &part["call"]["name"]).collect();
+    assert_eq!(back, names_of_fi);
+}
+
+#[tokio::test]
 async fn turns_of_the_other_credential_are_sent_as_parts() {
     let mock = MockHttpClient::new();
     let scratch = logged_in("switch");

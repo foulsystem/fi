@@ -111,8 +111,10 @@ async fn answer_two_prompts(log: &Log, scratch: &Path, cwd: &Path) -> Vec<i64> {
     for turns in prompts {
         let store = Store::open(&scratch.join("data")).unwrap();
         let specs = fi_runtime::specs().unwrap();
-        let mut session =
-            fi_runtime::start(store, Format::Sqlite, cwd, &specs, Effort::High).unwrap();
+        let user = scratch.join("config");
+        let (mut session, _) =
+            fi_runtime::start(store, Format::Sqlite, cwd, &user, &[], &specs, Effort::High)
+                .unwrap();
         sessions.push(session.id());
         let path = [("PATH".to_owned(), "/usr/bin:/bin".to_owned())];
         let tools = Toolbox::new(session.directory(), cwd, path, false).unwrap();

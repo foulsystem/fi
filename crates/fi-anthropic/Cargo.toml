@@ -21,7 +21,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["macros", "net", "rt"] }
+tokio = { workspace = true, features = ["macros", "net", "rt", "time"] }
 tracing.workspace = true
 url.workspace = true
 uuid.workspace = true
@@ -29,7 +29,7 @@ uuid.workspace = true
 [dev-dependencies]
 metrics-util.workspace = true
 anthropic = { workspace = true, features = ["test-util"] }
-tokio = { workspace = true, features = ["macros", "rt", "sync"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "test-util"] }
 
 [lints]
 workspace = true

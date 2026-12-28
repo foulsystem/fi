@@ -28,6 +28,11 @@ impl Screen {
                 eprintln!("{} {}", call.name, call.input.get());
             }
             Event::Ran { .. } => {}
+            Event::Retry { reason, wait } => {
+                self.end_line()?;
+                let seconds = wait.as_millis().div_ceil(1000);
+                eprintln!("{reason}; trying again in {seconds} s");
+            }
             Event::Usage(usage) => {
                 let total = &mut self.total;
                 total.input = total.input.saturating_add(usage.input);

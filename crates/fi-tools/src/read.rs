@@ -1,0 +1,241 @@
+//! `read`: whole lines of a file, exactly, or an image or a PDF.
+
+use std::{
+    fs::{self, File},
+    io::{self, Read as _},
+    num::NonZeroUsize,
+    path::{Path, PathBuf},
+    str::{self, Utf8Error},
+};
+
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+/// The most bytes of lines one call gives.
+const MOST_SHOWN: usize = 16 * 1024;
+/// The largest text file that is read.
+const MOST_TEXT: u64 = 64 * 1024 * 1024;
+/// The largest image: 10 MB in base64, the most the API takes.
+const MOST_IMAGE: u64 = 7_500_000;
+/// The largest PDF.
+const MOST_PDF: u64 = 20_000_000;
+/// The number of bytes that tell the type of a file.
+const HEAD: u64 = 12;
+/// The type of a PDF.
+const PDF: &str = "application/pdf";
+
+/// What a file holds.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Contents {
+    /// Lines of text. `status` says which.
+    Text {
+        /// Such as `lines 1-310 of 900, continue at offset 311`.
+        status: String,
+        /// The lines, exactly as in the file.
+        text: String,
+    },
+    /// An image or a PDF.
+    Media {
+        /// Its type.
+        mime: &'static str,
+        /// Its bytes, in base64.
+        data: String,
+    },
+}
+
+/// Why a file was not read.
+#[derive(Debug, thiserror::Error)]
+pub enum ReadError {
+    /// The system refused.
+    #[error("cannot read {}", path.display())]
+    Io {
+        /// The file.
+        path: PathBuf,
+        /// Why.
+        #[source]
+        source: io::Error,
+    },
+    /// The path names a directory.
+    #[error("{} is a directory: list it with nu", path.display())]
+    Directory {
+        /// The directory.
+        path: PathBuf,
+    },
+    /// The path names something like a FIFO or a device.
+    #[error("{} is not a regular file", path.display())]
+    Special {
+        /// The path.
+        path: PathBuf,
+    },
+    /// A text file too large to read.
+    #[error("{} is a text file over 64 MiB: read it with nu", path.display())]
+    TextSize {
+        /// The file.
+        path: PathBuf,
+    },
+    /// An image too large for the API.
+    #[error("{} is an image over the limit of 7.5 MB", path.display())]
+    ImageSize {
+        /// The file.
+        path: PathBuf,
+    },
+    /// A PDF too large for the API.
+    #[error("{} is a PDF over the limit of 20 MB", path.display())]
+    PdfSize {
+        /// The file.
+        path: PathBuf,
+    },
+    /// Lines were asked of a file that has none.
+    #[error("`offset` and `limit` are for text, and {} is an image or a PDF", path.display())]
+    Range {
+        /// The file.
+        path: PathBuf,
+    },
+    /// The file is neither text nor media.
+    #[error("{} is not UTF-8 text: read it with nu", path.display())]
+    NotText {
+        /// The file.
+        path: PathBuf,
+        /// Where it stops being text.
+        #[source]
+        source: Utf8Error,
+    },
+    /// The first line asked for is not there.
+    #[error("offset {offset} is past the end: the file has {lines} lines")]
+    PastEnd {
+        /// The first line asked for.
+        offset: usize,
+        /// The number of lines of the file.
+        lines: usize,
+    },
+    /// The first line asked for does not fit.
+    #[error("line {line} is over 16 KiB: read it with nu")]
+    LongLine {
+        /// Its number.
+        line: usize,
+    },
+}
+
+/// Reads at most `limit` lines of the file at `path` from line `offset`, both from 1, and at most
+/// 16 KiB of them. An image or a PDF is read whole, and takes neither.
+///
+/// # Errors
+///
+/// When the file cannot be read, is too large or is not what was asked for.
+pub fn read(
+    path: &Path,
+    offset: Option<NonZeroUsize>,
+    limit: Option<NonZeroUsize>,
+) -> Result<Contents, ReadError> {
+    let failed = |source| ReadError::Io {
+        path: path.to_owned(),
+        source,
+    };
+    // Looked at before it is opened: opening a FIFO waits for someone to write to it.
+    let metadata = fs::metadata(path).map_err(failed)?;
+    if metadata.is_dir() {
+        return Err(ReadError::Directory {
+            path: path.to_owned(),
+        });
+    }
+    if !metadata.is_file() {
+        return Err(ReadError::Special {
+            path: path.to_owned(),
+        });
+    }
+    let mut file = File::open(path).map_err(failed)?;
+    let mut bytes: Vec<u8> = Vec::new();
+    (&mut file)
+        .take(HEAD)
+        .read_to_end(&mut bytes)
+        .map_err(failed)?;
+    let media = media_type(&bytes);
+    let most = match media {
+        Some(PDF) => MOST_PDF,
+        Some(_) => MOST_IMAGE,
+        None => MOST_TEXT,
+    };
+    // Enough to see that a file is over `most`, and no more.
+    file.take(most).read_to_end(&mut bytes).map_err(failed)?;
+    if u64::try_from(bytes.len()).map_or(true, |length| length > most) {
+        let path = path.to_owned();
+        return Err(match media {
+            Some(PDF) => ReadError::PdfSize { path },
+            Some(_) => ReadError::ImageSize { path },
+            None => ReadError::TextSize { path },
+        });
+    }
+    if let Some(mime) = media {
+        if offset.is_some() || limit.is_some() {
+            return Err(ReadError::Range {
+                path: path.to_owned(),
+            });
+        }
+        return Ok(Contents::Media {
+            mime,
+            data: STANDARD.encode(bytes),
+        });
+    }
+    let text = str::from_utf8(&bytes).map_err(|source| ReadError::NotText {
+        path: path.to_owned(),
+        source,
+    })?;
+    lines(
+        text,
+        offset.map_or(1, NonZeroUsize::get),
+        limit.map_or(usize::MAX, NonZeroUsize::get),
+    )
+}
+
+/// The type of an image or a PDF that starts with `head`.
+fn media_type(head: &[u8]) -> Option<&'static str> {
+    if head.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if head.starts_with(b"\xff\xd8\xff") {
+        Some("image/jpeg")
+    } else if head.starts_with(b"GIF87a") || head.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WEBP") {
+        Some("image/webp")
+    } else if head.starts_with(b"%PDF-") {
+        Some(PDF)
+    } else {
+        None
+    }
+}
+
+/// At most `limit` lines of `text` from line `offset`, which is at least 1.
+fn lines(text: &str, offset: usize, limit: usize) -> Result<Contents, ReadError> {
+    let total = text.split_inclusive('\n').count();
+    if total == 0 && offset == 1 {
+        return Ok(Contents::Text {
+            status: "empty file".to_owned(),
+            text: String::new(),
+        });
+    }
+    if offset > total {
+        return Err(ReadError::PastEnd {
+            offset,
+            lines: total,
+        });
+    }
+    let mut shown = String::new();
+    let mut last = offset - 1;
+    for line in text.split_inclusive('\n').skip(offset - 1).take(limit) {
+        if shown.len() + line.len() > MOST_SHOWN {
+            break;
+        }
+        shown.push_str(line);
+        last += 1;
+    }
+    if last < offset {
+        return Err(ReadError::LongLine { line: offset });
+    }
+    let mut status = format!("lines {offset}-{last} of {total}");
+    if last < total {
+        status = format!("{status}, continue at offset {}", last + 1);
+    }
+    Ok(Contents::Text {
+        status,
+        text: shown,
+    })
+}
