@@ -409,6 +409,7 @@ You listed these on 2026-12-27. "In the tree" means that Nushell or an SDK alrea
 | [rayon](https://github.com/rayon-rs/rayon) | yes | no use: fi waits for the API and for commands. Nushell's `par-each` already uses it |
 | [crossbeam](https://github.com/crossbeam-rs/crossbeam) | in part | no use: `tokio` and `std` channels are enough |
 | [zerocopy](https://github.com/google/zerocopy) | yes | no use: fi reads JSON and text, no binary format |
+| [rkyv](https://github.com/rkyv/rkyv) | yes | no: a session of 600 entries and 4.4 MB is read in 16 ms, of which 6 ms is JSON, before a request that takes seconds. `native` has to stay the provider's JSON anyway, a stored archive cannot follow a change of its types, and Nushell could not read it |
 | [flate2](https://github.com/rust-lang/flate2-rs) | yes | not now, see below |
 | [tokenizers](https://github.com/huggingface/tokenizers) | no, 30 crates | no use: Claude's tokenizer is not public, and each response reports its exact token counts |
 | [fastembed](https://github.com/anush008/fastembed-rs) | no, 106 crates and ONNX Runtime | no use: `recall` searches one session with a regex. Come back to it for a search by meaning across sessions |
