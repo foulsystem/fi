@@ -252,7 +252,7 @@ This table is not comparable with the first: it replaces your real compactions w
 
 **Replaying through the SDK is stable.** A stored response, including an unknown block type and unusual numbers, gave the same JSON on every replay, and each request started with the whole previous one. The SDK does rewrite numbers once (`1e2` becomes `100.0`), before the response is stored.
 
-**Verified** on 2026-12-27 with a subscription login: `just live` passes, so the second turn reads the cache after a change of effort.
+**Verified** on 2026-12-27 with a subscription login: `just live` passes, so the second turn reads the cache after a change of effort. Extra usage did not go up.
 
 ## Storage formats
 
@@ -275,13 +275,14 @@ Compared with foulwaf, on the static arm64 build with Nushell linked in, in Dock
 
 | | Result | In fi |
 |---|---|---|
-| mimalloc | `par-each` over 20,000 rows: 43 ms against 155 ms. JSON: 29 ms against 36 ms. Small commands and sorting: no clear change. Peak memory 67 MB against 23 MB | yes, on musl only |
+| mimalloc, static Linux | `par-each` over 20,000 rows: 43 ms against 155 ms. JSON: 29 ms against 36 ms. Small commands and sorting: no clear change. Peak memory 67 MB against 23 MB | yes |
+| mimalloc, macOS | tables 15.6 ms against 18.3 ms, JSON 14.8 ms against 18.0 ms, `par-each` 14.8 ms against 15.5 ms, small commands the same. Peak memory 32 MB against 25 MB | yes |
 | `strip = true` | 51 MB instead of 73 MB | yes |
-| mold | rebuilding `fi` after an edit: 60 s, against 58 to 75 s with the default linker | no |
+| mold | rebuilding `fi` after an edit: 60 s, against 58 to 75 s with the default linker | yes, your choice on 2026-12-28, as in foulwaf |
 | Thin LTO | 53 MB, larger than without, and 870 s to build against 572 s | no |
 | Fat LTO, as in foulwaf | the build failed after 19 min, cause not looked into | no |
 
-One run each, so small differences mean nothing. The time of a rebuild goes into compiling, which is why the linker does not matter here.
+One run each on Linux and four on macOS, so small differences mean nothing. The time of a rebuild goes into compiling, so mold changes little here. `just musl` fails if the binary was not linked by mold or has no mimalloc.
 
 ## Crates
 
@@ -436,6 +437,7 @@ Reconsider if fi's own sessions show many turns lost to syntax errors.
 
 | foulwaf has | Why fi waits |
 |---|---|
+| [Creusot](https://github.com/creusot-rs/creusot) | it proves annotated code correct, and needs a nightly compiler and OCaml's `opam`. fi's risks are in processes, files and the API, which it cannot model without writing their contracts by hand |
 | Fuzzing, mutation tests, Kani, Shuttle, Valgrind, cargo-careful | they pay off on a parser facing attackers; fi has no `unsafe` and no such parser |
 | `cargo vet` | about 470 crates to exempt by hand; `cargo deny` covers advisories, licences and sources |
 | MSRV job | fi is a program: the pinned toolchain is the only one that matters |
