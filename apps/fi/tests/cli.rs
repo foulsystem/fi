@@ -1,24 +1,30 @@
-//! The binary itself: where it keeps its files, its exit code, and how it reports an error.
+//! The binary itself: where it keeps its files, its exit code, how it reports an error, and what
+//! it takes from a project.
+#![expect(
+    clippy::unwrap_used,
+    reason = "the helpers of a test fail by a panic, as its body does"
+)]
 
 use std::{
-    env, fs,
+    env,
+    fs::{self, File},
     io::{self, Read as _, Write as _},
+    iter,
     net::{Shutdown, TcpListener},
-    process::{self, Command},
+    path::Path,
+    process::{self, Command, Stdio},
     thread,
 };
 
-#[test]
-fn a_prompt_uses_the_xdg_directories_and_an_error_says_its_cause() {
-    let scratch = env::temp_dir().join(format!("fi-cli-{}", process::id()));
-    drop(fs::remove_dir_all(&scratch));
-    let settings = scratch.join("config/fi/config.toml");
-    fs::create_dir_all(settings.parent().unwrap()).unwrap();
-    // The API of this test is busy, then refuses the request, so it is sent twice.
+use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+use tempfile::TempDir;
+
+/// An API that answers each request with the next of `statuses`, and no body. Returns its URL.
+fn api(statuses: impl IntoIterator<Item = &'static str> + Send + 'static) -> String {
     let api = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", api.local_addr().unwrap());
     thread::spawn(move || {
-        for status in ["503 Service Unavailable", "400 Bad Request"] {
+        for status in statuses {
             let (mut stream, _) = api.accept().unwrap();
             stream.read_exact(&mut [0]).unwrap();
             write!(
@@ -31,26 +37,52 @@ fn a_prompt_uses_the_xdg_directories_and_an_error_says_its_cause() {
             io::copy(&mut stream, &mut io::sink()).unwrap();
         }
     });
-    // Returns the exit code and stderr.
-    let ask = || {
-        let output = Command::new(env!("CARGO_BIN_EXE_fi"))
-            .arg("hi")
-            .current_dir(&scratch)
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("HOME", scratch.join("home"))
-            .env("XDG_CONFIG_HOME", scratch.join("config"))
-            .env("XDG_DATA_HOME", scratch.join("data"))
-            .env("XDG_STATE_HOME", scratch.join("state"))
-            .env("ANTHROPIC_API_KEY", "fake")
-            .env("ANTHROPIC_BASE_URL", &url)
-            .output()
-            .unwrap();
-        (
-            output.status.code(),
-            String::from_utf8(output.stderr).unwrap(),
-        )
-    };
+    url
+}
+
+/// Runs fi in `cwd`, without a terminal and with its directories under `scratch`. Returns the
+/// exit code and stderr.
+fn fi(scratch: &Path, cwd: &Path, url: &str, argument: &str) -> (Option<i32>, String) {
+    fi_with(Stdio::null(), scratch, cwd, url, argument)
+}
+
+/// The same with this input.
+fn fi_with(
+    input: Stdio,
+    scratch: &Path,
+    cwd: &Path,
+    url: &str,
+    argument: &str,
+) -> (Option<i32>, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_fi"))
+        .arg(argument)
+        .current_dir(cwd)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", scratch.join("home"))
+        .env("XDG_CONFIG_HOME", scratch.join("config"))
+        .env("XDG_DATA_HOME", scratch.join("data"))
+        .env("XDG_STATE_HOME", scratch.join("state"))
+        .env("ANTHROPIC_API_KEY", "fake")
+        .env("ANTHROPIC_BASE_URL", url)
+        .stdin(input)
+        .output()
+        .unwrap();
+    (
+        output.status.code(),
+        String::from_utf8(output.stderr).unwrap(),
+    )
+}
+
+#[test]
+fn a_prompt_uses_the_xdg_directories_and_an_error_says_its_cause() {
+    let scratch = env::temp_dir().join(format!("fi-cli-{}", process::id()));
+    drop(fs::remove_dir_all(&scratch));
+    let settings = scratch.join("config/fi/config.toml");
+    fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    // The API of this test is busy, then refuses the request, so it is sent twice.
+    let url = api(["503 Service Unavailable", "400 Bad Request"]);
+    let ask = || fi(&scratch, &scratch, &url, "hi");
 
     fs::write(&settings, "modle = \"m\"").unwrap();
     let (code, said) = ask();
@@ -75,4 +107,115 @@ fn a_prompt_uses_the_xdg_directories_and_an_error_says_its_cause() {
     );
 
     fs::remove_dir_all(&scratch).unwrap();
+}
+
+#[test]
+fn without_a_terminal_a_new_project_is_named_and_not_used() {
+    let directory = TempDir::new().unwrap();
+    let scratch = fs::canonicalize(directory.path()).unwrap();
+    let repo = scratch.join("repo");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::write(repo.join("AGENTS.md"), "from the project").unwrap();
+    let settings = scratch.join("config/fi");
+    fs::create_dir_all(&settings).unwrap();
+    fs::write(settings.join("config.toml"), "[store]\nformat = \"jsonl\"").unwrap();
+    let trust = settings.join("trust.json");
+    let url = api(iter::repeat("400 Bad Request"));
+    // What a new session says, and what it stored.
+    let ask = |session: u8| {
+        let (_, said) = fi(&scratch, &repo, &url, "hi");
+        let stored = scratch.join(format!("data/fi/sessions/{session}/session.jsonl"));
+        (said, fs::read_to_string(stored).unwrap())
+    };
+
+    let (said, stored) = ask(1);
+    let root = repo.display();
+    let line = format!(
+        "not used, because {root} is not trusted: AGENTS.md; to use them, add \"{root}\": true \
+         to {}\n",
+        trust.display()
+    );
+    assert!(said.starts_with(&line), "{said}");
+    assert!(!said.contains("Trust it?"), "{said}");
+    assert!(!stored.contains("from the project"), "{stored}");
+    assert!(!trust.exists());
+
+    // Nobody would see the question: the input is a terminal, stderr is not.
+    let terminal = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+    grantpt(&terminal).unwrap();
+    unlockpt(&terminal).unwrap();
+    let name = ptsname(&terminal, Vec::new()).unwrap();
+    let input = File::options()
+        .read(true)
+        .write(true)
+        .open(name.to_str().unwrap())
+        .unwrap();
+    // An answer, so that a question would not wait.
+    File::from(terminal.try_clone().unwrap())
+        .write_all(b"\n")
+        .unwrap();
+    let (_, said) = fi_with(input.into(), &scratch, &repo, &url, "hi");
+    assert!(said.starts_with(&line), "{said}");
+
+    for (session, trusted) in [(3, false), (4, true)] {
+        fs::write(&trust, format!("{{\"{root}\": {trusted}}}")).unwrap();
+        let (said, stored) = ask(session);
+        assert!(!said.contains("not used"), "{said}");
+        assert_eq!(stored.contains("from the project"), trusted, "{stored}");
+    }
+
+    fs::write(&trust, "[]").unwrap();
+    // A stored session has its prompt: the file is not read.
+    let (_, said) = fi(&scratch, &repo, &url, "-c");
+    assert!(said.starts_with("session 4, API key\n"), "{said}");
+    assert!(!said.contains("trust.json"), "{said}");
+    let (code, said) = fi(&scratch, &repo, &url, "hi");
+    assert_eq!(code, Some(1_i32), "{said}");
+    let expected = format!("error: cannot parse {}\ncaused by: ", trust.display());
+    assert!(said.starts_with(&expected), "{said}");
+    assert!(!scratch.join("data/fi/sessions/5").exists());
+}
+
+#[test]
+fn a_broken_skill_is_named_and_the_session_goes_on() {
+    let directory = TempDir::new().unwrap();
+    let scratch = fs::canonicalize(directory.path()).unwrap();
+    let repo = scratch.join("repo");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    let skill = |place: &str, head: &str| {
+        let file = scratch.join(place).join("SKILL.md");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, format!("---\n{head}\n---\n")).unwrap();
+        file
+    };
+    skill("config/fi/skills/mine", "description: from fi");
+    skill("home/.agents/skills/shared", "description: from the home");
+    skill(
+        "repo/.agents/skills/theirs",
+        "description: from the project",
+    );
+    let broken = skill("config/fi/skills/broken", "name: broken");
+    fs::write(
+        scratch.join("config/fi/config.toml"),
+        "[store]\nformat = \"jsonl\"",
+    )
+    .unwrap();
+    let url = api(iter::repeat("400 Bad Request"));
+
+    let (_, said) = fi(&scratch, &repo, &url, "hi");
+    // The project has a skill only.
+    let asked = format!("{} is not trusted: 1 skill; ", repo.display());
+    assert!(said.contains(&asked), "{said}");
+    let reason = format!(
+        "\nskill not used: {}: it has no description\n",
+        broken.display()
+    );
+    assert!(said.contains("\nsession 1, API key\n"), "{said}");
+    assert!(said.contains(&reason), "{said}");
+    assert!(said.contains("400"), "{said}");
+    let stored = scratch.join("data/fi/sessions/1/session.jsonl");
+    let stored = fs::read_to_string(stored).unwrap();
+    assert!(stored.contains("- mine: from fi ("), "{stored}");
+    assert!(stored.contains("- shared: from the home ("), "{stored}");
+    assert!(!stored.contains("from the project"), "{stored}");
 }

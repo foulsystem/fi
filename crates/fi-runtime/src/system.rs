@@ -1,13 +1,22 @@
 //! The system prompt of a new session: fi's prompt or the `SYSTEM.md` that replaces it, the
-//! instructions, and the working directory.
+//! instructions, the list of skills, and the working directory. From the project, only what the
+//! user trusts.
 
 use std::{
-    fs, io, iter,
+    fs, io,
     path::{Path, PathBuf},
+};
+
+use crate::{
+    skills::{self, Owner, SkillError},
+    trust::Trust,
 };
 
 /// fi's own prompt.
 const PROMPT: &str = include_str!("prompt.md");
+
+/// The `SYSTEM.md` of a directory of a project.
+pub(crate) const PROJECT_SYSTEM: &str = ".fi/SYSTEM.md";
 
 /// Why the system prompt could not be built.
 #[derive(Debug, thiserror::Error)]
@@ -23,44 +32,91 @@ pub enum SystemError {
     },
 }
 
-/// A `.fi/SYSTEM.md` left out, because no entry of `trust` covers it.
-#[derive(Debug, PartialEq, Eq)]
-pub struct Untrusted {
-    /// The file that was not opened.
-    pub file: PathBuf,
-    /// The root of its repository, which `trust` would have to list.
-    pub root: PathBuf,
+/// What a new session left out of its prompt, that the user may expect in it.
+#[derive(Debug)]
+pub enum LeftOut {
+    /// A file of a trusted project that is a link to what is not trusted.
+    Link {
+        /// The file in the project.
+        file: PathBuf,
+        /// Where it leads, which was checked.
+        real: PathBuf,
+    },
+    /// A skill that cannot be used.
+    Skill {
+        /// Its `SKILL.md`, or the directory that cannot be looked into.
+        path: PathBuf,
+        /// Why not.
+        reason: SkillError,
+    },
 }
 
-/// The system prompt of a session in `cwd`, and the `SYSTEM.md` left out of it. `user` is the
-/// user's directory. Nothing in it changes during the day, such as a date: it would cost the
-/// cache.
+/// The system prompt of a session in `cwd`, and what was left out of it. `user` is the user's
+/// directory, `skills` the user's places of skills. Nothing in it changes during the day, such
+/// as a date: it would cost the cache.
 pub(crate) fn prompt(
     cwd: &Path,
     user: &Path,
-    trust: &[PathBuf],
-) -> Result<(String, Option<Untrusted>), SystemError> {
-    let project = project(cwd);
-    let (base, untrusted) = base(&project, user, trust)?;
-    let untrusted = untrusted.map(|file| Untrusted {
-        file,
-        root: project.last().copied().unwrap_or(cwd).to_owned(),
-    });
-    let mut parts: Vec<String> = vec![base.trim_end().to_owned()];
-    for directory in iter::once(user).chain(project.into_iter().rev()) {
-        if let Some((path, text)) = instructions(directory)? {
-            let (path, text) = (path.display(), text.trim_end());
+    skills: &[PathBuf],
+    trust: &Trust,
+) -> Result<(String, Vec<LeftOut>), SystemError> {
+    // The directories of the project that fi takes files from, from `cwd` up.
+    let trusted: Vec<&Path> = project(cwd)
+        .into_iter()
+        .filter(|directory| fs::canonicalize(directory).is_ok_and(|real| trust.covers(&real)))
+        .collect();
+    let mut left: Vec<LeftOut> = Vec::new();
+    // Each file is checked too: a link in a trusted project may lead anywhere.
+    let mut take = |file: &Path, real: &Path| {
+        let taken = trust.covers(real);
+        if !taken {
+            left.push(LeftOut::Link {
+                file: file.to_owned(),
+                real: real.to_owned(),
+            });
+        }
+        taken
+    };
+    let mut parts: Vec<String> = vec![base(&trusted, user, &mut take)?.trim_end().to_owned()];
+    let mut files: Vec<(PathBuf, PathBuf)> = instructions(user)?.into_iter().collect();
+    for directory in trusted.iter().rev() {
+        if let Some((file, real)) = instructions(directory)?
+            && take(&file, &real)
+        {
+            files.push((file, real));
+        }
+    }
+    for (file, real) in files {
+        if let Some(text) = read(&real)? {
+            let (path, text) = (file.display(), text.trim_end());
             parts.push(format!(
                 "<instructions path=\"{path}\">\n{text}\n</instructions>"
             ));
         }
     }
+    let places = skills
+        .iter()
+        .map(|place| (place.clone(), Owner::User))
+        .chain(trusted.iter().rev().map(|directory| {
+            let place = directory.join(skills::PROJECT_SKILLS);
+            (place, Owner::Trusted)
+        }));
+    let found = skills::find(places, |owner, real| {
+        owner == Owner::User || trust.covers(real)
+    });
+    parts.extend(skills::list(&found.listed));
+    left.extend(
+        found
+            .broken
+            .into_iter()
+            .map(|(path, reason)| LeftOut::Skill { path, reason }),
+    );
     parts.push(format!("Working directory: {}", cwd.display()));
-    Ok((parts.join("\n\n"), untrusted))
+    Ok((parts.join("\n\n"), left))
 }
 
 /// From `cwd` up to the root of the repository. Without one, `cwd` alone.
-fn project(cwd: &Path) -> Vec<&Path> {
+pub(crate) fn project(cwd: &Path) -> Vec<&Path> {
     let depth = cwd
         .ancestors()
         .position(|directory| directory.join(".git").exists());
@@ -69,50 +125,40 @@ fn project(cwd: &Path) -> Vec<&Path> {
         .collect()
 }
 
-/// The nearest `SYSTEM.md` of the project if trusted, else that of the user, else fi's prompt.
-/// Also returns the one of the project that is not trusted.
+/// The nearest `SYSTEM.md` of the project that is taken, else that of the user, else fi's prompt.
 fn base(
-    project: &[&Path],
+    trusted: &[&Path],
     user: &Path,
-    trust: &[PathBuf],
-) -> Result<(String, Option<PathBuf>), SystemError> {
-    let mut untrusted: Option<PathBuf> = None;
-    for directory in project {
-        let file = directory.join(".fi/SYSTEM.md");
+    take: &mut impl FnMut(&Path, &Path) -> bool,
+) -> Result<String, SystemError> {
+    for directory in trusted {
+        let file = directory.join(PROJECT_SYSTEM);
         // The real path is what is checked and what is read.
-        let real = match fs::canonicalize(&file) {
-            Ok(real) => real,
-            Err(error) if absent(&error) => continue,
-            Err(source) => return Err(SystemError::Read { path: file, source }),
-        };
-        if !trusted(&real, trust) {
-            untrusted = Some(file);
-            break;
-        }
-        if let Some(text) = written(&real)? {
-            return Ok((text, None));
+        if let Some(real) = real(&file)?
+            && take(&file, &real)
+            && let Some(text) = written(&real)?
+        {
+            return Ok(text);
         }
     }
     let text = written(&user.join("SYSTEM.md"))?;
-    Ok((text.unwrap_or_else(|| PROMPT.to_owned()), untrusted))
+    Ok(text.unwrap_or_else(|| PROMPT.to_owned()))
 }
 
-/// Whether the real path `file` is below the real path of an entry of `trust`.
-fn trusted(file: &Path, trust: &[PathBuf]) -> bool {
-    trust
-        .iter()
-        .any(|entry| fs::canonicalize(entry).is_ok_and(|entry| file.starts_with(entry)))
-}
-
-/// The `AGENTS.md` of `directory`, or its `CLAUDE.md` when it has none.
-fn instructions(directory: &Path) -> Result<Option<(PathBuf, String)>, SystemError> {
+/// The `AGENTS.md` of `directory`, or its `CLAUDE.md` when it has none, and its real path.
+pub(crate) fn instructions(directory: &Path) -> Result<Option<(PathBuf, PathBuf)>, SystemError> {
     for name in ["AGENTS.md", "CLAUDE.md"] {
         let path = directory.join(name);
-        if let Some(text) = read(&path)? {
-            return Ok(Some((path, text)));
+        if let Some(real) = real(&path)? {
+            return Ok(Some((path, real)));
         }
     }
     Ok(None)
+}
+
+/// The real path of the file at `path`, or `None` when there is none.
+fn real(path: &Path) -> Result<Option<PathBuf>, SystemError> {
+    found(path, fs::canonicalize(path))
 }
 
 /// The text of the file at `path`, unless it is absent or blank.
@@ -122,9 +168,22 @@ fn written(path: &Path) -> Result<Option<String>, SystemError> {
 
 /// The text of the file at `path`, or `None` when there is none.
 fn read(path: &Path) -> Result<Option<String>, SystemError> {
-    match fs::read_to_string(path) {
-        Ok(text) => Ok(Some(text)),
-        Err(error) if absent(&error) => Ok(None),
+    found(path, fs::read_to_string(path))
+}
+
+/// What was read of the file at `path`, or `None` when there is none there: also when a parent
+/// is a file.
+fn found<T>(path: &Path, result: io::Result<T>) -> Result<Option<T>, SystemError> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(None)
+        }
         Err(source) => Err(SystemError::Read {
             path: path.to_owned(),
             source,
@@ -132,21 +191,11 @@ fn read(path: &Path) -> Result<Option<String>, SystemError> {
     }
 }
 
-/// Whether there is no file there: also when a parent is a file.
-fn absent(error: &io::Error) -> bool {
-    matches!(
-        error.kind(),
-        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use std::{
-        env, fs,
-        os::unix::fs::symlink,
+        fs,
         path::{Path, PathBuf},
-        process,
     };
 
     use fi_core::Effort;
@@ -154,71 +203,67 @@ mod tests {
     use fi_store::{Format, Store};
     use serde_json::Value;
 
-    use super::{PROMPT, Untrusted, prompt};
-    use crate::{NewSession, start};
+    use super::{LeftOut, PROMPT, prompt};
+    use crate::{NewSession, SkillError, Trust, scratch::Scratch, start};
 
-    /// A directory that holds `user`, the user's directory, removed when dropped.
-    struct Scratch(PathBuf);
-
-    impl Scratch {
-        fn new(name: &str) -> Self {
-            let path = env::temp_dir().join(format!("fi-system-{}-{name}", process::id()));
-            drop(fs::remove_dir_all(&path));
-            fs::create_dir_all(path.join("user")).unwrap();
-            Self(path)
-        }
-
-        fn path(&self, name: &str) -> PathBuf {
-            self.0.join(name)
-        }
-
-        /// Writes `text` to the file `name`, with its directories.
-        fn write(&self, name: &str, text: &str) {
-            let path = self.path(name);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, text).unwrap();
-        }
-
-        /// The prompt of a session in `cwd`.
-        fn prompt(&self, cwd: &str, trust: &[PathBuf]) -> (String, Option<Untrusted>) {
-            prompt(&self.path(cwd), &self.path("user"), trust).unwrap()
-        }
-
-        /// The prompt that holds `base`, then the instructions of `files`.
-        fn expected(&self, base: &str, files: &[(&str, &str)], cwd: &str) -> String {
-            let mut parts = vec![base.trim_end().to_owned()];
-            parts.extend(files.iter().map(|&(name, text)| {
-                let path = self.path(name);
-                format!(
-                    "<instructions path=\"{}\">\n{text}\n</instructions>",
-                    path.display()
-                )
-            }));
-            parts.push(format!("Working directory: {}", self.path(cwd).display()));
-            parts.join("\n\n")
-        }
+    /// The prompt of a session in `cwd`, with these entries of trust.
+    fn built(scratch: &Scratch, cwd: &str, entries: &[(&str, bool)]) -> (String, Vec<LeftOut>) {
+        let trust = scratch.trust(entries);
+        let places = [scratch.path("user/skills"), scratch.path("home/skills")];
+        let (cwd, user) = (scratch.path(cwd), scratch.path("user"));
+        prompt(&cwd, &user, &places, &trust).unwrap()
     }
 
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            drop(fs::remove_dir_all(&self.0));
-        }
+    /// The links left out of a prompt, as the file and where it leads.
+    fn links(left: Vec<LeftOut>) -> Vec<(PathBuf, PathBuf)> {
+        left.into_iter()
+            .map(|left| match left {
+                LeftOut::Link { file, real } => (file, real),
+                LeftOut::Skill { path, reason } => panic!("{}: {reason}", path.display()),
+            })
+            .collect()
     }
+
+    /// The prompt that holds `base`, then the instructions of `files`.
+    fn expected(scratch: &Scratch, base: &str, files: &[(&str, &str)], cwd: &str) -> String {
+        let mut parts = vec![base.trim_end().to_owned()];
+        parts.extend(files.iter().map(|&(name, text)| {
+            let path = scratch.path(name);
+            format!(
+                "<instructions path=\"{}\">\n{text}\n</instructions>",
+                path.display()
+            )
+        }));
+        parts.push(format!(
+            "Working directory: {}",
+            scratch.path(cwd).display()
+        ));
+        parts.join("\n\n")
+    }
+
+    /// All of the scratch directory is trusted.
+    const ALL: &[(&str, bool)] = &[("", true)];
 
     #[test]
     fn the_instructions_go_from_the_user_to_the_working_directory() {
         let scratch = Scratch::new("instructions");
+        let text = |cwd: &str| built(&scratch, cwd, ALL).0;
+        let both = |cwd: &str, entries: &[(&str, bool)]| {
+            let (prompt, left) = built(&scratch, cwd, entries);
+            (prompt, links(left))
+        };
         // Above the root of the repository.
         scratch.write("AGENTS.md", "above");
         // `.git` is a file in a worktree.
         scratch.write("repo/.git", "gitdir: elsewhere");
-        fs::create_dir_all(scratch.path("repo/a/b")).unwrap();
-        let none = scratch.expected(PROMPT, &[], "repo/a/b");
-        assert_eq!(scratch.prompt("repo/a/b", &[]), (none, None));
+        scratch.directory("repo/a/b");
+        let none = expected(&scratch, PROMPT, &[], "repo/a/b");
+        assert_eq!(both("repo/a/b", ALL), (none, Vec::new()));
 
         scratch.write("user/CLAUDE.md", "mine\n");
-        let users = scratch.expected(PROMPT, &[("user/CLAUDE.md", "mine")], "repo/a/b");
-        assert_eq!(scratch.prompt("repo/a/b", &[]).0, users);
+        let users = [("user/CLAUDE.md", "mine")];
+        let users = expected(&scratch, PROMPT, &users, "repo/a/b");
+        assert_eq!(text("repo/a/b"), users);
 
         scratch.write("user/AGENTS.md", "mine too");
         scratch.write("repo/AGENTS.md", "root");
@@ -231,18 +276,21 @@ mod tests {
             ("repo/a/CLAUDE.md", "claude alone"),
             ("repo/a/b/AGENTS.md", "agents"),
         ];
-        let nested = scratch.expected(PROMPT, &files, "repo/a/b");
-        assert_eq!(scratch.prompt("repo/a/b", &[]).0, nested);
+        let nested = expected(&scratch, PROMPT, &files, "repo/a/b");
+        assert_eq!(text("repo/a/b"), nested);
+        // Without trust, the user's alone.
+        let users = expected(&scratch, PROMPT, &files[..1], "repo/a/b");
+        assert_eq!(both("repo/a/b", &[]), (users, Vec::new()));
 
         scratch.write("repo/linked/AGENTS.md", "once");
-        symlink("AGENTS.md", scratch.path("repo/linked/CLAUDE.md")).unwrap();
+        scratch.link("repo/linked/CLAUDE.md", "repo/linked/AGENTS.md");
         let files = [
             ("user/AGENTS.md", "mine too"),
             ("repo/AGENTS.md", "root"),
             ("repo/linked/AGENTS.md", "once"),
         ];
-        let linked = scratch.expected(PROMPT, &files, "repo/linked");
-        assert_eq!(scratch.prompt("repo/linked", &[]).0, linked);
+        let linked = expected(&scratch, PROMPT, &files, "repo/linked");
+        assert_eq!(text("repo/linked"), linked);
 
         // Without `.git`, only the working directory counts.
         scratch.write("plain/AGENTS.md", "not this");
@@ -251,81 +299,108 @@ mod tests {
             ("user/AGENTS.md", "mine too"),
             ("plain/x/AGENTS.md", "here"),
         ];
-        let alone = scratch.expected(PROMPT, &files, "plain/x");
-        assert_eq!(scratch.prompt("plain/x", &[]).0, alone);
+        let alone = expected(&scratch, PROMPT, &files, "plain/x");
+        assert_eq!(text("plain/x"), alone);
     }
 
     #[test]
     fn system_md_is_the_trusted_project_s_else_the_user_s() {
         let scratch = Scratch::new("system");
-        let trust = [scratch.0.clone()];
         scratch.write("repo/.git/HEAD", "");
-        fs::create_dir_all(scratch.path("repo/a")).unwrap();
+        scratch.directory("repo/a");
         // Above the root of the repository, so never looked for.
         scratch.write(".fi/SYSTEM.md", "above");
-        let base = |trust: &[PathBuf]| scratch.prompt("repo/a", trust);
-        let holds = |text: &str| scratch.expected(text, &[], "repo/a");
+        let base = |entries: &[(&str, bool)]| {
+            let (prompt, left) = built(&scratch, "repo/a", entries);
+            (prompt, links(left))
+        };
+        let holds = |text: &str| (expected(&scratch, text, &[], "repo/a"), Vec::new());
 
-        assert_eq!(base(&trust), (holds(PROMPT), None));
+        assert_eq!(base(ALL), holds(PROMPT));
         scratch.write("user/SYSTEM.md", " \n");
-        assert_eq!(base(&trust), (holds(PROMPT), None));
+        assert_eq!(base(ALL), holds(PROMPT));
         scratch.write("user/SYSTEM.md", "the user's\n");
-        assert_eq!(base(&trust), (holds("the user's"), None));
+        assert_eq!(base(ALL), holds("the user's"));
 
         scratch.write("repo/.fi/SYSTEM.md", "the root's");
-        let untrusted = Untrusted {
-            file: scratch.path("repo/.fi/SYSTEM.md"),
-            root: scratch.path("repo"),
-        };
-        assert_eq!(base(&[]), (holds("the user's"), Some(untrusted)));
-        assert_eq!(base(&trust), (holds("the root's"), None));
+        assert_eq!(base(&[]), holds("the user's"));
+        assert_eq!(base(&[("repo", false)]), holds("the user's"));
+        assert_eq!(base(ALL), holds("the root's"));
 
         scratch.write("repo/a/.fi/SYSTEM.md", "\n");
-        assert_eq!(base(&trust), (holds("the root's"), None));
+        assert_eq!(base(ALL), holds("the root's"));
         scratch.write("repo/a/.fi/SYSTEM.md", "the nearest");
-        assert_eq!(base(&trust), (holds("the nearest"), None));
+        assert_eq!(base(ALL), holds("the nearest"));
+        // Nothing comes from a directory that is not trusted.
+        assert_eq!(base(&[("", true), ("repo/a", false)]), holds("the root's"));
+        assert_eq!(base(&[("", false), ("repo/a", true)]), holds("the nearest"));
     }
 
     #[test]
-    fn trust_covers_what_is_below_its_real_path() {
-        let scratch = Scratch::new("trust");
-        scratch.write("a/bc/.fi/SYSTEM.md", "theirs");
-        fs::create_dir_all(scratch.path("a/b")).unwrap();
-        symlink(scratch.path("a"), scratch.path("to-a")).unwrap();
-        let used = |entry: &str| {
-            let (system, untrusted) = scratch.prompt("a/bc", &[scratch.path(entry)]);
-            assert_eq!(system.starts_with("theirs\n"), untrusted.is_none());
-            untrusted.is_none()
-        };
-        for entry in ["a/bc", "a", "to-a", "to-a/bc"] {
-            assert!(used(entry), "{entry}");
+    fn each_file_of_a_project_needs_trust() {
+        let files = [
+            ("repo/AGENTS.md", "agents"),
+            ("repo/CLAUDE.md", "claude"),
+            ("repo/.fi/SYSTEM.md", "system"),
+        ];
+        for (file, text) in files {
+            let scratch = Scratch::new("kinds");
+            scratch.directory("repo/.git");
+            let taken = |entries: &[(&str, bool)]| {
+                let (prompt, left) = built(&scratch, "repo", entries);
+                assert_eq!(links(left), []);
+                prompt.contains(text)
+            };
+            assert!(!taken(ALL), "{file}");
+            scratch.write(file, text);
+            assert!(taken(ALL), "{file}");
+            assert!(!taken(&[]), "{file}");
+            assert!(!taken(&[("repo", false)]), "{file}");
         }
-        for entry in ["a/b", "gone"] {
-            assert!(!used(entry), "{entry}");
-        }
+    }
 
-        // A trusted project whose file leads out of the list.
-        scratch.write("outside.md", "outside");
-        fs::create_dir_all(scratch.path("a/b/.fi")).unwrap();
-        symlink(
-            scratch.path("outside.md"),
-            scratch.path("a/b/.fi/SYSTEM.md"),
-        )
-        .unwrap();
-        let (system, untrusted) = scratch.prompt("a/b", &[scratch.path("a")]);
-        assert_eq!(system, scratch.expected(PROMPT, &[], "a/b"));
-        assert_eq!(untrusted.unwrap().file, scratch.path("a/b/.fi/SYSTEM.md"));
+    #[test]
+    fn a_link_that_leads_out_of_what_is_trusted_is_left_out_and_reported() {
+        let scratch = Scratch::new("links");
+        scratch.directory("repo/.git");
+        scratch.write("outside/agents.md", "outside agents");
+        scratch.write("outside/system.md", "outside system");
+        scratch.link("repo/AGENTS.md", "outside/agents.md");
+        scratch.link("repo/.fi/SYSTEM.md", "outside/system.md");
+        let none = expected(&scratch, PROMPT, &[], "repo");
+        let link = |file: &str, real: &str| (scratch.path(file), scratch.path(real));
+        let both = |entries: &[(&str, bool)]| {
+            let (prompt, left) = built(&scratch, "repo", entries);
+            (prompt, links(left))
+        };
+        let left = vec![
+            link("repo/.fi/SYSTEM.md", "outside/system.md"),
+            link("repo/AGENTS.md", "outside/agents.md"),
+        ];
+        assert_eq!(both(&[("repo", true)]), (none.clone(), left));
+        // Both ends are trusted.
+        let entries = [("repo", true), ("outside", true)];
+        let (prompt, left) = built(&scratch, "repo", &entries);
+        assert!(prompt.starts_with("outside system\n"), "{prompt}");
+        assert!(prompt.contains("outside agents"), "{prompt}");
+        assert_eq!(links(left), []);
+        // The place it leads to is, the project is not.
+        assert_eq!(both(&[("outside", true)]), (none, Vec::new()));
     }
 
     /// Starts a session in `scratch`, which is also its working directory.
-    async fn session(scratch: &Path) -> Result<fi_store::Session, crate::StartError> {
+    async fn session(
+        scratch: &Path,
+        trust: &Trust,
+    ) -> Result<fi_store::Session, crate::StartError> {
         let store = Store::open(&scratch.join("data")).unwrap();
         let user = scratch.join("user");
         let new = NewSession {
             format: Format::Jsonl,
             cwd: scratch,
             user: &user,
-            trust: &[],
+            skills: &[scratch.join("user/skills")],
+            trust,
             specs: &[],
             effort: Effort::High,
         };
@@ -333,16 +408,86 @@ mod tests {
         started.map(|started| started.0)
     }
 
+    #[test]
+    fn the_skills_go_after_the_instructions_from_the_user_s_places_and_the_project() {
+        let scratch = Scratch::new("prompt-skills");
+        scratch.directory("repo/.git");
+        scratch.directory("repo/a");
+        scratch.write("repo/AGENTS.md", "root");
+        let skill = |directory: &str, description: &str| {
+            let text = format!("---\ndescription: {description}\n---\n");
+            scratch.write(&format!("{directory}/SKILL.md"), text);
+        };
+        // Made out of the order of the list.
+        skill("repo/a/.agents/skills/near", "near");
+        skill("repo/.agents/skills/far", "far");
+        skill("repo/.agents/skills/mine", "not this");
+        skill("home/skills/shared", "shared");
+        skill("home/skills/mine", "not this");
+        skill("user/skills/mine", "mine");
+        let listed = |entries: &[(&str, bool)]| {
+            let (prompt, left) = built(&scratch, "repo/a", entries);
+            assert_eq!(links(left), []);
+            let names: Vec<String> = prompt
+                .lines()
+                .filter_map(|line| line.strip_prefix("- ")?.split_once(':'))
+                .map(|(name, _)| name.to_owned())
+                .collect();
+            (names, prompt)
+        };
+        let (names, prompt) = listed(ALL);
+        assert_eq!(names, ["mine", "shared", "far", "near"]);
+        let parts: Vec<&str> = prompt.split("\n\n").collect();
+        let [.., instructions, introduction, list, directory] = *parts else {
+            panic!("{prompt}");
+        };
+        assert!(instructions.ends_with("</instructions>"), "{prompt}");
+        assert!(introduction.starts_with("Skills are "), "{prompt}");
+        assert_eq!(list.lines().count(), 4, "{prompt}");
+        assert!(directory.starts_with("Working directory: "), "{prompt}");
+        // A `SYSTEM.md` does not remove the list.
+        scratch.write("user/SYSTEM.md", "short");
+        assert_eq!(listed(ALL).0, names);
+        // Without trust, the user's alone.
+        assert_eq!(listed(&[]).0, ["mine", "shared"]);
+        assert_eq!(
+            listed(&[("repo", true), ("repo/a", false)]).0,
+            ["mine", "shared", "far"]
+        );
+    }
+
+    #[test]
+    fn a_skill_of_a_project_that_cannot_be_used_is_left_out_with_its_reason() {
+        let scratch = Scratch::new("prompt-skills-left");
+        scratch.directory("repo/.git");
+        scratch.write("outside/SKILL.md", "---\ndescription: d\n---\n");
+        scratch.link("repo/.agents/skills/linked", "outside");
+        let (prompt, left) = built(&scratch, "repo", &[("repo", true)]);
+        assert_eq!(prompt, expected(&scratch, PROMPT, &[], "repo"));
+        let file = scratch.path("repo/.agents/skills/linked");
+        assert!(
+            matches!(
+                *left,
+                [LeftOut::Skill { ref path, reason: SkillError::Untrusted(_) }] if *path == file
+            ),
+            "{left:?}"
+        );
+    }
+
     #[tokio::test]
     async fn the_prompt_is_stored_once() {
         let scratch = Scratch::new("stored");
         scratch.write("AGENTS.md", "before");
-        let session = session(&scratch.0).await.unwrap();
+        let skill = "user/skills/a/SKILL.md";
+        scratch.write(skill, "---\ndescription: listed before\n---\n");
+        let session = session(scratch.root(), &scratch.trust(ALL)).await.unwrap();
         scratch.write("AGENTS.md", "after");
+        scratch.write(skill, "---\ndescription: listed after\n---\n");
         let file = fs::read_to_string(session.directory().join("session.jsonl")).unwrap();
         let header: Value = serde_json::from_str(file.lines().next().unwrap()).unwrap();
         let system = header["system"].as_str().unwrap();
         assert_eq!(system, session.preamble().system);
+        assert!(system.contains("listed before"), "{system}");
         assert!(
             system.contains("before") && !file.contains("after"),
             "{file}"
@@ -352,9 +497,10 @@ mod tests {
     #[tokio::test]
     async fn a_file_that_cannot_be_read_leaves_no_session() {
         let scratch = Scratch::new("unreadable");
+        let trust = scratch.trust(ALL);
         let agents = scratch.path("AGENTS.md");
         fs::create_dir_all(&agents).unwrap();
-        let error = session(&scratch.0).await.map(drop).unwrap_err();
+        let error = session(scratch.root(), &trust).await.map(drop).unwrap_err();
         assert_eq!(
             error.to_string(),
             format!("cannot read {}", agents.display())
@@ -362,11 +508,10 @@ mod tests {
         fs::remove_dir(&agents).unwrap();
         // A link to itself.
         let own = scratch.path(".fi/SYSTEM.md");
-        fs::create_dir_all(scratch.path(".fi")).unwrap();
-        symlink(&own, &own).unwrap();
-        let error = session(&scratch.0).await.map(drop).unwrap_err();
+        scratch.link(".fi/SYSTEM.md", ".fi/SYSTEM.md");
+        let error = session(scratch.root(), &trust).await.map(drop).unwrap_err();
         assert_eq!(error.to_string(), format!("cannot read {}", own.display()));
         fs::remove_file(&own).unwrap();
-        assert_eq!(session(&scratch.0).await.unwrap().id(), 1);
+        assert_eq!(session(scratch.root(), &trust).await.unwrap().id(), 1);
     }
 }
