@@ -740,7 +740,19 @@ Reconsider if fi's own sessions show many turns lost to syntax errors.
 | rustc on mimalloc instead of musl's allocator | 3 min 17 s |
 | the same, without optimisation | 1 min 16 s |
 
-So pull requests run the last one (`just musl-check`): the job only checks that the binary is static and starts. `main` builds the optimised one. A cache was not added: at 2 to 4 minutes per build it would save little. The 10 GB that GitHub gives were full on 2026-12-28, but more than half of that was sets left by earlier dependencies, which GitHub removes first.
+In CI on 2026-12-28, the release build took 9 min on arm64 and 15 min on x86_64, and the one without optimisation about 4 min, which pull requests ran instead.
+
+**sccache for this job.** The container has no other cache. Clean release builds, arm64, on this Mac while it was busy:
+
+| Cache of sccache | Time |
+|---|---|
+| empty | 9 min 11 s |
+| full | 58 s |
+| full, after a change in `fi-core` | 55 s |
+
+So pull requests and `main` run the same release build, and the build without optimisation is gone. Only `main` saves the cache, about 450 MB for each architecture. A pull request that changes a dependency compiles it, and what uses it, each time.
+
+The other jobs keep `rust-cache`: they restore their target directory in 30 to 50 s, then build and test in 50 to 80 s. sccache would add a second copy of the same dependencies to the 10 GB that GitHub gives.
 
 ## Terminal UI
 

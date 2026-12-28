@@ -62,11 +62,6 @@ uuid = { version = "1", default-features = false }
 [profile.release]
 strip = true
 
-# `just musl-check`: a third of the time of a release build.
-[profile.musl-check]
-inherits = "release"
-opt-level = 0
-
 # Enough for the lines of a backtrace. A build takes 2.8 GB instead of 4.7.
 [profile.dev]
 debug = "line-tables-only"

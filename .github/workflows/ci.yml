@@ -55,8 +55,8 @@ jobs:
       check-recipe: ${{ needs.changes.outputs.check != 'false' && 'ci' || '' }}
       coverage-recipe: ${{ needs.changes.outputs.rust != 'false' && 'cov' || '' }}
       msrv-recipe: ${{ needs.changes.outputs.rust != 'false' && 'msrv' || '' }}
-      # The optimised binary only on main: it takes three times as long, and the checks are the same.
-      musl-recipe: ${{ needs.changes.outputs.rust != 'false' && (github.event_name == 'pull_request' && 'musl-check' || 'musl') || '' }}
+      musl-recipe: ${{ needs.changes.outputs.rust != 'false' && 'musl' || '' }}
+      musl-sccache: true
       # One line: the shared Renovate preset bumps the `tool@version` pins.
       tools: cargo-deny@0.22.3,cargo-vet@0.10.3,cargo-nextest@0.9.154
       coverage-tools: cargo-llvm-cov@0.9.4,cargo-nextest@0.9.154
