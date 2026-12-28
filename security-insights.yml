@@ -1,0 +1,164 @@
+# OpenSSF Security Insights (https://github.com/ossf/security-insights) of this repository. CI validates it against the
+# schema (security-insights.yml workflow). Update `last-updated` with any change, `last-reviewed` with every review.
+
+header:
+  schema-version: 2.2.0
+  last-updated: "2026-12-28"
+  last-reviewed: "2026-12-28"
+  url: https://raw.githubusercontent.com/foulsystem/fi/main/security-insights.yml
+
+project:
+  name: fi
+  administrators:
+    - name: Lola Delannoy
+      social: https://github.com/spnngl
+      primary: true
+  repositories:
+    - name: fi
+      url: https://github.com/foulsystem/fi
+      comment: A minimal coding agent in Rust, with Nushell as its shell.
+  vulnerability-reporting:
+    reports-accepted: true
+    bug-bounty-available: false
+    policy: https://github.com/foulsystem/fi/blob/main/SECURITY.md
+    comment: |
+      Report privately through GitHub's private vulnerability reporting:
+      https://github.com/foulsystem/fi/security/advisories/new
+  documentation:
+    detailed-guide: https://github.com/foulsystem/fi/blob/main/ARCHITECTURE.md
+
+repository:
+  status: active
+  url: https://github.com/foulsystem/fi
+  accepts-change-request: true
+  # Renovate.
+  accepts-automated-change-request: true
+  core-team:
+    - name: Lola Delannoy
+      social: https://github.com/spnngl
+      primary: true
+  license:
+    url: https://github.com/foulsystem/fi/blob/main/LICENSE
+    expression: Apache-2.0
+  documentation:
+    security-policy: https://github.com/foulsystem/fi/blob/main/SECURITY.md
+  security:
+    assessments:
+      self:
+        comment: No self-assessment has been published.
+    # `just ci` runs on pull requests and main. No release yet.
+    tools:
+      - name: Clippy
+        type: SAST
+        comment: Every warning fails (`just check`).
+        rulesets: [default]
+        integration: { adhoc: true, ci: true, release: false }
+        results: {}
+      - name: cargo-deny
+        type: SCA
+        comment: Licences, bans and sources in `just check`; RustSec advisories daily and when Cargo.lock changes.
+        rulesets: [deny.toml]
+        integration: { adhoc: true, ci: true, release: false }
+        results: {}
+      - name: cargo-vet
+        type: SCA
+        comment: Every dependency audited, trusted or exempted (`just vet`).
+        rulesets: [supply-chain/]
+        integration: { adhoc: true, ci: true, release: false }
+        results: {}
+      - name: cargo-fuzz
+        type: fuzzing
+        comment: libFuzzer on every target, nightly (fuzz.yml).
+        rulesets: [fuzz/fuzz_targets/]
+        integration: { adhoc: true, ci: true, release: false }
+        results: {}
+      - name: proptest
+        type: fuzzing
+        comment: Property tests in `just check`, with more cases on pull requests and at night.
+        rulesets: [default]
+        integration: { adhoc: true, ci: true, release: false }
+        results: {}
+      - name: cargo-careful
+        type: other
+        comment: The tests under AddressSanitizer on pull requests (careful.yml).
+        rulesets: [default]
+        integration: { adhoc: true, ci: true, release: false }
+        results: {}
+      - name: Valgrind
+        type: other
+        comment: The tests of the session store, nightly (deep.yml).
+        rulesets: [default]
+        integration: { adhoc: true, ci: true, release: false }
+        results: {}
+      - name: cargo-mutants
+        type: other
+        comment: The code a pull request changes, and the whole tree weekly (mutants.yml).
+        rulesets: [default]
+        integration: { adhoc: true, ci: true, release: false }
+        results: {}
+      - name: cargo-llvm-cov
+        type: other
+        comment: Line coverage, with a floor (`just cov`).
+        rulesets: [default]
+        integration: { adhoc: true, ci: true, release: false }
+        results: {}
+      - name: RAPx
+        type: SAST
+        comment: Memory errors, on pull requests that change Rust and weekly (rapx.yml).
+        rulesets: [default]
+        integration: { adhoc: true, ci: true, release: false }
+        results: {}
+      - name: CodeQL
+        type: SAST
+        comment: GitHub's default setup.
+        rulesets: [default]
+        integration: { adhoc: false, ci: true, release: false }
+        results: {}
+      - name: betterleaks
+        type: secret
+        comment: The git history on pull requests and main; pull requests, issues and comments daily.
+        rulesets: [default]
+        integration: { adhoc: true, ci: true, release: false }
+        results: {}
+      - name: Trivy
+        type: SCA
+        comment: Vulnerable dependencies and misconfigurations (trivy-fs.yml).
+        rulesets: [default]
+        integration: { adhoc: true, ci: true, release: false }
+        results: {}
+      - name: dependency-review-action
+        type: SCA
+        comment: Vulnerable dependencies a pull request adds.
+        rulesets: [default]
+        integration: { adhoc: false, ci: true, release: false }
+        results: {}
+      - name: actionlint
+        type: other
+        comment: Workflow linter (lint-workflows.yml).
+        rulesets: [.github/actionlint.yaml]
+        integration: { adhoc: false, ci: true, release: false }
+        results: {}
+      - name: zizmor
+        type: SAST
+        comment: Workflow security audits (lint-workflows.yml).
+        rulesets: [.github/zizmor.yml]
+        integration: { adhoc: false, ci: true, release: false }
+        results: {}
+      - name: poutine
+        type: SAST
+        comment: Workflow supply chain audits (lint-workflows.yml).
+        rulesets: [default]
+        integration: { adhoc: false, ci: true, release: false }
+        results: {}
+      - name: OpenSSF Scorecard
+        type: other
+        comment: After each push to main and weekly (scorecard.yml).
+        rulesets: [default]
+        integration: { adhoc: true, ci: false, release: false }
+        results: {}
+      - name: Renovate
+        type: other
+        comment: Updates of dependencies and pinned actions.
+        rulesets: [renovate.json5]
+        integration: { adhoc: true, ci: false, release: false }
+        results: {}

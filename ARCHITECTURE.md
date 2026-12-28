@@ -96,13 +96,33 @@ CI calls the reusable workflows of `foulsystem/.github`, as foulwaf does, and fo
 
 | Workflow | When it is added |
 |---|---|
-| `ci.yml`: `rust-ci.yml` with `just check`, plus `just test` on macOS; one `required` job | first crate |
+| `ci.yml`: `rust-ci.yml` with `just ci` (`just check` and `cargo vet`), `just cov`, `just msrv`, plus `just test` on macOS; one `required` job | first crate |
 | `just musl` in `ci.yml` | first binary, in step 2 |
 | `commit-check`, `lint-workflows`, `betterleaks`, `renovate-config`, `dependency-review` | first crate |
 | `advisories.yml`: `cargo deny check advisories`, daily and when `Cargo.lock` changes | first crate |
 | `release.yml`: `release-rust.yml` on a `v*` tag, all three targets | first release |
+| `mutants`, `careful`, `deep`, `fuzz`, `gungraun`, `rapx`: see [Slow checks](#slow-checks) | step 4 |
+| `scorecard`, `security-insights`, `trivy-fs`, `betterleaks-github`, `alert` | step 4 |
 
 macOS needs its own test job because process groups and signals differ there, and `rust-ci.yml` runs only on Linux.
+
+### Slow checks
+
+Ported from foulwaf. They need tools that `just check` does not, so CI runs them.
+
+| Recipe | Finds | When |
+|---|---|---|
+| `just mutants-diff` | code that no test would miss | pull requests; the whole tree every week |
+| `just careful` | memory errors, under AddressSanitizer, in Nushell and SQLite too | pull requests that change Rust |
+| `just properties` | rare inputs, with more cases | pull requests and every night |
+| `just fuzz` | inputs nobody wrote, for the entries and for the commands rtk may see | every night |
+| `just valgrind` | memory errors in SQLite, through the tests of `fi-store` | every night |
+| `just gungraun-diff` | slower code | pull requests that change what it measures |
+| `just rapx` | double frees, by static analysis; mostly false alarms on async code | every week |
+
+After a change of `Cargo.lock`, `just vet-exempt` records the crates that nobody has audited.
+
+### Tests and benchmarks
 
 **Property tests** use `proptest`, for functions whose rule holds for any input: which commands rtk may see, the output limit, the storage formats, `edit`. They run in `just check`.
 
