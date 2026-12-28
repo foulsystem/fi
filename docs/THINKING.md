@@ -411,6 +411,10 @@ pi has more than 30 events. Handlers run in order, each sees the changes of the 
 
 **Verified** on 2026-12-28 with a subscription login and Sonnet 5.6, in a scratch project: fi read a PDF and quoted it, edited a file, followed the project's `AGENTS.md`, and rtk shortened `git status` and `git diff` through the `command` hook. The model asked for its two independent reads in one response. The three requests after the first read 9,277 tokens from the cache and 6 at full price.
 
+## Deleting a session
+
+Measured on 2026-12-28 on a database of 490 MB, 200 sessions of 600 entries: deleting one session takes 63 s with foreign keys on, and 0.4 s with them off. `entry.parent` has no index, so SQLite looks for children in the whole table for each deleted entry. An index would cost space and time on every append, for something done rarely. The deletion removes every entry of the session, and an entry never has a parent in another session, so nothing is left dangling: `pragma foreign_key_check` finds nothing.
+
 ## pi extensions
 
 You asked on 2026-12-27 to support as much of pi's ecosystem as possible. The earlier plan ran tools only and came last.
