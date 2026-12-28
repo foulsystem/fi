@@ -317,12 +317,12 @@ NUONL would be one more module. It is not planned, see [the reasons](docs/THINKI
 ```sql
 create table session (
   id         integer primary key,
-  uuid       text    not null,
   cwd        text    not null,
   created_at integer not null,
   system     text    not null,
   tools      text    not null,
-  head       integer references entry(id)
+  head       integer references entry(id),
+  uuid       text    not null unique
 ) strict;
 
 create table entry (
@@ -337,7 +337,9 @@ create table entry (
 
 A session is a tree. `head` is the active leaf, and branching means pointing `head` at an older entry. Context is a recursive query from `head` through `parent`, stopping at the first `Compaction`. Compacted entries stay in the database.
 
-WAL mode, `user_version` for migrations. `body` stays plain JSON so `open fi.db | query db` works from Nushell.
+**Versions:** `user_version` holds the version of the schema, and each version has its module, `sqlite/v1.rs`, `sqlite/v2.rs`. A module changes what the one before it left, and never changes once released. An empty database goes through all of them, so old and new ones end up with the same schema. A later module may use the code of an earlier one.
+
+WAL mode. `body` stays plain JSON so `open fi.db | query db` works from Nushell.
 
 ## Provider
 
