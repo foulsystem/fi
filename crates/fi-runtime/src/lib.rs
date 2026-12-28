@@ -1,4 +1,4 @@
-//! A session: how it starts, and how a prompt is answered.
+//! A session: how it starts or is resumed, and how a prompt is answered.
 
 mod extended;
 mod input;
@@ -11,8 +11,8 @@ mod toolbox;
 use std::path::{Path, PathBuf};
 
 use fi_core::{
-    Cancel, Content, Effort, Entry, Events, Journal, Limits, LoopError, Outcome, Preamble,
-    Provider, ToolSpec, Tools,
+    Cancel, Content, Effort, Entry, Events, Journal, Limits, LoopError, Outcome, Part, Preamble,
+    Provider, ToolResult, ToolSpec, Tools,
 };
 use fi_extension::Extensions;
 use fi_store::{Format, Session, Store, StoreError};
@@ -70,7 +70,82 @@ pub async fn start(
     Ok((session, untrusted))
 }
 
-/// Appends the user's message and runs the loop.
+/// Why a session could not be resumed.
+#[derive(Debug, thiserror::Error)]
+pub enum ResumeError {
+    /// There is no prompt, and no entry waits for the model.
+    #[error("nothing to resume: give a prompt")]
+    Nothing,
+    /// The session could not be read or written.
+    #[error(transparent)]
+    Store(#[from] StoreError),
+}
+
+/// Makes a resumed session ready for [`prompt`], from its entry `from` if one is given. `effort`
+/// is that of the new prompt, and none without a prompt.
+///
+/// # Errors
+///
+/// When there is no prompt and nothing to resume, or the session has no entry `from`: nothing
+/// changed then. When the session cannot be read or written.
+pub fn resume(
+    session: &mut Session,
+    from: Option<i64>,
+    effort: Option<Effort>,
+) -> Result<(), ResumeError> {
+    // Read before the branch, so that a refusal leaves the head where it is.
+    let last: Option<Entry> = match from {
+        Some(entry) => Some(session.entry(entry)?),
+        // An effort is stored before its prompt, and fi may have ended between the two.
+        None => session
+            .context()?
+            .into_iter()
+            .rfind(|entry| !matches!(*entry, Entry::Effort(_))),
+    };
+    let unanswered: Vec<ToolResult> = if let Some(Entry::Assistant { ref parts, .. }) = last {
+        parts.iter().filter_map(interrupted).collect()
+    } else {
+        Vec::new()
+    };
+    let waits = !unanswered.is_empty() || matches!(last, Some(Entry::User(_) | Entry::Results(_)));
+    if effort.is_none() && !waits {
+        return Err(ResumeError::Nothing);
+    }
+    if let Some(entry) = from {
+        session.branch(entry)?;
+    }
+    if !unanswered.is_empty() {
+        session.append(&Entry::Results(unanswered))?;
+    }
+    if let Some(effort) = effort {
+        let context: Vec<Entry> = session.context()?;
+        let current: Option<Effort> = context.iter().rev().find_map(|entry| {
+            if let Entry::Effort(current) = *entry {
+                Some(current)
+            } else {
+                None
+            }
+        });
+        if current != Some(effort) {
+            session.append(&Entry::Effort(effort))?;
+        }
+    }
+    Ok(())
+}
+
+/// The result of a call whose process ended before storing one.
+fn interrupted(part: &Part) -> Option<ToolResult> {
+    match *part {
+        Part::Call(ref call) => Some(ToolResult {
+            call: call.id.clone(),
+            content: vec![Content::Text("interrupted, outcome unknown".to_owned())],
+            failed: true,
+        }),
+        Part::Text(_) => None,
+    }
+}
+
+/// Appends the user's message, if there is one, and runs the loop.
 ///
 /// # Errors
 ///
@@ -79,22 +154,24 @@ pub async fn prompt<P: Provider, T: Tools + Sync>(
     provider: &P,
     tools: &Extended<'_, T>,
     session: &mut Session,
-    text: String,
+    text: Option<String>,
     limits: &mut Limits,
     events: &Events,
     cancel: &Cancel,
 ) -> Result<Outcome, LoopError<P::Error, StoreError>> {
     let span = info_span!("prompt", session = session.id(), outcome = field::Empty);
     let answer = async {
-        let text = tokio::select! {
-            biased;
-            // The loop stops at once.
-            () = toolbox::cancelled(cancel) => text.clone(),
-            changed = tools.extensions.input(text.clone()) => changed,
-        };
-        session
-            .append(&Entry::User(vec![Content::Text(text)]))
-            .map_err(LoopError::Journal)?;
+        if let Some(text) = text {
+            let text = tokio::select! {
+                biased;
+                // The loop stops at once.
+                () = toolbox::cancelled(cancel) => text.clone(),
+                changed = tools.extensions.input(text.clone()) => changed,
+            };
+            session
+                .append(&Entry::User(vec![Content::Text(text)]))
+                .map_err(LoopError::Journal)?;
+        }
         // The loop writes to the session while it reads the preamble.
         let system: String = session.preamble().system.to_owned();
         let specs: Vec<ToolSpec> = session.preamble().tools.to_vec();
@@ -117,18 +194,24 @@ pub async fn prompt<P: Provider, T: Tools + Sync>(
 
 #[cfg(test)]
 mod tests {
-    use std::{convert::Infallible, fs, future, process};
+    use std::{
+        convert::Infallible,
+        fs, future,
+        path::{Path, PathBuf},
+        process,
+    };
 
     use fi_core::{
-        Call, Cancel, Content, Effort, Entry, Events, Journal, Limits, Outcome, Part, Provider,
-        ProviderId, Request, Stop, ToolOutput, ToolSpec, Tools, Turn, Usage,
+        Call, CallId, Cancel, Content, Effort, Entry, Events, Journal, Limits, Origin, Outcome,
+        Part, Provider, ProviderId, Request, Stop, ToolOutput, ToolResult, ToolSpec, Tools, Turn,
+        Usage,
     };
     use fi_extension::{Extension, Extensions, hook};
-    use fi_store::{Format, Store};
+    use fi_store::{Format, Session, Store, StoreError};
     use serde_json::value::RawValue;
     use tokio::sync::{mpsc, watch};
 
-    use super::{Extended, NewSession, prompt, start};
+    use super::{Extended, NewSession, ResumeError, prompt, resume, start};
 
     /// Answers once, without a call.
     struct Hello;
@@ -207,7 +290,7 @@ mod tests {
                 extensions: &extensions,
             },
             &mut session,
-            "hi".to_owned(),
+            Some("hi".to_owned()),
             &mut limits,
             &events,
             &cancelled,
@@ -228,6 +311,211 @@ mod tests {
         assert_eq!(*sent, [Content::Text("hi there".to_owned())]);
         let directory = format!("Working directory: {} (extended)", dir.display());
         assert!(session.preamble().system.ends_with(&directory));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A session without entries, the only one of its directory, so that they get 1, 2 and so on.
+    fn empty(name: &str) -> (Session, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("fi-runtime-{}-{name}", process::id()));
+        drop(fs::remove_dir_all(&dir));
+        let store = Store::open(&dir).unwrap();
+        let session = store
+            .create(Format::Sqlite, Path::new("/tmp"), "system", &[])
+            .unwrap();
+        (session, dir)
+    }
+
+    fn user() -> Entry {
+        Entry::User(vec![Content::Text("go".to_owned())])
+    }
+
+    /// A response with one call for each of `calls`, after some text.
+    fn assistant(calls: &[&str]) -> Entry {
+        let raw = || RawValue::from_string("{}".to_owned()).unwrap();
+        let mut parts = vec![Part::Text("t".to_owned())];
+        parts.extend(calls.iter().map(|id| {
+            Part::Call(Call {
+                id: CallId::new(*id),
+                name: "nu".to_owned(),
+                input: raw(),
+            })
+        }));
+        Entry::Assistant {
+            origin: Origin {
+                provider: ProviderId::new("hello"),
+                model: "m".to_owned(),
+            },
+            parts,
+            native: raw(),
+            usage: Usage::default(),
+        }
+    }
+
+    fn interrupted(calls: &[&str]) -> Entry {
+        let result = |id: &&str| ToolResult {
+            call: CallId::new(*id),
+            content: vec![Content::Text("interrupted, outcome unknown".to_owned())],
+            failed: true,
+        };
+        Entry::Results(calls.iter().map(result).collect())
+    }
+
+    fn json(entries: &[Entry]) -> String {
+        serde_json::to_string(entries).unwrap()
+    }
+
+    fn context(session: &Session) -> String {
+        json(&session.context().unwrap())
+    }
+
+    fn append(session: &mut Session, entries: &[Entry]) {
+        for entry in entries {
+            session.append(entry).unwrap();
+        }
+    }
+
+    #[test]
+    fn without_a_prompt_only_what_waits_for_the_model_goes_on() {
+        let (mut session, dir) = empty("waits");
+        for (entry, waits) in [
+            (Entry::Effort(Effort::High), false),
+            (user(), true),
+            (assistant(&[]), false),
+            (Entry::Results(Vec::new()), true),
+            (Entry::Effort(Effort::Low), true),
+        ] {
+            append(&mut session, &[entry]);
+            let before = context(&session);
+            let resumed = resume(&mut session, None, None);
+            assert_eq!(resumed.is_ok(), waits, "{before}");
+            assert!(matches!(resumed, Ok(()) | Err(ResumeError::Nothing)));
+            assert_eq!(context(&session), before);
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn calls_without_a_result_get_one_before_the_new_effort() {
+        for (name, effort, after) in [
+            ("cut", None, None),
+            (
+                "cut-prompt",
+                Some(Effort::Low),
+                Some(Entry::Effort(Effort::Low)),
+            ),
+        ] {
+            let (mut session, dir) = empty(name);
+            let cut = [Entry::Effort(Effort::High), user(), assistant(&["a", "b"])];
+            append(&mut session, &cut);
+
+            resume(&mut session, None, effort).unwrap();
+
+            let mut expected = cut.to_vec();
+            expected.push(interrupted(&["a", "b"]));
+            expected.extend(after);
+            assert_eq!(context(&session), json(&expected));
+            fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_effort_is_stored_when_it_differs_from_the_last() {
+        let (mut session, dir) = empty("effort");
+        let mut expected = vec![Entry::Effort(Effort::High), user(), assistant(&[])];
+        append(&mut session, &expected);
+        for (effort, stored) in [
+            (Effort::High, false),
+            (Effort::Low, true),
+            (Effort::Low, false),
+            (Effort::High, true),
+        ] {
+            resume(&mut session, None, Some(effort)).unwrap();
+            expected.extend(stored.then_some(Entry::Effort(effort)));
+            assert_eq!(context(&session), json(&expected));
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_branch_is_resumed_from_its_entry_and_a_refused_one_moves_nothing() {
+        let (mut session, dir) = empty("from");
+        let entries = [
+            Entry::Effort(Effort::High),
+            user(),
+            assistant(&["a"]),
+            interrupted(&["a"]),
+            assistant(&[]),
+        ];
+        append(&mut session, &entries);
+
+        for nothing in [1, 5] {
+            let refused = resume(&mut session, Some(nothing), None);
+            assert!(matches!(refused, Err(ResumeError::Nothing)), "{refused:?}");
+        }
+        let refused = resume(&mut session, Some(99), Some(Effort::Low));
+        assert!(
+            matches!(
+                refused,
+                Err(ResumeError::Store(StoreError::NoEntry { entry: 99, .. }))
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(context(&session), json(&entries));
+
+        resume(&mut session, Some(3), None).unwrap();
+        assert_eq!(context(&session), json(&entries[..4]));
+
+        resume(&mut session, Some(2), Some(Effort::Low)).unwrap();
+        let mut expected = entries[..2].to_vec();
+        expected.push(Entry::Effort(Effort::Low));
+        assert_eq!(context(&session), json(&expected));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn without_a_message_the_loop_goes_on_and_end_still_runs() {
+        let (mut session, dir) = empty("resumed-prompt");
+        append(&mut session, &[Entry::Effort(Effort::High), user()]);
+        let (ends, mut ended) = mpsc::unbounded_channel();
+        let extensions = Extensions(vec![Extension {
+            input: hook(|_: String| -> future::Ready<String> { panic!("there is no message") }),
+            end: hook(move |outcome| {
+                ends.send(outcome).unwrap();
+                future::ready(())
+            }),
+            ..Extension::default()
+        }]);
+        let (events, _shown) = mpsc::unbounded_channel();
+        let (_cancel, cancelled) = watch::channel(false);
+        let mut limits = Limits {
+            turns: 9,
+            context: u64::MAX,
+        };
+        let tools = Extended {
+            tools: &NoTools,
+            extensions: &extensions,
+        };
+        let outcome = prompt(
+            &Hello,
+            &tools,
+            &mut session,
+            None,
+            &mut limits,
+            &events,
+            &cancelled,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(ended.recv().await, Some(Some(Outcome::Done)));
+        let entries = session.context().unwrap();
+        assert!(
+            matches!(
+                entries[..],
+                [Entry::Effort(_), Entry::User(_), Entry::Assistant { .. }]
+            ),
+            "{entries:?}"
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 }

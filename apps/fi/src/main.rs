@@ -1,4 +1,5 @@
-//! `fi "<prompt>"`: one prompt, answered in a new session. `fi login` and `fi logout`.
+//! `fi "<prompt>"`: one prompt, answered in a new session, or with `-c` or `-s` in a stored one.
+//! `fi entries`, `fi rm`, `fi login` and `fi logout`.
 
 mod config;
 mod login;
@@ -14,8 +15,8 @@ use fi::log::{self, Level, Log, LogError};
 use fi_anthropic::{Anthropic, AnthropicError, Login, LoginError, Method};
 use fi_core::{Event, Limits, LoopError, Outcome};
 use fi_extension::{Extensions, rtk};
-use fi_runtime::{Extended, NewSession, NuError, StartError, Toolbox, Untrusted};
-use fi_store::{Store, StoreError};
+use fi_runtime::{Extended, NewSession, NuError, ResumeError, StartError, Toolbox, Untrusted};
+use fi_store::{Session, Store, StoreError};
 use mimalloc::MiMalloc;
 use tokio::sync::{mpsc, watch};
 
@@ -43,6 +44,21 @@ const SECRETS: [&str; 2] = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"];
 struct Args {
     #[command(subcommand)]
     command: Option<Command>,
+    /// Continue the latest session of this directory.
+    #[arg(short = 'c', long = "continue")]
+    latest: bool,
+    /// Continue this session.
+    #[arg(short, long, value_name = "ID", conflicts_with = "latest")]
+    session: Option<i64>,
+    /// Branch the session from this entry first.
+    // `requires` alone lets `-c --from` pass, since `-s` conflicts with `-c`.
+    #[arg(
+        long,
+        value_name = "ENTRY",
+        requires = "session",
+        conflicts_with = "latest"
+    )]
+    from: Option<i64>,
     /// What to ask.
     prompt: Option<String>,
 }
@@ -57,6 +73,27 @@ enum Command {
     },
     /// Forget the sign-in.
     Logout,
+    /// Print a session, one JSON object per line.
+    Entries { id: i64 },
+    /// Delete a session.
+    Rm { id: i64 },
+}
+
+/// The session a prompt goes to. A stored one can go on without a prompt.
+enum Target {
+    New(String),
+    Latest(Option<String>),
+    Numbered {
+        id: i64,
+        from: Option<i64>,
+        prompt: Option<String>,
+    },
+}
+
+/// The session of a [`Target`], not started yet when it is new.
+enum Opened {
+    New(Store),
+    Stored(Session),
 }
 
 /// Why `fi` failed.
@@ -82,6 +119,12 @@ enum FiError {
     Store(#[from] StoreError),
     #[error(transparent)]
     Start(#[from] StartError),
+    #[error("no session in {}", .0.display())]
+    NoSessionHere(PathBuf),
+    #[error("{} is not a directory any more", .0.display())]
+    Gone(PathBuf),
+    #[error(transparent)]
+    Resume(#[from] ResumeError),
     #[error(transparent)]
     Loop(#[from] LoopError<AnthropicError, StoreError>),
     #[error("cannot describe the tools")]
@@ -113,18 +156,43 @@ fn explain(severity: &str, error: &dyn Error) {
 
 /// Does what the arguments ask for.
 async fn run(args: Args) -> Result<ExitCode, FiError> {
-    match (args.command, args.prompt) {
-        (Some(Command::Login { code }), _) => {
+    match args.command {
+        Some(Command::Login { code }) => {
             let method = if code { Method::Code } else { Method::Browser };
             login::sign_in(&Login::at(&data_dir()?), method).await?;
         }
-        (Some(Command::Logout), _) => login::sign_out(&Login::at(&data_dir()?))?,
-        (None, Some(prompt)) => return ask(prompt).await.map(report),
-        (None, None) => Args::command()
-            .error(ErrorKind::MissingRequiredArgument, "a prompt is required")
-            .exit(),
+        Some(Command::Logout) => login::sign_out(&Login::at(&data_dir()?))?,
+        Some(Command::Entries { id }) => entries(id)?,
+        Some(Command::Rm { id }) => {
+            Store::open(&data_dir()?)?.remove(id)?;
+            eprintln!("deleted session {id}");
+        }
+        None => {
+            let target = match (args.session, args.latest, args.prompt) {
+                (Some(id), _, prompt) => Target::Numbered {
+                    id,
+                    from: args.from,
+                    prompt,
+                },
+                (None, true, prompt) => Target::Latest(prompt),
+                (None, false, Some(prompt)) => Target::New(prompt),
+                (None, false, None) => Args::command()
+                    .error(ErrorKind::MissingRequiredArgument, "a prompt is required")
+                    .exit(),
+            };
+            return ask(target).await.map(report);
+        }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Prints session `id`. A reader that stops early, such as `head`, is not a failure.
+fn entries(id: i64) -> Result<(), FiError> {
+    let store = Store::open(&data_dir()?)?;
+    match store.export(id, &mut io::stdout().lock()) {
+        Err(StoreError::Write(ref source)) if source.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        exported => Ok(exported?),
+    }
 }
 
 /// The provider of the stored login, else of the key in the environment, and what the session
@@ -141,8 +209,8 @@ fn provider(login: Login, model: String) -> Result<(Anthropic, &'static str), Fi
     }
 }
 
-/// Answers a prompt in a new session.
-async fn ask(prompt: String) -> Result<Outcome, FiError> {
+/// Answers a prompt, or goes on without one, in the session of `target`.
+async fn ask(target: Target) -> Result<Outcome, FiError> {
     // First, so that a broken file leaves no session and sends no request.
     let user = xdg_dir("XDG_CONFIG_HOME", ".config")?;
     let settings = user.join("config.toml");
@@ -158,27 +226,52 @@ async fn ask(prompt: String) -> Result<Outcome, FiError> {
         .inspect_err(|error| explain("warning", error))
         .ok();
     let store = Store::open(&data)?;
-    let cwd: PathBuf = env::current_dir().map_err(FiError::Cwd)?;
-    let specs = fi_runtime::specs()
-        .map_err(io::Error::from)
-        .map_err(FiError::Specs)?;
-    let trust: Vec<PathBuf> = config.trust.into_iter().map(|Trusted(path)| path).collect();
+    let here: PathBuf = env::current_dir().map_err(FiError::Cwd)?;
+    let (opened, from, prompt) = match target {
+        Target::New(prompt) => (Opened::New(store), None, Some(prompt)),
+        Target::Latest(prompt) => {
+            let latest: Option<i64> = store.latest(&here)?;
+            let id = latest.ok_or_else(|| FiError::NoSessionHere(here.clone()))?;
+            (Opened::Stored(store.resume(id)?), None, prompt)
+        }
+        Target::Numbered { id, from, prompt } => (Opened::Stored(store.resume(id)?), from, prompt),
+    };
+    let cwd: PathBuf = match opened {
+        Opened::New(_) => here.clone(),
+        Opened::Stored(ref session) if session.cwd().is_dir() => session.cwd().to_owned(),
+        Opened::Stored(ref session) => return Err(FiError::Gone(session.cwd().to_owned())),
+    };
     let env = tool_env(env::vars_os());
     let mut extensions = Extensions::default();
     if rtk.enabled {
         extensions.0.push(rtk::extension(&cwd, env.clone()));
     }
     let extensions = Arc::new(extensions);
-    let new = NewSession {
-        format: config.store.format,
-        cwd: &cwd,
-        user: &user,
-        trust: &trust,
-        specs: &specs,
-        effort: config.effort,
+    let resumed = matches!(opened, Opened::Stored(_));
+    let (mut session, untrusted) = match opened {
+        Opened::New(store) => {
+            let specs = fi_runtime::specs()
+                .map_err(io::Error::from)
+                .map_err(FiError::Specs)?;
+            let trust: Vec<PathBuf> = config.trust.into_iter().map(|Trusted(path)| path).collect();
+            let new = NewSession {
+                format: config.store.format,
+                cwd: &cwd,
+                user: &user,
+                trust: &trust,
+                specs: &specs,
+                effort: config.effort,
+            };
+            fi_runtime::start(store, new, &extensions).await?
+        }
+        Opened::Stored(session) => (session, None),
     };
-    let (mut session, untrusted) = fi_runtime::start(store, new, &extensions).await?;
-    eprintln!("session {}, {credential}", session.id());
+    let elsewhere: String = if cwd == here {
+        String::new()
+    } else {
+        format!(" in {}", cwd.display())
+    };
+    eprintln!("session {}, {credential}{elsewhere}", session.id());
     if let Some(Untrusted { file, root }) = untrusted {
         eprintln!(
             "not used: {}; to use it, add \"{}\" to trust in {}",
@@ -187,25 +280,46 @@ async fn ask(prompt: String) -> Result<Outcome, FiError> {
             settings.display(),
         );
     }
-    let toolbox = Toolbox::new(session.directory(), &cwd, env, Arc::clone(&extensions))?;
+    let shared = Arc::clone(&extensions);
+    let toolbox = Toolbox::new(session.directory(), &cwd, env, shared, resumed)?;
+    // Last of what can fail before the loop, since it is the first to write in the session.
+    if resumed {
+        let effort = prompt.is_some().then_some(config.effort);
+        fi_runtime::resume(&mut session, from, effort)?;
+    }
     let tools = Extended {
         tools: &toolbox,
         extensions: &extensions,
     };
+    let turns: u32 = config.max_turns.get();
+    let outcome = run_loop(&provider, &tools, &mut session, prompt, turns).await;
+    if let Some(log) = log {
+        log.write_metrics();
+    }
+    outcome
+}
 
+/// Runs the loop, showing what it does. Ctrl-C cancels it.
+async fn run_loop(
+    provider: &Anthropic,
+    tools: &Extended<'_, Toolbox>,
+    session: &mut Session,
+    prompt: Option<String>,
+    turns: u32,
+) -> Result<Outcome, FiError> {
     let (cancel, cancelled) = watch::channel(false);
     tokio::spawn(interrupt(cancel));
     let (events, mut shown) = mpsc::unbounded_channel::<Event>();
     let mut limits = Limits {
-        turns: config.max_turns.get(),
+        turns,
         context: CONTEXT,
     };
     let mut screen = Screen::default();
     let answer = async {
         let outcome = fi_runtime::prompt(
-            &provider,
-            &tools,
-            &mut session,
+            provider,
+            tools,
+            session,
             prompt,
             &mut limits,
             &events,
@@ -223,9 +337,6 @@ async fn ask(prompt: String) -> Result<Outcome, FiError> {
         Ok(())
     };
     let (outcome, displayed): (_, io::Result<()>) = tokio::join!(answer, display);
-    if let Some(log) = log {
-        log.write_metrics();
-    }
     let ended = screen.end();
     displayed.and(ended).map_err(FiError::Write)?;
     Ok(outcome?)
@@ -293,7 +404,10 @@ fn report(outcome: Outcome) -> ExitCode {
         Outcome::Length => (STOPPED, "stopped: the response reached the output limit"),
         Outcome::Refusal => (STOPPED, "stopped: the model declined"),
         Outcome::ContextFull => (STOPPED, "stopped: the context is full"),
-        Outcome::MaxTurns => (STOPPED, "stopped: no turns are left"),
+        Outcome::MaxTurns => (
+            STOPPED,
+            "stopped: no turns are left; -c or -s without a prompt continues",
+        ),
     };
     eprintln!("{why}");
     ExitCode::from(code)
