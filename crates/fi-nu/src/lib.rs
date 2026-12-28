@@ -247,8 +247,12 @@ impl Nu {
                 let caret = usize::from(found.starts_with('^'));
                 Some(start.saturating_add(caret)..end)
             })
-            // A lone `^` parses as a call of nothing.
-            .filter(|range| !range.is_empty())
+            // A lone `^` parses as a call of nothing, and a form feed as the name of a command.
+            .filter(|range| {
+                source
+                    .get(range.clone())
+                    .is_some_and(|command| !command.trim().is_empty())
+            })
             .collect()
     }
 }

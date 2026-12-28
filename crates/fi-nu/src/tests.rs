@@ -276,6 +276,7 @@ async fn externals_are_found_where_nothing_reads_them() {
         ("let r = (git status | complete); $r", &[]),
         ("if true { git status }", &[]),
         ("git status &&", &[]),
+        ("\t\u{c}\u{c};git status", &["git status"]),
         ("def git [] { 1 }; git", &[]),
     ] {
         let parts: Vec<&str> = shell
