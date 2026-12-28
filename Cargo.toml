@@ -16,14 +16,23 @@ base64 = { version = "0.23", default-features = false, features = ["alloc"] }
 clap = { version = "4.6.10", features = ["derive"] }
 fi-anthropic = { path = "crates/fi-anthropic" }
 fi-core = { path = "crates/fi-core" }
+fi-nu = { path = "crates/fi-nu" }
 fi-runtime = { path = "crates/fi-runtime" }
 fi-store = { path = "crates/fi-store" }
 getrandom = { version = "0.4", default-features = false }
 http-body-util = { version = "0.1", default-features = false }
 hyper = { version = "1", default-features = false, features = ["http1", "server"] }
 hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
+nu-cmd-lang = { version = "=0.118.0", default-features = false, features = ["os"] }
+nu-command = { version = "=0.118.0", default-features = false, features = ["os", "sqlite"] }
+nu-engine = { version = "=0.118.0", default-features = false, features = ["os"] }
+nu-parser = { version = "=0.118.0", default-features = false }
+nu-protocol = { version = "=0.118.0", default-features = false, features = ["os"] }
+nuon = "=0.118.0"
 mimalloc = "0.1.52"
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
+rustix = { version = "1", default-features = false, features = ["process", "std"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["raw_value"] }
 sha2 = { version = "0.11", default-features = false }

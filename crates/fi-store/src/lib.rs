@@ -1,4 +1,4 @@
-//! Sessions and their entries in `SQLite`.
+//! Sessions and their entries in `SQLite`, and the directory of each session.
 
 use std::{
     collections::BTreeMap,
@@ -45,10 +45,10 @@ with recursive path(id, parent, kind, body) as (
 ) select kind, body from path order by id
 ";
 
-/// Why the database failed.
+/// Why the store failed.
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
-    /// The data directory could not be created.
+    /// The data directory, or that of a session, could not be created.
     #[error("cannot create the directory {}", path.display())]
     Directory {
         /// The directory.
@@ -104,6 +104,8 @@ pub enum StoreError {
 #[derive(Debug)]
 pub struct Store {
     connection: Connection,
+    /// Where the sessions have their directories.
+    sessions: PathBuf,
 }
 
 impl Store {
@@ -113,12 +115,13 @@ impl Store {
     ///
     /// When they cannot be created or opened, or another version of fi wrote the database.
     pub fn open(dir: &Path) -> Result<Self, StoreError> {
+        let sessions = dir.join("sessions");
         DirBuilder::new()
             .recursive(true)
             .mode(0o700)
-            .create(dir)
+            .create(&sessions)
             .map_err(|source| StoreError::Directory {
-                path: dir.to_owned(),
+                path: sessions.clone(),
                 source,
             })?;
         let path = dir.join("fi.db");
@@ -141,7 +144,10 @@ impl Store {
         connection
             .execute_batch("pragma journal_mode = wal")
             .map_err(failed)?;
-        Ok(Self { connection })
+        Ok(Self {
+            connection,
+            sessions,
+        })
     }
 
     /// Creates a session, with what starts every one of its requests.
@@ -159,20 +165,45 @@ impl Store {
             .to_str()
             .ok_or_else(|| StoreError::Cwd(cwd.to_owned()))?;
         let specs: String = serde_json::to_string(tools).map_err(StoreError::Encode)?;
+        let (id, directory) = self.reserve()?;
         self.connection
             .execute(
-                "insert into session (cwd, created_at, system, tools) \
-                 values (?1, unixepoch(), ?2, ?3)",
-                params![cwd, system, specs],
+                "insert into session (id, cwd, created_at, system, tools) \
+                 values (?1, ?2, unixepoch(), ?3, ?4)",
+                params![id, cwd, system, specs],
             )
             .map_err(StoreError::Create)?;
-        let id = self.connection.last_insert_rowid();
         Ok(Session {
             connection: self.connection,
             id,
+            directory,
             system: system.to_owned(),
             tools: tools.to_vec(),
         })
+    }
+
+    /// Takes a number for a new session by creating its directory, which only one process can do.
+    fn reserve(&self) -> Result<(i64, PathBuf), StoreError> {
+        let mut id: i64 = self
+            .connection
+            .query_row("select coalesce(max(id), 0) from session", [], |row| {
+                row.get(0)
+            })
+            .map_err(StoreError::Create)?;
+        loop {
+            id = id.saturating_add(1);
+            let directory = self.sessions.join(id.to_string());
+            match DirBuilder::new().mode(0o700).create(&directory) {
+                Ok(()) => return Ok((id, directory)),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(source) => {
+                    return Err(StoreError::Directory {
+                        path: directory,
+                        source,
+                    });
+                }
+            }
+        }
     }
 }
 
@@ -195,6 +226,7 @@ fn migrate(connection: &mut Connection) -> Result<i64, rusqlite::Error> {
 pub struct Session {
     connection: Connection,
     id: i64,
+    directory: PathBuf,
     system: String,
     tools: Vec<ToolSpec>,
 }
@@ -204,6 +236,12 @@ impl Session {
     #[must_use]
     pub fn id(&self) -> i64 {
         self.id
+    }
+
+    /// Where the session keeps its files. Only the user can read it.
+    #[must_use]
+    pub fn directory(&self) -> &Path {
+        &self.directory
     }
 
     /// What starts every request of the session, as stored.
@@ -464,6 +502,39 @@ mod tests {
             let mode = fs::metadata(dir).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o700);
         }
+    }
+
+    #[test]
+    fn two_stores_give_different_numbers_and_directories() {
+        let scratch = Scratch::new("stores");
+        // Both are open before either creates a session.
+        let stores = [(); 2].map(|()| Store::open(&scratch.0).unwrap());
+        let [first, second] =
+            stores.map(|store| store.create(Path::new("/tmp"), "system", &[]).unwrap());
+        assert_eq!((first.id(), second.id()), (1, 2));
+        assert_eq!(first.directory(), scratch.0.join("sessions/1"));
+        assert_eq!(second.directory(), scratch.0.join("sessions/2"));
+        assert!(first.directory().is_dir() && second.directory().is_dir());
+    }
+
+    #[test]
+    fn a_number_whose_directory_exists_is_skipped() {
+        let scratch = Scratch::new("skipped");
+        fs::create_dir_all(scratch.0.join("sessions/1")).unwrap();
+        fs::create_dir_all(scratch.0.join("sessions/2")).unwrap();
+        assert_eq!(scratch.session().id(), 3);
+        assert_eq!(scratch.session().id(), 4);
+    }
+
+    #[test]
+    fn the_directory_of_a_session_has_mode_0700() {
+        let scratch = Scratch::new("session-mode");
+        let session = scratch.session();
+        let mode = fs::metadata(session.directory())
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
     }
 
     #[test]
