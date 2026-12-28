@@ -710,6 +710,10 @@ Reconsider if fi's own sessions show many turns lost to syntax errors.
 
 **wild and Cranelift**, to build faster. [wild](https://github.com/wild-linker/wild) links for Linux and wasm only, and fi is developed on macOS. [Cranelift](https://github.com/rust-lang/rustc_codegen_cranelift) needs a nightly compiler, and passes all of fi's tests, but gains little: 5.5 s against 6.0 s to rebuild the tests after an edit of `fi-core`.
 
+**Less debug information**, your change of 2026-12-28: a build of all tests takes 2.8 GB instead of 4.7. No gain in time was visible, from an empty directory (80 to 150 s on a busy machine) or after an edit (8 to 10 s).
+
+**[sccache](https://github.com/mozilla/sccache)** keeps compiled dependencies for all directories: 32 s instead of about 100 s from an empty directory, once its cache is full. It does nothing after an edit, because it skips incremental crates and whatever is linked. It is a setting of each user, in `~/.cargo/config.toml`: in the repository, `rustc-wrapper` would break every machine without it.
+
 **Lints.** All were run on a sample file with one violation each. Code using `serde`, `thiserror`, `#[tokio::main]` and `tokio::select!` passes them. Two limits:
 
 - No lint demands a type on every `let`. The nearest ones cover `let _`, bare numbers and `as`.

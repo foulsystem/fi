@@ -1,0 +1,10 @@
+# What the recipes of the justfile share.
+[alias]
+# One line per problem. For the full diagnostic: cargo clippy --workspace --all-targets
+lint = "clippy -q --workspace --all-targets --locked --message-format=short -- -D warnings"
+# Every test, each in a process of its own. Its settings are in .config/nextest.toml.
+tests = "nextest run --workspace --locked --cargo-quiet"
+
+# The static Linux binaries, which `just musl` builds in Alpine.
+[target.'cfg(target_env = "musl")']
+rustflags = ["-C", "link-arg=-fuse-ld=mold"]
