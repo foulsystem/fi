@@ -1,8 +1,8 @@
 # fi
 
-A minimal coding agent: a loop, four tools, Nushell built in as the shell, SQLite as the memory, Claude as the first provider.
+A minimal coding agent: a loop, four tools, Nushell built in as the shell, SQLite as the default memory, Claude as the first provider.
 
-Status: steps 1 to 3 of the build order are in place; the live checks of steps 2 and 3 have not run yet. Read [docs/THINKING.md](docs/THINKING.md) before reversing a decision here: it holds the measurements and the options already rejected.
+Status: steps 1 to 3 of the build order are in place; their live checks passed on 2026-12-27. Read [docs/THINKING.md](docs/THINKING.md) before reversing a decision here: it holds the measurements and the options already rejected.
 
 ## Shape
 
@@ -12,7 +12,7 @@ One binary, no required runtime dependency, built from a workspace of small crat
 |---|---|---|---|
 | `fi-core` | entries, the loop, the `Provider`, `Tools` and `Journal` traits | nothing | `serde`, `serde_json`, `tokio` (`sync`, `macros`) |
 | `fi-anthropic` | the Messages API, `fi login`, everything specific to Claude | `fi-core` | `anthropic` |
-| `fi-store` | sessions and entries in SQLite | `fi-core` | `rusqlite` |
+| `fi-store` | sessions and entries, in SQLite or JSONL | `fi-core` | `rusqlite` |
 | `fi-nu` | the embedded Nushell engine: run, cancel, NUON | nothing | `nu-*` |
 | `fi-tools` | `read`, `edit`, `write`, the output limit | nothing | none |
 | `fi-compaction` | the compacted view, one module per algorithm | nothing | none |
@@ -123,6 +123,9 @@ method = "vcc"               # or "provider"
 limit = 200000               # tokens
 idle_limit = 100000          # tokens, once the cache has expired
 
+[store]
+format = "sqlite"            # or "jsonl", for new sessions
+
 [nu]
 rtk = true                   # filter command output, when rtk is installed
 
@@ -141,14 +144,14 @@ An unknown key is an error that names it, so a typo cannot pass silently. MCP se
 |---|---|
 | `~/.config/fi/` | `config.toml`, `mcp.toml` |
 | `~/.local/share/fi/` | `fi.db`, `auth.json`, MCP tokens |
-| `~/.local/share/fi/sessions/<id>/` | `lock`, and one file per tool call with its full output |
+| `~/.local/share/fi/sessions/<id>/` | `lock`, one file per tool call with its full output, and `session.jsonl` in that format |
 | `~/.local/state/fi/log/` | logs |
 
 The `XDG_*` variables move them. fi creates its data and state directories with mode 0700, because the database and the saved outputs hold whatever the commands printed. It warns when other users can read an `mcp.toml` that has an `env` table.
 
 **One process per session.** A prompt holds an exclusive lock on `lock` (`std::fs::File::try_lock`) from before it reads the context until its last append. A second process fails at once with `session 42 is in use`. The system releases the lock when a process dies, so `kill -9` leaves nothing to clean up.
 
-**Deletion.** `fi rm <id>` takes the lock, deletes the session's rows in one transaction, then its directory. Nothing else deletes outputs, since stored entries name those files.
+**Deletion.** `fi rm <id>` takes the lock, deletes the session from the store, then its directory. Nothing else deletes outputs, since stored entries name those files.
 
 **API keys stay out of commands.** `fi` removes `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` from the environment it gives to Nushell, MCP servers and extensions. This prevents accidents, such as a command that prints its environment. It does not stop a hostile command, which runs as the user and can read `auth.json`.
 
@@ -170,7 +173,7 @@ Everything goes to one JSON Lines file per day, `~/.local/state/fi/log/`, kept f
 
 After each prompt, `fi` writes the metrics that changed to the same file, one line each, and resets them. A line is therefore the change since the previous one, and they can be summed across processes.
 
-**Never logged, at any level:** prompts, responses, tool input and output, headers, credentials. A line carries the entry number instead, and the text is in SQLite.
+**Never logged, at any level:** prompts, responses, tool input and output, headers, credentials. A line carries the entry number instead, and the text is in the session.
 
 `FI_LOG` overrides the level for one run, in `tracing`'s filter syntax. Other crates log from `warn`.
 
@@ -260,6 +263,27 @@ pub struct Origin { pub provider: ProviderId, pub model: String }
 Later steps add three kinds: `Tools` (tools added or removed during a session), `System` (an instruction added during a session) and `Custom` (extension data the model never sees). Entries are stored under the name of their kind, so adding one needs no migration.
 
 `native` is the provider's own JSON, verbatim. `parts` is the same turn in neutral form, without reasoning. The provider produces both from one response and neither changes afterwards. Storing `parts` lets `recall`, `fi-compaction` and any other provider read a turn without the crate that produced it.
+
+### Formats
+
+`fi-store` hides how sessions are stored. `Store`, `Session` and `StoreError` name no format, and no type of `rusqlite` is public. Each format is a private module, chosen by a `match` on `Format`:
+
+| `store.format` | Where | |
+|---|---|---|
+| `sqlite` (default) | `fi.db` | the schema below |
+| `jsonl` | `sessions/<id>/session.jsonl` | one line for the session, then one per entry |
+
+- **Same tests:** every test of `fi-store` runs on every format.
+- **Numbers:** creating the directory `sessions/<id>/` reserves the number, whatever the format, so two formats never share one.
+- **Existing sessions** keep their format. The setting only applies to new ones, and `fi -c` finds both.
+- **JSON everywhere:** an entry is the same JSON in each format, so `native` keeps its bytes. A format may only turn a line break between two JSON tokens into a space.
+- **Reading from outside:** `fi entries <id>` prints a session as JSON lines, whatever its format. `recall` uses it.
+
+A JSONL file is only appended to. A line holds `id`, `parent`, `created_at` and the entry under its kind; `{"head": 12}` moves the head. Each append is synced. A last line cut by a crash is dropped at the next append.
+
+NUONL would be one more module. It is not planned, see [the reasons](docs/THINKING.md#storage-formats).
+
+### SQLite
 
 ```sql
 create table session (
@@ -362,8 +386,6 @@ fi never reads or writes pi's own file. A refresh returns a new refresh token, s
 
 **Refresh:** `login.rs` implements the SDK's `Credentials` trait. `expires` is set 5 minutes early, as in pi. It locks `auth.lock` (`std::fs::File::lock`), reads `auth.json` again in case another fi has just refreshed, and only then refreshes. The lock is a separate file because the new `auth.json` is written beside the old one and renamed over it.
 
-What this choice implies: [Claude subscription](docs/THINKING.md#claude-subscription).
-
 ## Compaction
 
 Runs after `Results` or before a new `User`, when the last response's input + cache read + cache write + output passes `compaction.limit`. `compaction.method` selects how:
@@ -410,7 +432,7 @@ Limit: 160 KiB, filled from the newest entry back. The first user message is alw
 
 ### Recall
 
-`recall` is a Nushell command, not a fifth tool. It is a short script in `fi-runtime` that queries the database; `fi-nu` only runs the startup script it is given:
+`recall` is a Nushell command, not a fifth tool. It is a short script in `fi-runtime` that filters `fi entries`, so it does not depend on the storage format; `fi-nu` only runs the startup script it is given:
 
 ```nu
 recall "auth token"    # entries of this session matching a regex, with their numbers
@@ -442,12 +464,14 @@ The engine runs inside fi, on its own thread. Each call:
 
 1. Clones the engine and stack (about 1 µs) and runs on the clone. When the call returns, the clone becomes the current state, so variables, `def`, `$env` and `cd` carry over.
 2. Runs as a Nushell background job (`ThreadJob`). This gives every external its own process group and records its pid.
-3. Sends all output to one log file: `Stack::stdout_file`, `stderr_file`, `collect_value`. The file is both the live output and the full copy that the output limit points to.
+3. Sends all output to one log file: `Stack::stdout_file`, `stderr_file`, `reset_pipes`. The file is both the live output and the full copy that the output limit points to.
 4. Writes the final value to the log: tables, records and lists as [NUON](#nuon), anything else as text. Errors use `format_cli_error`, which shows the position, the exit code and a hint.
 
-**Timeout or cancel:** `kill_process_group` on each recorded pid, then `job.kill()`. If the call has not returned 2 s later, abandon its thread and continue from the state before the call. A panic is handled the same way.
+**Timeout or cancel:** interrupt the engine and `kill_process_group` each recorded pid, again every 20 ms until the call returns, because a `try` that catches the interruption would let the next statement run. If the call has not returned 2 s later, abandon its thread and continue from the state before the call. A panic is handled the same way.
 
 Settings: `is_mcp = true` (externals get no stdin and no terminal, so `sudo` and `ssh` cannot prompt), `PAGER=cat`, `GIT_PAGER=cat`, `GIT_EDITOR=false`.
+
+`exec`, `exit` and `clear` are hidden: `exec` would replace fi itself. Commands that read the terminal, such as `input`, fail at once. Jobs left by `job spawn` are killed when the engine is dropped.
 
 `print` lives in `nu-cli`, which fi does not use, so `fi-nu` defines its own that writes to the log.
 
@@ -461,7 +485,7 @@ rtk expects bash, so fi never gives it a whole script. Nushell's parser finds th
 - **Left alone:** Nushell's own commands (`ls`, `find`), pipelines, `let x = (…)`, `| complete` and code inside blocks. Their output is data for the script, and a filter would change it.
 - **Accepted:** only an answer of `rtk rewrite -- "<command>"` that is exactly `rtk` followed by the same command. Anything else, an error, or no answer within 2 s runs the original.
 
-`fi-nu` does the parsing and takes the rewriter as a function; `fi-runtime` supplies the one that calls rtk. The entry keeps the command as the model wrote it. rtk stores the full output of what it cuts and prints the `rtk recall <hash>` that reads it.
+`fi-nu` says where these commands are; `fi-runtime` asks rtk and changes the source. The entry keeps the command as the model wrote it. rtk stores the full output of what it cuts and prints the `rtk recall <hash>` that reads it.
 
 #### NUON
 
@@ -475,7 +499,7 @@ Only tool output uses NUON. Tool input stays JSON, as the API requires, and `bod
 |---|---|
 | `Error` | its message, as a string |
 | `Custom`, such as an opened SQLite database | `to_base_value()`, or its type name if that fails |
-| `Duration` | rounded, in its largest unit: `1.5sec`, not `1500000000ns` |
+| `Duration` | a string, rounded, in its largest unit: `"1.5sec"`, not `1500000000ns` |
 
 File sizes stay in exact bytes.
 
@@ -571,7 +595,7 @@ Only tools are supported, not MCP prompts, resources or sampling.
 
 ## pi sessions
 
-SQLite is the only store. JSONL is a file format at the edge, pi session version 3:
+pi's JSONL is not [fi's](#formats): it cannot hold `native`. It is only read and written at the edge, as pi session version 3:
 
 ```text
 fi import session.jsonl     new fi session with the same tree
@@ -632,10 +656,10 @@ Each step is done when its check passes. API tests use the SDK's mock client. A 
 1. **Skeleton.** Workspace with `fi-core` and its types, lints, `justfile`, `deny.toml`, CI, `AGENTS.md`. Checks: in CI, `just check` passes on Linux and `just test` on macOS; a line breaking each rule above fails it.
 2. **Loop, `fi-store`, `fi-anthropic` with an API key, `fi-runtime`.** No real tool yet. Checks: `fi-core` tests run the loop with a fake provider, fake tools and an in-memory journal, without building Nushell, SQLite or the SDK; a mock conversation with two tool calls produces the expected entries; the loop stops at `max_turns`, and a compaction does not reset the count; the data directory has mode 0700; each request of a mock conversation starts with the whole previous one; the static Linux binaries build in CI; live, `fi "…"` answers a question, and a second turn reads the cache after a change of effort.
 3. **`fi login`.** `hyper` serves the callback; it is already in the tree. Checks: a session started with an API key continues with a login, and back; on the mock client, the headers, betas, `system` blocks and tool names equal those pi sends for the same conversation, and each beta appears once; both login methods work; live, with a subscription token, `fi "…"` answers and the cache check of step 2 passes; two fi processes started with an expired token both succeed; `auth.json` has mode 0600.
-4. **`fi-nu`.** Checks: a table holding an error, a closure and a duration still prints; a cancelled `^sh -c 'sleep 60 & sleep 60'` returns at once and leaves no process; `^sh -c 'echo out; echo err >&2; exit 3'` reports `out`, `err` and 3; a variable set in one call is readable in the next; two sessions in different directories run at once and each sees its own; every example in the guide runs; `^git log` goes through rtk, while `ls`, `find foo` and `git log | lines` do not, and all of them still work without rtk on the `PATH`; with `ANTHROPIC_API_KEY` set, `$env` and `^env` do not show it; live, the second request of a prompt reports `cache_read_input_tokens > 0`.
-5. **`config.toml` and observability.** Checks: a misspelled key is reported by name; after a prompt, the log holds its spans and metrics, and a marker string placed in the prompt, a command and its output appears nowhere in it, even at `trace`.
+4. **`fi-nu`.** Checks: a table holding an error, a closure and a duration still prints; a cancelled `^sh -c 'sleep 60 & sleep 60'` returns at once and leaves no process; `^sh -c 'echo out; echo err >&2; exit 3'` reports `out`, `err` and 3; a variable set in one call is readable in the next; two sessions in different directories run at once and each sees its own; every example in the guide runs; `^git log` goes through rtk, while `ls`, `find foo` and `git log | lines` do not, and all of them still work without rtk on the `PATH`; with `ANTHROPIC_API_KEY` set, `$env` and `^env` do not show it; live, the second request of a prompt reports `cache_read_input_tokens > 0`. The static binaries use mimalloc.
+5. **`config.toml`, storage formats and observability.** Checks: the tests of `fi-store` pass on both formats; a JSONL file cut in the middle of its last line still opens; a misspelled key is reported by name; after a prompt, the log holds its spans and metrics, and a marker string placed in the prompt, a command and its output appears nowhere in it, even at `trace`.
 6. **`fi-tools` and `AGENTS.md`.** fi puts the project's `AGENTS.md` in the system prompt. Checks: the prompt is stored once and stays the same after the file changes; `read` on a PDF lets the model quote it; `edit` rejects zero, multiple and overlapping matches and leaves the file untouched; a 1 MB output is cut and its full copy is readable. From here, fi is used to build fi.
-7. **Continue, branch, delete.** Checks: `kill -9` during a tool call, then `-c`, gives a request the API accepts; a second process on a busy session fails and changes nothing; `fi -c` alone continues after `max_turns`; `fi rm` leaves no row and no file; replayed requests are byte-identical up to the new entry.
+7. **Continue, branch, delete.** Checks: `kill -9` during a tool call, then `-c`, gives a request the API accepts; a second process on a busy session fails and changes nothing; `fi -c` alone continues after `max_turns`; `fi rm` leaves nothing in the store and no file; replayed requests are byte-identical up to the new entry.
 8. **`fi-compaction` and `recall`.** Checks: `view` runs over every local pi session, stays within its limit, and its size is recorded in THINKING.md; `just gungraun` reports the cost of `view` and of building the context; live, a session compacted between tool calls finishes its task; compacting twice gives the same text as compacting once at the later point; a prompt sent after the cache has expired compacts from `idle_limit`; `recall` finds a tool output that the view dropped.
 9. **Skills.** Their names, descriptions and paths go in the system prompt; the model opens the file with `read`. Check: the model opens a skill when a task matches its description.
 
