@@ -438,7 +438,7 @@ fi never reads or writes pi's own file. A refresh returns a new refresh token, s
 
 ## Compaction
 
-Runs after `Results` or before a new `User`, when the last response's input + cache read + cache write + output passes `compaction.limit`. `compaction.method` selects how:
+Runs after `Results` or before a new `User`, when the last response's input + cache read + cache write + output passes `compaction.limit`. Each limit is at least 20,000 tokens. `compaction.method` selects how; the key exists once there is a second method:
 
 | Value | Method |
 |---|---|
@@ -461,7 +461,7 @@ pub struct Item<'a> { pub id: i64, pub kind: Kind<'a> }
 pub enum Kind<'a> {
     User(&'a str),
     Assistant(&'a str),
-    Call { name: &'a str, input: &'a str, failure: Option<&'a str> },
+    Call { name: &'a str, input: &'a str, failed: bool },
     Output(&'a str),
 }
 
@@ -475,14 +475,16 @@ Built from the original entries every time, never from an earlier view, so repea
 
 - A header: tool output and reasoning were removed, the rest is verbatim, earlier claims need checking against the files, and `recall` finds what is missing. It says when to use `recall`: before relying on a detail that the view does not show. Models rarely do it unasked.
 - Every user message and all visible assistant text, verbatim, each with its entry number (`#1253`).
-- One line per tool call: name, shortened input, and the exit code when not zero.
+- One line per tool call: name, shortened input, and whether it failed.
 - When compacting between tool calls, the latest results in full.
 
-Limit: 160 KiB, filled from the newest entry back. The first user message is always kept. Omitted entries become one line with their number range.
+Limit: 160 KiB, or `compaction.limit` taken as bytes when that is smaller, so that a low limit does not compact again at once. It is filled from the newest entry back. The first user message is always kept. Omitted entries become one line with their number range, and a text longer than a quarter of the limit loses its middle.
+
+The notes of changed files that fi adds to a user message are left out: they are out of date by then.
 
 ### Recall
 
-`recall` is a Nushell command, not a fifth tool. It is a short script in `fi-runtime` that filters `fi entries`, so it does not depend on the storage format; `fi-nu` only runs the startup script it is given:
+`recall` is a Nushell command, not a fifth tool. It is a short script in `fi-runtime` that filters `fi entries`, so it does not depend on the storage format; `fi-nu` only runs the startup script it is given. A search ignores case, covers every branch, and leaves out compactions and earlier uses of `recall`:
 
 ```nu
 recall "auth token"    # entries of this session matching a regex, with their numbers
@@ -571,7 +573,7 @@ File sizes stay in exact bytes.
 
 #### Guide for the model
 
-The description of the `nu` tool. Each line answers a frequent error in real sessions or a silent trap, see [the measurements](docs/THINKING.md#does-claude-write-nushell-well). It moves to `crates/fi-nu/src/guide.md` in step 4; the `recall` line is added in step 8.
+The description of the `nu` tool. Each line answers a frequent error in real sessions or a silent trap, see [the measurements](docs/THINKING.md#does-claude-write-nushell-well). It moves to `crates/fi-nu/src/guide.md` in step 4; `fi-runtime` adds the `recall` line, since the command is its own.
 
 ```text
 Runs a Nushell command. This is not bash. Variables, `def`, `$env` and `cd` persist
