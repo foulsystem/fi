@@ -254,6 +254,21 @@ This table is not comparable with the first: it replaces your real compactions w
 
 **Verified** on 2026-12-27 with a subscription login: `just live` passes, so the second turn reads the cache after a change of effort. Extra usage did not go up.
 
+## Retries
+
+Measured on your pi sessions: how long requests kept failing before one succeeded, without a new message from you.
+
+| Failure | Runs of errors | Recovered | Half within | 90% within |
+|---|---|---|---|---|
+| 429 | 1,576 | 1,565 | 7 s | 16 s |
+| 5xx | 42 | 17 | 11 s | 27 s |
+| Connection lost or timed out | 25 | 17 | 8 s | 69 s |
+| 429, monthly spend limit | 15 | 0 | - | - |
+
+The times include the answer that followed. Many of the runs that did not recover ended after one error, so they say little about waiting longer.
+
+8 tries with fi's delays last about 2 minutes, which covers these. The SDK's default, 2 tries within about 1.5 s, does not. A spend limit is retried for nothing, unless the API says not to; Ctrl-C stops it.
+
 ## Lines already shown
 
 Asked by you on 2026-12-28, after [pi-readcache](https://github.com/Gurpartap/pi-readcache). Simulated on your 496 pi sessions, as the share of the context that would not be sent, each byte counted once per request that carries it. The first figure cuts the context at about 200k tokens, as fi will; the second keeps it until pi compacted.
