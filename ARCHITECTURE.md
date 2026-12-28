@@ -12,7 +12,7 @@ One binary, no required runtime dependency, built from a workspace of small crat
 |---|---|---|---|
 | `fi-core` | entries, the loop, the `Provider`, `Tools` and `Journal` traits | nothing | `serde`, `serde_json`, `tokio` (`sync`, `macros`) |
 | `fi-anthropic` | the Messages API, `fi login`, everything specific to Claude | `fi-core` | `anthropic` |
-| `fi-store` | sessions and entries, in SQLite or JSONL | `fi-core` | `rusqlite` |
+| `fi-store` | sessions and entries, in SQLite or JSONL | `fi-core` | `diesel` |
 | `fi-nu` | the embedded Nushell engine: run, cancel, NUON | nothing | `nu-*` |
 | `fi-tools` | `read`, `edit`, `write`, and which lines of a file the model has seen | nothing | `similar`, `tempfile`, `base64` |
 | `fi-extension` | the [hooks](#extensions) of an extension, and fi's own extensions, one module each; the first is `rtk` | `fi-core` | `tokio` (`process`) |
@@ -47,7 +47,7 @@ Dependencies:
 
 - `anthropic`: official SDK ([source](https://github.com/anthropics/anthropic-sdk-rust)), pinned to `=0.5.0` because pre-1.0 minors can break. `default-features = false` with `rustls`, which leaves out Managed Agents.
 - `nu-cmd-lang`, `nu-command`, `nu-engine`, `nu-parser`, `nu-protocol`, `nuon`: all pinned to the same `=0.118.0`, without default features. Turn `os` on again in every crate that has it, or the build fails; add `sqlite` to `nu-command`.
-- `rusqlite` 0.43, bundled: must be the version `nu-command` uses. Cargo refuses two versions that link SQLite.
+- `diesel` 2.4 for the store, because [PostgreSQL will come](docs/THINKING.md#diesel). It shares SQLite, `libsqlite3-sys` 0.40, bundled, with the `rusqlite` of `nu-command`: Cargo refuses two versions that link SQLite, so an update of Nushell may have to wait for Diesel.
 - `tokio`, `serde`, `serde_json`, `thiserror`, `rustix` (`kill_process_group`).
 - `sha2`, `base64`, `url`, `hyper`: for the login, all already in the tree. `getrandom`: the only new one, small.
 - `rmcp`: the official MCP SDK ([source](https://github.com/modelcontextprotocol/rust-sdk)), pinned to `=3.17.0`, client features only. It shares `reqwest` with `anthropic`.
@@ -308,7 +308,7 @@ Later steps add three kinds: `Tools` (tools added or removed during a session), 
 
 ### Formats
 
-`fi-store` hides how sessions are stored. `Store`, `Session` and `StoreError` name no format, and no type of `rusqlite` is public. Each format is a private module, chosen by a `match` on `Format`:
+`fi-store` hides how sessions are stored. `Store`, `Session` and `StoreError` name no format, and no type of `diesel` is public. Each format is a private module, chosen by a `match` on `Format`:
 
 | `store.format` | Where | |
 |---|---|---|

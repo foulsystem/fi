@@ -150,7 +150,8 @@ struct NewSession<'a> {
 }
 
 /// What a stored session holds besides its entries, as read.
-#[derive(Debug)]
+#[derive(Debug, diesel::Queryable, diesel::Selectable)]
+#[diesel(table_name = crate::sqlite::schema::session)]
 struct Stored {
     uuid: String,
     cwd: String,
@@ -311,7 +312,7 @@ impl Store {
     /// # Errors
     ///
     /// When there is no such session, another process uses it, or it cannot be deleted.
-    pub fn remove(mut self, id: i64) -> Result<(), StoreError> {
+    pub fn remove(self, id: i64) -> Result<(), StoreError> {
         let (_lock, format) = self.claim(id)?;
         let directory: PathBuf = self.directory(id);
         let failed = |source: io::Error| StoreError::Remove {
@@ -572,15 +573,21 @@ mod tests {
         time::{SystemTime, UNIX_EPOCH},
     };
 
+    use diesel::{
+        Connection as _, ExpressionMethods as _, QueryDsl as _, RunQueryDsl as _, SqliteConnection,
+        connection::SimpleConnection as _, dsl::sql, sql_types::BigInt,
+    };
     use fi_core::{
         Call, CallId, Compaction, Content, Effort, Entry, Journal, Origin, Part, ProviderId,
         ToolResult, ToolSpec, Usage,
     };
-    use rusqlite::Connection;
     use serde_json::value::RawValue;
     use uuid::Uuid;
 
-    use super::{Format, Session, Store, StoreError};
+    use super::{
+        Format, Session, Store, StoreError,
+        sqlite::schema::{entry, session},
+    };
 
     /// A directory that does not exist yet, removed when dropped, and the format of its sessions.
     pub(crate) struct Scratch {
@@ -644,6 +651,12 @@ mod tests {
             self.path.join(format!("sessions/{id}/lock"))
         }
 
+        /// A connection of its own to the database.
+        fn database(&self) -> SqliteConnection {
+            let path = self.path.join("fi.db");
+            SqliteConnection::establish(path.to_str().unwrap()).unwrap()
+        }
+
         /// The file of a session stored as JSON lines.
         fn file(&self, id: i64) -> PathBuf {
             self.path.join(format!("sessions/{id}/session.jsonl"))
@@ -652,22 +665,18 @@ mod tests {
         fn written(&self, id: i64) -> Written {
             match self.format {
                 Format::Sqlite => {
-                    let database = Connection::open(self.path.join("fi.db")).unwrap();
-                    let (uuid, system, tools): (String, String, String) = database
-                        .query_row(
-                            "select uuid, system, tools from session where id = ?1",
-                            [id],
-                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                        )
+                    let mut database = self.database();
+                    let (uuid, system, tools): (String, String, String) = session::table
+                        .find(id)
+                        .select((session::uuid, session::system, session::tools))
+                        .first(&mut database)
                         .unwrap();
-                    let mut statement = database
-                        .prepare("select kind from entry where session = ?1 order by id")
+                    let kinds: Vec<String> = entry::table
+                        .filter(entry::session.eq(id))
+                        .order(entry::id)
+                        .select(entry::kind)
+                        .load(&mut database)
                         .unwrap();
-                    let kinds: Vec<String> = statement
-                        .query_map([id], |row| row.get(0))
-                        .unwrap()
-                        .map(Result::unwrap)
-                        .collect();
                     Written {
                         uuid: uuid.parse().unwrap(),
                         system,
@@ -1004,9 +1013,9 @@ mod tests {
         scratch.store().remove(id).unwrap();
 
         assert_eq!((seen(&kept), scratch.exported(kept.id())), left);
-        let database = Connection::open(scratch.path.join("fi.db")).unwrap();
-        let mut check = database.prepare("pragma foreign_key_check").unwrap();
-        assert!(!check.exists([]).unwrap());
+        let dangling = sql::<BigInt>("select count(*) from pragma_foreign_key_check")
+            .get_result::<i64>(&mut scratch.database());
+        assert_eq!(dangling, Ok(0));
         assert!(!directory.exists());
         for file in files(&scratch.path) {
             let bytes = fs::read(&file).unwrap();
@@ -1077,9 +1086,9 @@ mod tests {
             .unwrap();
         append(&mut stored, &["a"]);
         drop(stored);
-        let database = Connection::open(scratch.path.join("fi.db")).unwrap();
-        database
-            .execute("update entry set kind = 'nonsense'", [])
+        diesel::update(entry::table)
+            .set(entry::kind.eq("nonsense"))
+            .execute(&mut scratch.database())
             .unwrap();
         let mut broken = File::options().append(true).open(scratch.file(2)).unwrap();
         broken.write_all(b"garbage\n").unwrap();
@@ -1300,9 +1309,9 @@ mod tests {
         let (error, newer) = match format {
             Format::Sqlite => {
                 fs::create_dir_all(&scratch.path).unwrap();
-                Connection::open(scratch.path.join("fi.db"))
-                    .unwrap()
-                    .pragma_update(None, "user_version", 3_i64)
+                scratch
+                    .database()
+                    .batch_execute("pragma user_version = 3")
                     .unwrap();
                 (Store::open(&scratch.path).unwrap_err(), 3)
             }

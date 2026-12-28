@@ -1,9 +1,9 @@
 //! Sessions and their entries.
 
-use rusqlite::Connection;
+use diesel::{QueryResult, connection::SimpleConnection as _, sqlite::SqliteConnection};
 
-pub(super) fn upgrade(connection: &Connection) -> Result<(), rusqlite::Error> {
-    connection.execute_batch(
+pub(super) fn upgrade(connection: &mut SqliteConnection) -> QueryResult<()> {
+    connection.batch_execute(
         "
 create table session (
   id         integer primary key,

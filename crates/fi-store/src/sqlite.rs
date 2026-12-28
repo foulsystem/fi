@@ -2,27 +2,48 @@
 //! before it left. A released module never changes, so every database gets the same schema, new
 //! or old.
 
+pub(crate) mod schema;
 mod v1;
 mod v2;
 
-use std::{error::Error, io::Write, path::PathBuf, time::Duration};
+use std::{
+    cell::{RefCell, RefMut},
+    error::Error,
+    fmt,
+    io::Write,
+    path::PathBuf,
+};
 
-use rusqlite::{Connection, OptionalExtension as _, TransactionBehavior, params};
+use diesel::{
+    Connection as _, ExpressionMethods as _, OptionalExtension as _, QueryDsl as _, QueryResult,
+    QueryableByName, RunQueryDsl as _, SelectableHelper as _, SqliteConnection,
+    connection::SimpleConnection as _,
+    dsl::{exists, max, select, sql},
+    sql_query,
+    sql_types::{BigInt, Integer, Text},
+};
+// Builds SQLite into the program.
+use libsqlite3_sys as _;
 use serde_json::value::RawValue;
 use uuid::Uuid;
 
-use crate::{NewSession, StoreError, Stored, jsonl::v1 as line};
+use self::schema::{entry, session};
+use crate::{
+    NewSession, StoreError, Stored,
+    jsonl::{now, v1 as line},
+};
 
 /// The version this fi reads, kept in `user_version`.
 const VERSION: i64 = 2;
 
-/// How long to wait for another process. [`Database::clean`] holds a large database for seconds.
-const BUSY: Duration = Duration::from_secs(30);
+/// How each connection starts. The first is how many milliseconds to wait for another process:
+/// [`Database::clean`] holds a large database for seconds.
+const START: &str = "pragma busy_timeout = 30000; pragma foreign_keys = on";
 
 /// From the head of a session back to its last compaction, oldest first.
 const CONTEXT: &str = "
 with recursive path(id, parent, kind, body) as (
-  select e.id, e.parent, e.kind, e.body from session s join entry e on e.id = s.head where s.id = ?1
+  select e.id, e.parent, e.kind, e.body from session s join entry e on e.id = s.head where s.id = $1
   union all
   select e.id, e.parent, e.kind, e.body from path p join entry e on e.id = p.parent where p.kind <> 'compaction'
 ) select kind, body from path order by id
@@ -30,9 +51,7 @@ with recursive path(id, parent, kind, body) as (
 
 /// The database.
 #[derive(Debug)]
-pub(crate) struct Database {
-    connection: Connection,
-}
+pub(crate) struct Database(Connection);
 
 /// One session in the database.
 #[derive(Debug)]
@@ -41,220 +60,208 @@ pub(crate) struct Journal {
     session: i64,
 }
 
+/// Diesel changes the connection even to read, which callers need not know.
+struct Connection(RefCell<SqliteConnection>);
+
+impl Connection {
+    /// The connection, for one query or transaction.
+    fn get(&self) -> RefMut<'_, SqliteConnection> {
+        self.0.borrow_mut()
+    }
+}
+
+impl fmt::Debug for Connection {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("Connection")
+    }
+}
+
+/// An entry as [`CONTEXT`] gives it.
+#[derive(QueryableByName)]
+struct Row {
+    #[diesel(sql_type = Text)]
+    kind: String,
+    #[diesel(sql_type = Text)]
+    body: String,
+}
+
 impl Database {
     /// Opens the database at `path`, and creates or upgrades it.
     pub(crate) fn open(path: PathBuf) -> Result<Self, StoreError> {
-        let failed = |source: rusqlite::Error| StoreError::Open {
-            path: path.clone(),
-            source: source.into(),
+        let opened = || -> Result<(SqliteConnection, i64), Box<dyn Error + Send + Sync>> {
+            let mut connection =
+                SqliteConnection::establish(path.to_str().ok_or("the path is not UTF-8")?)?;
+            connection.batch_execute(START)?;
+            let version = upgrade(&mut connection)?;
+            // After the version check, so that a database of another version stays as it is.
+            if version == VERSION {
+                connection.batch_execute("pragma journal_mode = wal")?;
+            }
+            Ok((connection, version))
         };
-        let mut connection = Connection::open(&path).map_err(failed)?;
-        connection.busy_timeout(BUSY).map_err(failed)?;
-        connection
-            .pragma_update(None, "foreign_keys", true)
-            .map_err(failed)?;
-        let found = upgrade(&mut connection).map_err(failed)?;
-        if found != VERSION {
-            return Err(StoreError::Version {
+        match opened() {
+            Ok((connection, VERSION)) => Ok(Self(Connection(RefCell::new(connection)))),
+            Ok((_, found)) => Err(StoreError::Version {
                 path,
                 found,
                 reads: VERSION,
-            });
+            }),
+            Err(source) => Err(StoreError::Open { path, source }),
         }
-        // After the version check, so that a database of another version stays as it is.
-        connection
-            .execute_batch("pragma journal_mode = wal")
-            .map_err(failed)?;
-        Ok(Self { connection })
     }
 
     /// The highest number of a session of the database, or 0.
     pub(crate) fn last_session(&self) -> Result<i64, StoreError> {
-        self.connection
-            .query_row("select coalesce(max(id), 0) from session", [], |row| {
-                row.get(0)
-            })
+        session::table
+            .select(max(session::id))
+            .first(&mut *self.0.get())
+            .map(|last: Option<i64>| last.unwrap_or(0))
             .map_err(|source| StoreError::Create(source.into()))
     }
 
     /// Whether session `id` is in the database.
     pub(crate) fn has(&self, id: i64) -> Result<bool, StoreError> {
-        self.connection
-            .query_row(
-                "select exists(select 1 from session where id = ?1)",
-                [id],
-                |row| row.get(0),
-            )
+        select(exists(session::table.find(id)))
+            .get_result(&mut *self.0.get())
             .map_err(|source| StoreError::Context(source.into()))
     }
 
     /// The numbers of the sessions of the directory `cwd`.
     pub(crate) fn sessions_of(&self, cwd: &str) -> Result<Vec<i64>, StoreError> {
-        let failed = |source: rusqlite::Error| StoreError::List(source.into());
-        let mut statement = self
-            .connection
-            .prepare("select id from session where cwd = ?1")
-            .map_err(failed)?;
-        let rows = statement
-            .query_map([cwd], |row| row.get(0))
-            .map_err(failed)?;
-        rows.collect::<Result<_, _>>().map_err(failed)
+        session::table
+            .filter(session::cwd.eq(cwd))
+            .select(session::id)
+            .load(&mut *self.0.get())
+            .map_err(|source| StoreError::List(source.into()))
     }
 
     /// What session `id` is stored with.
     pub(crate) fn stored(&self, id: i64) -> Result<Stored, StoreError> {
-        self.connection
-            .query_row(
-                "select uuid, cwd, system, tools from session where id = ?1",
-                [id],
-                |row| {
-                    Ok(Stored {
-                        uuid: row.get(0)?,
-                        cwd: row.get(1)?,
-                        system: row.get(2)?,
-                        tools: row.get(3)?,
-                    })
-                },
-            )
+        session::table
+            .find(id)
+            .select(Stored::as_select())
+            .first(&mut *self.0.get())
             .map_err(|source| StoreError::Context(source.into()))
     }
 
     /// The journal of the stored session `id`.
     pub(crate) fn journal(self, id: i64) -> Journal {
         Journal {
-            connection: self.connection,
+            connection: self.0,
             session: id,
         }
     }
 
     pub(crate) fn context(&self, id: i64) -> Result<Vec<(String, String)>, StoreError> {
-        context(&self.connection, id)
+        context(&self.0, id)
     }
 
     /// Writes session `id` as the lines of a `session.jsonl`.
     pub(crate) fn export(&self, id: i64, out: &mut impl Write) -> Result<(), StoreError> {
-        let failed = |source: rusqlite::Error| StoreError::Context(source.into());
+        type Entries = Vec<(i64, Option<i64>, i64, String, String)>;
         // One transaction, so that the head is one of the entries written. It ends before the
         // writing, which a slow reader can hold up for long.
-        let transaction = self.connection.unchecked_transaction().map_err(failed)?;
-        let (uuid, cwd, created_at, system, tools, head): (
-            String,
-            String,
-            i64,
-            String,
-            String,
-            Option<i64>,
-        ) = transaction
-            .query_row(
-                "select uuid, cwd, created_at, system, tools, head from session where id = ?1",
-                [id],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                        row.get(5)?,
+        let (stored, created_at, head, entries): (Stored, i64, Option<i64>, Entries) = self
+            .0
+            .get()
+            .transaction(|connection| {
+                let (stored, created_at, head) = session::table
+                    .find(id)
+                    .select((Stored::as_select(), session::created_at, session::head))
+                    .first(connection)?;
+                let entries = entry::table
+                    .filter(entry::session.eq(id))
+                    .order(entry::id)
+                    .select((
+                        entry::id,
+                        entry::parent,
+                        entry::created_at,
+                        entry::kind,
+                        entry::body,
                     ))
-                },
-            )
-            .map_err(failed)?;
+                    .load(connection)?;
+                Ok((stored, created_at, head, entries))
+            })
+            .map_err(|source: diesel::result::Error| StoreError::Context(source.into()))?;
         let session = NewSession {
             id,
-            uuid: Uuid::parse_str(&uuid).map_err(|source| StoreError::Context(source.into()))?,
-            cwd: &cwd,
-            system: &system,
-            tools: &tools,
+            uuid: Uuid::parse_str(&stored.uuid)
+                .map_err(|source| StoreError::Context(source.into()))?,
+            cwd: &stored.cwd,
+            system: &stored.system,
+            tools: &stored.tools,
         };
         let mut lines: String = line::header(&session, seconds(created_at));
-        let mut statement = transaction
-            .prepare(
-                "select id, parent, created_at, kind, body from entry where session = ?1 order by id",
-            )
-            .map_err(failed)?;
-        let mut rows = statement.query([id]).map_err(failed)?;
-        while let Some(row) = rows.next().map_err(failed)? {
-            let kind: String = row.get(3).map_err(failed)?;
-            let body: String = row.get(4).map_err(failed)?;
+        for (id, parent, created_at, kind, body) in entries {
             let body: &RawValue = serde_json::from_str(&body).map_err(StoreError::Encode)?;
             let entry = line::Entry {
-                parent: row.get(1).map_err(failed)?,
+                parent,
                 kind: &kind,
                 body,
             };
-            let created_at = seconds(row.get(2).map_err(failed)?);
-            lines.push_str(&line::entry(
-                row.get(0).map_err(failed)?,
-                created_at,
-                &entry,
-            ));
+            lines.push_str(&line::entry(id, seconds(created_at), &entry));
         }
         lines.extend(head.map(line::head));
-        drop(rows);
-        drop(statement);
-        drop(transaction);
         out.write_all(lines.as_bytes()).map_err(StoreError::Write)
     }
 
     /// Deletes session `id` and its entries. Some of their bytes stay until [`Self::clean`].
-    pub(crate) fn remove(&mut self, id: i64) -> Result<(), StoreError> {
-        let failed = |source: rusqlite::Error| StoreError::Remove {
-            id,
-            source: source.into(),
-        };
+    pub(crate) fn remove(&self, id: i64) -> Result<(), StoreError> {
+        let mut connection = self.0.get();
         // Checking foreign keys would read all entries for each one deleted, see docs/THINKING.md.
         // The pragma does nothing inside a transaction.
-        self.connection
-            .pragma_update(None, "foreign_keys", false)
-            .map_err(failed)?;
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(failed)?;
-        transaction
-            .execute("delete from entry where session = ?1", [id])
-            .map_err(failed)?;
-        transaction
-            .execute("delete from session where id = ?1", [id])
-            .map_err(failed)?;
-        transaction.commit().map_err(failed)
+        connection
+            .batch_execute("pragma foreign_keys = off")
+            .and_then(|()| {
+                connection.immediate_transaction(|connection| {
+                    diesel::delete(entry::table.filter(entry::session.eq(id)))
+                        .execute(connection)?;
+                    diesel::delete(session::table.find(id)).execute(connection)?;
+                    Ok(())
+                })
+            })
+            .map_err(|source| StoreError::Remove {
+                id,
+                source: source.into(),
+            })
     }
 
     /// Writes the files again without what was deleted. Overwriting it instead would miss the
     /// copies that SQLite leaves in its pages when it moves entries.
     pub(crate) fn clean(&self) -> Result<(), Box<dyn Error + Send + Sync>> {
-        self.connection.execute_batch("vacuum")?;
+        let mut connection = self.0.get();
+        connection.batch_execute("vacuum")?;
         // The old pages stay in the database until the WAL is copied over them.
-        let blocked: bool =
-            self.connection
-                .query_row("pragma wal_checkpoint(truncate)", [], |row| row.get(0))?;
-        if blocked {
+        let (blocked, _, _): (i32, i32, i32) =
+            sql::<(Integer, Integer, Integer)>("pragma wal_checkpoint(truncate)")
+                .get_result(&mut *connection)?;
+        if blocked != 0_i32 {
             return Err("another process is reading the database".into());
         }
         Ok(())
     }
 
     /// Stores a new session.
-    pub(crate) fn create(self, session: &NewSession<'_>) -> Result<Journal, StoreError> {
+    pub(crate) fn create(self, new: &NewSession<'_>) -> Result<Journal, StoreError> {
         let NewSession {
             id,
             uuid,
             cwd,
             system,
             tools,
-        } = *session;
-        self.connection
-            .execute(
-                "insert into session (id, uuid, cwd, created_at, system, tools) \
-                 values (?1, ?2, ?3, unixepoch(), ?4, ?5)",
-                params![id, uuid.to_string(), cwd, system, tools],
-            )
+        } = *new;
+        diesel::insert_into(session::table)
+            .values((
+                session::id.eq(id),
+                session::uuid.eq(uuid.to_string()),
+                session::cwd.eq(cwd),
+                session::created_at.eq(time()),
+                session::system.eq(system),
+                session::tools.eq(tools),
+            ))
+            .execute(&mut *self.0.get())
             .map_err(|source| StoreError::Create(source.into()))?;
-        Ok(Journal {
-            connection: self.connection,
-            session: id,
-        })
+        Ok(self.journal(id))
     }
 }
 
@@ -265,63 +272,66 @@ impl Journal {
     }
 
     /// The kind and body of an entry of the session, on the branch of the head or not.
-    pub(crate) fn entry(&self, entry: i64) -> Result<Option<(String, String)>, StoreError> {
-        self.connection
-            .query_row(
-                "select kind, body from entry where id = ?2 and session = ?1",
-                [self.session, entry],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
+    pub(crate) fn entry(&self, id: i64) -> Result<Option<(String, String)>, StoreError> {
+        entry::table
+            .find(id)
+            .filter(entry::session.eq(self.session))
+            .select((entry::kind, entry::body))
+            .first(&mut *self.connection.get())
             .optional()
             .map_err(|source| StoreError::Context(source.into()))
     }
 
-    /// Moves the head to `entry`. False when it is not one of the session.
-    pub(crate) fn branch(&self, entry: i64) -> Result<bool, StoreError> {
-        self.connection
-            .execute(
-                "update session set head = ?2 where id = ?1 \
-                 and exists (select 1 from entry where id = ?2 and session = ?1)",
-                [self.session, entry],
-            )
+    /// Moves the head to entry `id`. False when it is not one of the session.
+    pub(crate) fn branch(&self, id: i64) -> Result<bool, StoreError> {
+        let known = entry::table
+            .find(id)
+            .filter(entry::session.eq(self.session));
+        diesel::update(session::table.find(self.session).filter(exists(known)))
+            .set(session::head.eq(id))
+            .execute(&mut *self.connection.get())
             .map(|moved| moved == 1)
             .map_err(|source| StoreError::Append(source.into()))
     }
 
     /// Adds an entry after the head, and returns its number.
-    pub(crate) fn append(&mut self, kind: &str, body: &RawValue) -> Result<i64, StoreError> {
-        let failed = |source: rusqlite::Error| StoreError::Append(source.into());
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(failed)?;
-        transaction
-            .execute(
-                "insert into entry (session, parent, created_at, kind, body) \
-                 values (?1, (select head from session where id = ?1), unixepoch(), ?2, ?3)",
-                params![self.session, kind, body.get()],
-            )
-            .map_err(failed)?;
-        let entry = transaction.last_insert_rowid();
-        transaction
-            .execute(
-                "update session set head = ?2 where id = ?1",
-                [self.session, entry],
-            )
-            .map_err(failed)?;
-        transaction.commit().map_err(failed)?;
-        Ok(entry)
+    pub(crate) fn append(&self, kind: &str, body: &RawValue) -> Result<i64, StoreError> {
+        let session = session::table.find(self.session);
+        self.connection
+            .get()
+            .immediate_transaction(|connection| {
+                let parent: Option<i64> = session.select(session::head).first(connection)?;
+                let id: i64 = diesel::insert_into(entry::table)
+                    .values((
+                        entry::session.eq(self.session),
+                        entry::parent.eq(parent),
+                        entry::created_at.eq(time()),
+                        entry::kind.eq(kind),
+                        entry::body.eq(body.get()),
+                    ))
+                    .returning(entry::id)
+                    .get_result(connection)?;
+                diesel::update(session)
+                    .set(session::head.eq(id))
+                    .execute(connection)?;
+                Ok(id)
+            })
+            .map_err(|source: diesel::result::Error| StoreError::Append(source.into()))
     }
 }
 
 /// The kind and body of each entry from the last compaction to the head of `session`, oldest first.
 fn context(connection: &Connection, session: i64) -> Result<Vec<(String, String)>, StoreError> {
-    let failed = |source: rusqlite::Error| StoreError::Context(source.into());
-    let mut statement = connection.prepare(CONTEXT).map_err(failed)?;
-    let rows = statement
-        .query_map([session], |row| Ok((row.get(0)?, row.get(1)?)))
-        .map_err(failed)?;
-    rows.collect::<Result<_, _>>().map_err(failed)
+    let rows: Vec<Row> = sql_query(CONTEXT)
+        .bind::<BigInt, _>(session)
+        .load(&mut *connection.get())
+        .map_err(|source| StoreError::Context(source.into()))?;
+    Ok(rows.into_iter().map(|row| (row.kind, row.body)).collect())
+}
+
+/// Now, as the database keeps it.
+fn time() -> i64 {
+    i64::try_from(now()).unwrap_or(i64::MAX)
 }
 
 /// A time of the database, which is never before 1970.
@@ -331,52 +341,57 @@ fn seconds(time: i64) -> u64 {
 
 /// Brings a database up to date, an empty one included. Returns the version it has then: another
 /// than [`VERSION`] if a newer fi wrote it.
-fn upgrade(connection: &mut Connection) -> Result<i64, rusqlite::Error> {
+fn upgrade(connection: &mut SqliteConnection) -> QueryResult<i64> {
     // Immediate, so that two processes do not both upgrade it.
-    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let found: i64 = transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    let mut version = found;
-    loop {
-        match version {
-            0 => v1::upgrade(&transaction)?,
-            1 => v2::upgrade(&transaction)?,
-            _ => break,
+    connection.immediate_transaction(|connection| {
+        let found: i64 = sql::<BigInt>("pragma user_version").get_result(connection)?;
+        let mut version = found;
+        loop {
+            match version {
+                0 => v1::upgrade(connection)?,
+                1 => v2::upgrade(connection)?,
+                _ => break,
+            }
+            version += 1;
         }
-        version += 1;
-    }
-    if version != found {
-        transaction.pragma_update(None, "user_version", version)?;
-        transaction.commit()?;
-    }
-    Ok(version)
+        if version != found {
+            connection.batch_execute(&format!("pragma user_version = {version}"))?;
+        }
+        Ok(version)
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{env, fs, process, time::Duration};
+    use std::{env, fs, process};
 
-    use rusqlite::Connection;
+    use diesel::{
+        Connection as _, ExpressionMethods as _, JoinOnDsl as _, NullableExpressionMethods as _,
+        QueryDsl as _, RunQueryDsl as _, SqliteConnection, connection::SimpleConnection as _,
+    };
     use uuid::Uuid;
 
-    use super::{Database, VERSION, upgrade, v1};
+    use super::{
+        Database, VERSION,
+        schema::{entry, session},
+        upgrade, v1,
+    };
 
-    fn uuids(database: &Connection) -> Vec<Uuid> {
-        let mut statement = database
-            .prepare("select uuid from session order by id")
+    fn uuids(database: &mut SqliteConnection) -> Vec<Uuid> {
+        let stored: Vec<String> = session::table
+            .order(session::id)
+            .select(session::uuid)
+            .load(database)
             .unwrap();
-        let stored = statement.query_map([], |row| row.get::<_, String>(0));
-        stored
-            .unwrap()
-            .map(|uuid| uuid.unwrap().parse().unwrap())
-            .collect()
+        stored.iter().map(|uuid| uuid.parse().unwrap()).collect()
     }
 
     #[test]
     fn version_1_gets_uuids_and_keeps_its_sessions() {
-        let mut database = Connection::open_in_memory().unwrap();
-        v1::upgrade(&database).unwrap();
+        let mut database = SqliteConnection::establish(":memory:").unwrap();
+        v1::upgrade(&mut database).unwrap();
         database
-            .execute_batch(
+            .batch_execute(
                 "insert into session values (1, '/a', 0, 's', '[]', null), (2, '/b', 0, 's', '[]', null);
                  insert into entry values (1, 1, null, 0, 'user', '[]');
                  update session set head = 1 where id = 1;
@@ -385,33 +400,32 @@ mod tests {
             .unwrap();
 
         assert_eq!(upgrade(&mut database).unwrap(), VERSION);
-        let given = uuids(&database);
+        let given = uuids(&mut database);
         assert_eq!(given.len(), 2);
         assert_ne!(given[0], given[1]);
-        let head: (String, i64) = database
-            .query_row(
-                "select s.cwd, e.id from session s join entry e on e.id = s.head",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
+        let head: (String, i64) = session::table
+            .inner_join(entry::table.on(session::head.eq(entry::id.nullable())))
+            .select((session::cwd, entry::id))
+            .first(&mut database)
             .unwrap();
         assert_eq!(head, ("/a".to_owned(), 1));
         // Only once.
         assert_eq!(upgrade(&mut database).unwrap(), VERSION);
-        assert_eq!(uuids(&database), given);
+        assert_eq!(uuids(&mut database), given);
     }
 
     #[test]
     fn a_reader_that_blocks_the_cleaning_is_reported() {
         let path = env::temp_dir().join(format!("fi-clean-{}.db", process::id()));
         let database = Database::open(path.clone()).unwrap();
-        database.connection.busy_timeout(Duration::ZERO).unwrap();
-        let reader = Connection::open(&path).unwrap();
+        let wait = "pragma busy_timeout = 0";
+        database.0.get().batch_execute(wait).unwrap();
+        let mut reader = SqliteConnection::establish(path.to_str().unwrap()).unwrap();
         reader
-            .execute_batch("begin; select count(*) from session")
+            .batch_execute("begin; select count(*) from session")
             .unwrap();
         assert!(database.clean().is_err());
-        reader.execute_batch("commit").unwrap();
+        reader.batch_execute("commit").unwrap();
         database.clean().unwrap();
         drop((reader, database));
         fs::remove_file(&path).unwrap();
