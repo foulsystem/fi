@@ -476,6 +476,56 @@ The official Rust SDK fits. A test program with `rmcp` 3.17.0 listed the 16 tool
 
 **Deferred tools.** Those 16 definitions are 25,694 bytes, sent with every session that never uses them. Anthropic's tool search loads a definition only when Claude looks for it, and keeps the cache. The alternative was to make servers Nushell commands (`mcp call docs search …`). That works with every provider, but images do not survive as text, and Claude needs an extra call to read each schema.
 
+## Plugins, considered
+
+You asked on 2026-12-28 whether almost everything could be a plugin loaded from `~/.config/fi/plugins/`, so that the core stays small and people build on it. **Not decided, and not a step of the build order.** What follows is where the discussion ended.
+
+**Separate processes rather than shared libraries.** You first thought of `.so` files with a C interface. A plugin would instead be an executable that reads and writes JSON lines:
+
+- A static musl binary cannot `dlopen`, according to musl's documentation, so the Linux binaries would have to become dynamic.
+- Loading a library needs `unsafe`, which the workspace forbids, and a crash in it ends fi.
+- Each provider written in Rust would carry its own `tokio`, TLS and HTTP client in fi's process.
+- A process can be in any language, and is cancelled by killing it. `fi-piext` already plans JSON lines.
+
+Neither needs unloading: each prompt is a new fi process, so a new file is found at the next one. Only `fi acp` and a TUI would have to restart.
+
+**Speed does not decide.** Small test programs on macOS arm64, medians, the machine also busy with other work:
+
+| | Process, Rust | Process, Python | `.dylib` |
+|---|---|---|---|
+| Start, once per prompt | 3 to 6 ms | 22 ms | 0.2 ms, but 135 ms the first time |
+| Small call | 3 to 4 µs | 5 to 6 µs | under 0.1 µs |
+| Call with 4.4 MB | 0.7 ms | 1.5 ms | 0.04 ms |
+| 10,000 streamed events | 5 ms | not measured | 0.1 ms |
+
+Writing and parsing the JSON is not included. The first token of 9 real turns took 1.1 s on average.
+
+**What could be one:**
+
+| Part | Plugin? |
+|---|---|
+| Provider | the best first one: a request in, events and a turn out. `native` is already opaque to the rest of fi |
+| Hooks | yes, the same as those of `fi-extension` |
+| Compaction | yes: entries in, text out |
+| Tools | already possible with an MCP server |
+| Nushell | possible, and the largest saving in the binary, but it is fi's main tool |
+| Store | no: locks, crash safety and deletion |
+| Loop and append-only rules | no: they are what fi is |
+
+Claude, Nushell, the file tools and the store would stay built in, so that fi works without any plugin. `fi` would get one more provider, which talks to the process.
+
+**The price** is a protocol that has to be kept. The compiler no longer checks both sides, while `Provider` and `Tools` still change. The promise would be the JSON protocol, with a version and only optional additions, and never the Rust traits.
+
+**To settle before building it:**
+
+- A provider that changes earlier messages loses the cache. fi can show the usage it reports, but not repair it.
+- fi removes its API keys from the environment of what it starts, so a plugin needs its own settings for its keys.
+- A plugin has the user's rights, so none is loaded from a project.
+- A hook runs at every tool call: it needs a time limit and a fixed order.
+- Authors need a command that replays sample conversations against their plugin.
+
+**When:** once the two traits have settled and a second provider exists to test the protocol.
+
 ## Web and PDF tools
 
 Decided by you on 2026-12-27: the web tools use a cheaper, configurable model. fi does it as cloclo does, with a side request. An earlier version of this document put Anthropic's web tools in the main request, which needs less code.
