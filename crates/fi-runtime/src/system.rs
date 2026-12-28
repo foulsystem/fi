@@ -1,5 +1,5 @@
 //! The system prompt of a new session: fi's prompt or the `SYSTEM.md` that replaces it, the
-//! instructions, the list of skills, and the working directory. From the project, only what the
+//! `APPEND_SYSTEM.md`, the instructions, the list of skills, and the working directory. From the project, only what the
 //! user trusts.
 
 use std::{
@@ -17,8 +17,14 @@ use crate::{
 /// fi's own prompt.
 const PROMPT: &str = include_str!("prompt.md");
 
-/// The `SYSTEM.md` of a directory of a project.
-pub(crate) const PROJECT_SYSTEM: &str = ".fi/SYSTEM.md";
+/// The directory of a project that has files for fi.
+pub(crate) const PROJECT_DIRECTORY: &str = ".fi";
+
+/// The name of the file that replaces fi's prompt.
+pub(crate) const SYSTEM: &str = "SYSTEM.md";
+
+/// The name of the file that is added after it.
+pub(crate) const APPEND: &str = "APPEND_SYSTEM.md";
 
 /// The names of a file of instructions, the one that wins first.
 const INSTRUCTIONS: [&str; 2] = ["AGENTS.md", "CLAUDE.md"];
@@ -87,7 +93,10 @@ pub(crate) fn prompt(
         }
         taken
     };
-    let mut parts: Vec<String> = vec![base(&trusted, user, &mut take)?.trim_end().to_owned()];
+    let base = nearest(SYSTEM, &trusted, user, &mut take)?;
+    let mut parts: Vec<String> = vec![base.as_deref().unwrap_or(PROMPT).trim_end().to_owned()];
+    let added = nearest(APPEND, &trusted, user, &mut take)?;
+    parts.extend(added.map(|text| text.trim_end().to_owned()));
     let mut files: Vec<(PathBuf, PathBuf)> = instructions(user)?.into_iter().collect();
     for directory in trusted.iter().rev() {
         if let Some((file, real)) = instructions(directory)?
@@ -140,24 +149,24 @@ pub(crate) fn project(cwd: &Path) -> Vec<&Path> {
         .collect()
 }
 
-/// The nearest `SYSTEM.md` of the project that is taken, else that of the user, else fi's prompt.
-fn base(
+/// The text of the nearest file `name` of the project that is taken, else of that of the user.
+fn nearest(
+    name: &str,
     trusted: &[&Path],
     user: &Path,
     take: &mut impl FnMut(&Path, &Path) -> bool,
-) -> Result<String, SystemError> {
+) -> Result<Option<String>, SystemError> {
     for directory in trusted {
-        let file = directory.join(PROJECT_SYSTEM);
+        let file = directory.join(PROJECT_DIRECTORY).join(name);
         // The real path is what is checked and what is read.
         if let Some(real) = real(&file)?
             && take(&file, &real)
             && let Some(text) = written(&real)?
         {
-            return Ok(text);
+            return Ok(Some(text));
         }
     }
-    let text = written(&user.join("SYSTEM.md"))?;
-    Ok(text.unwrap_or_else(|| PROMPT.to_owned()))
+    written(&user.join(name))
 }
 
 /// The `AGENTS.md` of `directory`, or its `CLAUDE.md` when it has none, and its real path.
@@ -402,11 +411,45 @@ mod tests {
     }
 
     #[test]
+    fn append_system_md_comes_after_the_prompt_that_is_used() {
+        let scratch = Scratch::new("append");
+        scratch.write("repo/.git/HEAD", "");
+        scratch.directory("repo/a");
+        // Above the root of the repository, so never looked for.
+        scratch.write(".fi/APPEND_SYSTEM.md", "above");
+        scratch.write("repo/AGENTS.md", "agents");
+        let text = |entries: &[(&str, bool)]| built(&scratch, "repo/a", entries).0;
+        let holds = |base: &str, added: &str| {
+            let base = format!("{}\n\n{added}", base.trim_end());
+            expected(&scratch, &base, &[("repo/AGENTS.md", "agents")], "repo/a")
+        };
+
+        scratch.write("user/APPEND_SYSTEM.md", " \n");
+        let none = expected(&scratch, PROMPT, &[("repo/AGENTS.md", "agents")], "repo/a");
+        assert_eq!(text(ALL), none);
+        scratch.write("user/APPEND_SYSTEM.md", "the user's\n");
+        assert_eq!(text(ALL), holds(PROMPT, "the user's"));
+
+        // Only the nearest, with whichever `SYSTEM.md`.
+        scratch.write("repo/.fi/APPEND_SYSTEM.md", "the root's");
+        assert_eq!(text(ALL), holds(PROMPT, "the root's"));
+        scratch.write("user/SYSTEM.md", "short");
+        assert_eq!(text(ALL), holds("short", "the root's"));
+        scratch.write("repo/a/.fi/APPEND_SYSTEM.md", "the nearest");
+        assert_eq!(text(ALL), holds("short", "the nearest"));
+        let entries = [("", true), ("repo/a", false)];
+        assert_eq!(text(&entries), holds("short", "the root's"));
+        let users = expected(&scratch, "short\n\nthe user's", &[], "repo/a");
+        assert_eq!(text(&[]), users);
+    }
+
+    #[test]
     fn each_file_of_a_project_needs_trust() {
         let files = [
             ("repo/AGENTS.md", "agents"),
             ("repo/CLAUDE.md", "claude"),
             ("repo/.fi/SYSTEM.md", "system"),
+            ("repo/.fi/APPEND_SYSTEM.md", "append"),
         ];
         for (file, text) in files {
             let scratch = Scratch::new("kinds");

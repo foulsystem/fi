@@ -175,7 +175,7 @@ fn plain(name: &str) -> Option<String> {
 pub struct Undecided {
     /// The real path of the root of the repository.
     pub root: PathBuf,
-    /// Its `SYSTEM.md` and instructions, relative to the root.
+    /// Its `SYSTEM.md`, `APPEND_SYSTEM.md` and instructions, relative to the root.
     pub files: Vec<PathBuf>,
     /// How many directories below the working directory have instructions of their own.
     pub nested: usize,
@@ -202,19 +202,21 @@ pub fn undecided(cwd: &Path, user_skills: &[PathBuf], trust: &Trust) -> Option<U
             .unwrap_or_else(|| real.starts_with(&root))
     };
     let mut files: Vec<PathBuf> = Vec::new();
-    // Only the nearest `SYSTEM.md` that is taken counts.
-    for directory in &project {
-        let file = directory.join(system::PROJECT_SYSTEM);
-        let Ok(real) = fs::canonicalize(&file) else {
-            continue;
-        };
-        match decided(directory) {
-            Some(true) if trust.covers(&real) => break,
-            None if would(&real) => {
-                files.push(file);
-                break;
+    // Of each, only the nearest that is taken counts.
+    for name in [system::SYSTEM, system::APPEND] {
+        for directory in &project {
+            let file = directory.join(system::PROJECT_DIRECTORY).join(name);
+            let Ok(real) = fs::canonicalize(&file) else {
+                continue;
+            };
+            match decided(directory) {
+                Some(true) if trust.covers(&real) => break,
+                None if would(&real) => {
+                    files.push(file);
+                    break;
+                }
+                Some(_) | None => {}
             }
-            Some(_) | None => {}
         }
     }
     for directory in project.iter().rev() {
@@ -483,6 +485,10 @@ mod tests {
         scratch.write("repo/a/.fi/SYSTEM.md", "nearest");
         let entries = [("repo/a", true)];
         assert_eq!(waiting(&scratch, "repo/a/b", &entries), ["AGENTS.md"]);
+        // An `APPEND_SYSTEM.md` is looked for apart from it.
+        scratch.write("repo/.fi/APPEND_SYSTEM.md", "more");
+        let rest = [".fi/APPEND_SYSTEM.md", "AGENTS.md"];
+        assert_eq!(waiting(&scratch, "repo/a/b", &entries), rest);
     }
 
     #[test]

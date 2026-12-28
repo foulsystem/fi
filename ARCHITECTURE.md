@@ -165,7 +165,7 @@ level = "info"
 
 An unknown key is an error that names it, so a typo cannot pass silently. A key exists from the step that uses it: until then it is unknown too. MCP servers have their own file, [`mcp.toml`](#mcp), and so does each extension: `extensions/<name>.toml`, where `enabled = false` turns it off.
 
-**Trust.** From a project, fi takes `AGENTS.md` or `CLAUDE.md`, skills and `.fi/SYSTEM.md`, and only if the user trusts it. From any other project it takes nothing. The user's own files need no trust.
+**Trust.** From a project, fi takes `AGENTS.md` or `CLAUDE.md`, skills, `.fi/SYSTEM.md` and `.fi/APPEND_SYSTEM.md`, and only if the user trusts it. From any other project it takes nothing. The user's own files need no trust.
 
 The decisions are in `~/.config/fi/trust.json`, in the format of pi's file, which can be copied as it is:
 
@@ -190,10 +190,11 @@ fi never reads `config.toml`, `mcp.toml`, `trust.json` or extensions from a proj
 Built once, when a session starts, then [stored](#append-only):
 
 1. The first of these that exists and is not blank: the nearest `.fi/SYSTEM.md` from the working directory up to the root of the repository, if [trusted](#configuration); `~/.config/fi/SYSTEM.md`; fi's own prompt. A `SYSTEM.md` replaces all of fi's prompt, but nothing below.
-2. The instructions: those of `~/.config/fi/`, then, if trusted, those of each directory from the root of the repository down to the working directory. In each, `AGENTS.md`, or `CLAUDE.md` when there is none.
-3. In a trusted repository, the paths of those below the working directory, without what git ignores: the 100 nearest. The model reads them before it works there.
-4. The [skills](#skills), when there are any.
-5. The working directory.
+2. `APPEND_SYSTEM.md`, looked for in the same places. Only the nearest is taken, as in pi.
+3. The instructions: those of `~/.config/fi/`, then, if trusted, those of each directory from the root of the repository down to the working directory. In each, `AGENTS.md`, or `CLAUDE.md` when there is none.
+4. In a trusted repository, the paths of those below the working directory, without what git ignores: the 100 nearest. The model reads them before it works there.
+5. The [skills](#skills), when there are any.
+6. The working directory.
 
 ### Skills
 
@@ -215,7 +216,7 @@ The places, in order:
 
 | Path | Holds |
 |---|---|
-| `~/.config/fi/` | `config.toml`, `trust.json`, `mcp.toml`, `SYSTEM.md`, `AGENTS.md`, `skills/`, and `extensions/<name>.toml` |
+| `~/.config/fi/` | `config.toml`, `trust.json`, `mcp.toml`, `SYSTEM.md`, `APPEND_SYSTEM.md`, `AGENTS.md`, `skills/`, and `extensions/<name>.toml` |
 | `~/.local/share/fi/` | `fi.db`, `auth.json`, MCP tokens |
 | `~/.local/share/fi/sessions/<id>/` | `lock`, one file per tool call with its full output, and `session.jsonl` in that format |
 | `~/.local/state/fi/log/` | logs |
