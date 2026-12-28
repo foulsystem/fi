@@ -1,0 +1,103 @@
+name: careful
+
+# The tests on a checked standard library under AddressSanitizer (`just careful`), on every pull request that changes
+# Rust. fi has no `unsafe`, but SQLite, Nushell and the TLS library under it have. The `careful` job is the status a ruleset
+# can name; with no path filter, it reports on every pull request, as a required check must. No build cache: this never
+# runs on `main`, whose caches alone a pull request restores.
+on:
+  pull_request:
+  workflow_dispatch:
+
+# A new push cancels the running check.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Whether the change can break what only Rust code can.
+  changes:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      rust: ${{ steps.changes.outputs.rust }}
+    steps:
+      - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The merge commit and its parents.
+          fetch-depth: 2
+      - id: changes
+        # Named, so that it sets `pipefail`: the default shell would pass over a failure of the script.
+        shell: bash
+        run: .github/changes-rust.sh | tee -a "$GITHUB_OUTPUT"
+
+  careful:
+    needs: changes
+    if: needs.changes.outputs.rust != 'false'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    name: careful (tests)
+    env:
+      # renovate: datasource=crate depName=cargo-careful
+      CARGO_CAREFUL_VERSION: "0.4.10"
+    steps:
+      - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            index.crates.io:443
+            release-assets.githubusercontent.com:443
+            static.crates.io:443
+            static.rust-lang.org:443
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
+        with:
+          # renovate: datasource=crate depName=just
+          just-version: "1.60.0"
+      - run: just nightly-toolchain
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+        with:
+          tool: cargo-careful@${{ env.CARGO_CAREFUL_VERSION }}
+      - run: just careful
+
+  # The one status to require. A skipped required check counts as passed, so `always()`: `changes` must succeed, and
+  # the tests too unless it found no Rust. A cancelled run fails.
+  required:
+    name: careful
+    if: always()
+    needs: [changes, careful]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      # It makes no request: every egress is blocked.
+      - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: block
+      - name: The tests passed, or were not needed
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          RUST: ${{ needs.changes.outputs.rust }}
+          CAREFUL: ${{ needs.careful.result }}
+        run: |
+          [ "$CHANGES" = success ] || { echo "::error::changes: $CHANGES"; exit 1; }
+          [ "$CAREFUL" = success ] || { [ "$RUST" = false ] && [ "$CAREFUL" = skipped ]; } || { echo "::error::careful: $CAREFUL"; exit 1; }

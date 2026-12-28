@@ -1,0 +1,21 @@
+name: alert
+
+# Keeps one issue open per workflow that fails on its schedule, or on a push to main for `ci`: a failed run opens it, or comments on it, and the next passing
+# run of the same kind closes it (foulsystem/.github's alert.yml). The run's page links its artifacts, the
+# crashing inputs of `fuzz` among them. It reads the run's metadata only and checks out nothing.
+on:
+  workflow_run: # zizmor: ignore[dangerous-triggers] runs no code and reads no artifact of the run it follows
+    workflows: [fuzz, rapx, deep, advisories, scorecard, betterleaks-github, mutants, lint-workflows, ci]
+    types: [completed]
+    # No run of a pull request's branch is followed, which spares a skipped run for each.
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  alert:
+    permissions:
+      issues: write
+    uses: foulsystem/.github/.github/workflows/alert.yml@main
+    with:
+      push: '["ci"]'
