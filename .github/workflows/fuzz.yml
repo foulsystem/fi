@@ -15,6 +15,8 @@ concurrency:
 permissions: {}
 
 env:
+  # renovate: datasource=crate depName=cargo-nextest
+  CARGO_NEXTEST_VERSION: "0.9.154"
   CARGO_TERM_COLOR: always
 
 jobs:
@@ -45,6 +47,9 @@ jobs:
       - run: just toolchains
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # A failure prints the shrunk case and its seed: add the seed to the crate's proptest-regressions/ file.
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+        with:
+          tool: cargo-nextest@${{ env.CARGO_NEXTEST_VERSION }}
       - run: just properties
 
   # The targets, one per file of fuzz/fuzz_targets/, as a JSON list for the matrix.

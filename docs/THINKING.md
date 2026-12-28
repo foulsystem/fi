@@ -703,11 +703,12 @@ Reconsider if fi's own sessions show many turns lost to syntax errors.
 | Kani, Shuttle, Miri | fi has no `unsafe`, no lock-free code and few threads |
 | `cargo vet` | about 470 crates to exempt by hand; `cargo deny` covers advisories, licences and sources |
 | `cargo-shear` | Cargo 1.100 finds most unused dependencies itself; it misses one that another dependency also uses |
-| `cargo-nextest` | see below |
 
 **Message format.** `--message-format=oneline` does not exist; Cargo's name for it is `short`. A borrow error takes 217 characters instead of 862. The lost part is the explanation, which is why the full form stays one command away.
 
-nextest accepts `--cargo-message-format short`, but documents it as an alias of `human`, and prints the long form. `cargo test -q` honours it, and reports one failure in 425 characters against 873. Come back to nextest if tests need a timeout or a process each.
+**nextest.** First left out, because it prints compile errors in their long form and a failure in 873 characters against 425 for `cargo test -q`. Taken on 2026-12-28: `cargo test` runs one binary after another, 26.5 s for fi's 298 tests against 11 s, and that was most of `just check`. `just clippy` runs before the tests and still shows compile errors on one line. fi has no doctest, which nextest does not run.
+
+**wild and Cranelift**, to build faster. [wild](https://github.com/wild-linker/wild) links for Linux and wasm only, and fi is developed on macOS. [Cranelift](https://github.com/rust-lang/rustc_codegen_cranelift) needs a nightly compiler, and passes all of fi's tests, but gains little: 5.5 s against 6.0 s to rebuild the tests after an edit of `fi-core`.
 
 **Lints.** All were run on a sample file with one violation each. Code using `serde`, `thiserror`, `#[tokio::main]` and `tokio::select!` passes them. Two limits:
 

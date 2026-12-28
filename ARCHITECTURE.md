@@ -84,22 +84,33 @@ The rules that no lint can check are in [AGENTS.md](AGENTS.md).
 The `justfile` is the only entry point, for people, agents and CI:
 
 ```just
-check: fmt-check clippy lifetimes test deny
+check: fmt-check clippy lifetimes test-branch deny
+ci: fmt-check clippy lifetimes test deny vet
 
 clippy:
     cargo clippy -q --workspace --all-targets --locked --message-format=short -- -D warnings
 
 test:
-    cargo test -q --workspace --locked --message-format=short
+    cargo nextest run --workspace --locked --cargo-quiet --status-level fail
 ```
 
-Every Cargo command that compiles uses `-q --message-format=short`. It prints one line per problem, without notes or suggestions. When a line is not enough, run the same command without the flag.
+**Tests** run under [nextest](https://nexte.st), and by default only those a change can break:
+
+| Recipe | Tests of |
+|---|---|
+| `just test-changed` | the crates with uncommitted changes |
+| `just test-branch`, so `just check` | the crates changed since the branch left `origin/main`, uncommitted changes included |
+| `just test`, so `just ci` | every crate |
+
+The first two add the crates that use the changed ones, directly or not. A change of `Cargo.toml`, `Cargo.lock`, the toolchain or the settings of Cargo and nextest counts for every crate. A folder has the name of its package, so the path of a file is enough. CI tests every crate: on `main` nothing differs from `origin/main`.
+
+Clippy uses `-q --message-format=short`. It prints one line per problem, without notes or suggestions. When a line is not enough, run the same command without the flag.
 
 CI calls the reusable workflows of `foulsystem/.github`, as foulwaf does, and follows its hardening rules: `permissions: {}` by default, actions pinned by SHA, blocked egress, no persisted credentials, a timeout on every job.
 
 | Workflow | When it is added |
 |---|---|
-| `ci.yml`: `rust-ci.yml` with `just ci` (`just check` and `cargo vet`), `just cov`, `just msrv`, plus `just test` on macOS; one `required` job | first crate |
+| `ci.yml`: `rust-ci.yml` with `just ci`, `just cov`, `just msrv`, plus `just test` on macOS; one `required` job | first crate |
 | `just musl` in `ci.yml` | first binary, in step 2 |
 | `commit-check`, `lint-workflows`, `betterleaks`, `renovate-config`, `dependency-review` | first crate |
 | `advisories.yml`: `cargo deny check advisories`, daily and when `Cargo.lock` changes | first crate |

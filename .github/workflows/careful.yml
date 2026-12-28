@@ -55,6 +55,8 @@ jobs:
     env:
       # renovate: datasource=crate depName=cargo-careful
       CARGO_CAREFUL_VERSION: "0.4.10"
+      # renovate: datasource=crate depName=cargo-nextest
+      CARGO_NEXTEST_VERSION: "0.9.154"
     steps:
       - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
@@ -76,7 +78,7 @@ jobs:
       - run: just nightly-toolchain
       - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
-          tool: cargo-careful@${{ env.CARGO_CAREFUL_VERSION }}
+          tool: cargo-careful@${{ env.CARGO_CAREFUL_VERSION }},cargo-nextest@${{ env.CARGO_NEXTEST_VERSION }}
       - run: just careful
 
   # The one status to require. A skipped required check counts as passed, so `always()`: `changes` must succeed, and
