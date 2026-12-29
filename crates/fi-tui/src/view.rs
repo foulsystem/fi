@@ -81,7 +81,7 @@ pub(crate) fn draw(app: &mut App, area: Rect, buffer: &mut Buffer, now: Instant)
 
 /// Draws `line` in the row `y`, if the window has it.
 fn put(buffer: &mut Buffer, area: Rect, y: u16, line: &Line<'_>) {
-    if y >= area.top() && y < area.bottom() && area.width > 0 {
+    if y >= area.top() && y < area.bottom() {
         buffer.set_line(area.x, y, line, area.width);
     }
 }
@@ -93,9 +93,7 @@ fn top_border(app: &App, width: usize, border: Style, now: Instant) -> Line<'sta
     };
     let frames = now.saturating_duration_since(since).as_millis() / SPIN.as_millis();
     let frame = SPINNER
-        .iter()
-        .cycle()
-        .nth(usize::try_from(frames % 10).unwrap_or(0))
+        .get(usize::try_from(frames % 10).unwrap_or(0))
         .copied()
         .unwrap_or_default();
     let label = format!(" {frame} Working... ");
@@ -158,10 +156,8 @@ fn draw_row(buffer: &mut Buffer, area: Rect, y: u16, row: &Row) {
     }
     let mut x = area.left();
     for span in row.lead.iter().chain(&row.spans) {
-        if x >= area.right() {
-            break;
-        }
-        (x, _) = buffer.set_span(x, y, span, area.right() - x);
+        // The buffer cuts what does not fit.
+        (x, _) = buffer.set_span(x, y, span, u16::MAX);
     }
 }
 
@@ -177,10 +173,8 @@ fn highlight(app: &App, buffer: &mut Buffer, y: u16, at: Position, row: &Row) {
             start
         };
         let after = if to.0 == at { (to.1 + 1).min(end) } else { end };
-        (first..after).filter_map(|column| {
-            let x = area.left().checked_add(u16::try_from(column).ok()?)?;
-            (x < area.right()).then_some(x)
-        })
+        // A column past the window has no cell.
+        (first..after).filter_map(|column| area.left().checked_add(u16::try_from(column).ok()?))
     };
     if let Some(ref search) = app.search {
         for (from, to, current) in search.on(at) {

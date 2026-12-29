@@ -292,6 +292,7 @@ mod tests {
         assert_eq!(clean(dirty), "aredbc   d\ne");
         // A sequence cut short takes no line with it.
         assert_eq!(clean("x\u{1b}]0;title\ny\u{1b}[\nz\u{1b}"), "x\ny\nz");
+        assert_eq!(clean("a\u{1b}\nb"), "a\nb");
     }
 
     /// The rows of `text` in a window of `width`, with their joints.
@@ -340,6 +341,17 @@ mod tests {
             ]
         );
         assert_eq!(wrapped("漢字", 5)[1], ("字".to_owned(), Joint::Glue));
+    }
+
+    #[test]
+    fn a_word_is_cut_only_when_no_space_comes_before_it() {
+        let texts = |text, width| {
+            let rows = wrapped(text, width);
+            rows.into_iter().map(|(row, _)| row).collect::<Vec<_>>()
+        };
+        assert_eq!(texts("one twothree", 9), ["one", "twothre", "e"]);
+        // A space at the start of the row is no place to cut.
+        assert_eq!(texts(" abcdefgh", 7), [" abcd", "efgh"]);
     }
 
     #[test]

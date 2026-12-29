@@ -59,13 +59,13 @@ fn replaced(removed: &mut Vec<String>, added: &mut Vec<String>, lines: &mut Vec<
                 if change.tag() == ChangeTag::Equal {
                     spans.push(Span::styled(text.to_owned(), style));
                 } else if change.tag() == side {
-                    // The indentation is not marked.
-                    let word = if first { text.trim_start() } else { text };
-                    let indent = text.len() - word.len();
-                    let indent = text.get(..indent).unwrap_or_default();
-                    spans.push(Span::styled(indent.to_owned(), style));
-                    let marked = style.add_modifier(Modifier::REVERSED);
-                    spans.push(Span::styled(word.to_owned(), marked));
+                    // The indentation is not marked. A piece is all spaces or none.
+                    let marked = if first && text.trim().is_empty() {
+                        style
+                    } else {
+                        style.add_modifier(Modifier::REVERSED)
+                    };
+                    spans.push(Span::styled(text.to_owned(), marked));
                     first = false;
                 }
             }
