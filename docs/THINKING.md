@@ -417,7 +417,7 @@ How pi splits the same parts (`aa64e75f30`, TypeScript under `src`):
 | `pi-ai`: types, every provider, login | 234 | 31,897 | types in `fi-core`, one crate per provider |
 | `pi-agent-core`: the loop | 6 | 2,562 | `fi-core` |
 | `pi-coding-agent`: tools, sessions, compaction, CLI, UI | 269 | 81,995 | `fi-tools`, `fi-extension`, `fi-nu`, `fi-store`, `fi-compaction`, `fi-runtime`, `fi` |
-| `pi-tui` | 47 | 21,074 | `fi-tui`, later |
+| `pi-tui` | 47 | 21,074 | `fi-tui` |
 
 What fi takes: the loop as its own small package, apart from the application.
 
@@ -622,7 +622,7 @@ Notes of 2026-12-28. Nothing here is decided, and the build order does not chang
 | Use | Splits well? | What it needs |
 |---|---|---|
 | Debug a network from metrics, traces, logs and profiles | best: each source is read apart, nothing is written | read-only children that return findings |
-| Build fi faster | in part: steps 10 to 14 are mostly one crate each, but share `apps/fi`, `Cargo.lock` and the documents | a worktree for each child, a commit as result, `just check` |
+| Build fi faster | in part: steps 11 to 15 are mostly one crate each, but share `apps/fi`, `Cargo.lock` and the documents | a worktree for each child, a commit as result, `just check` |
 | Watch a Kubernetes cluster | not needed: a schedule or an alert starts one agent | read-only rights, changes as pull requests |
 
 - **Children.** One tool starts a session. The whole tree shares its limits: depth, agents at once, tokens. A child returns findings, with their source, query and time range so that the parent can check them, or a commit in its own worktree. Read-only children come first, since there is nothing to merge.
@@ -769,13 +769,16 @@ The other jobs keep `rust-cache`: they restore their target directory in 30 to 5
 
 ## Terminal UI
 
-[ratatui](https://github.com/ratatui/ratatui) fits, once the command line is no longer enough:
+Asked by you on 2026-12-28 and 29: it should look and behave like pi, whose default is fullscreen.
 
-- `Viewport::Inline` draws only a few lines at the bottom, and `insert_before` pushes finished text into the terminal's own scrollback. Scrolling, search and copy stay the terminal's job, which is where much of a full-screen UI's code goes.
-- It adds 19 crates to the 470, because Nushell already brings part of the same tree.
-- Tool output already goes to a file, and commands have no terminal, so nothing can draw over the UI.
+- **`ratatui`, fullscreen.** The earlier design drew inline, with finished text pushed into the terminal's own scrollback. Tried with tmux, that mode needs workarounds, and text that has scrolled away can no longer be folded or expanded. Fullscreen redraws all of it, but fi has to scroll, select and copy by itself.
+- **`reedline`** would have added no package, but only gives a prompt.
+- **Cost:** 19 packages, with `ratatui-textarea` for the prompt and `pulldown-cmark` for Markdown. Highlighting of code would add 8 more, among them Oniguruma, a C library.
+- **Tree and pickers from the start:** 123 of your 496 pi sessions have more than one branch.
 
-If all you want is a prompt with history, `reedline` is already compiled in as part of `nu-command`.
+**Thinking.** The newest models hide it unless `display` is `summarized`, as pi asks. Tried live on Opus 5.6 on 2026-12-29: readable thinking came, the next request read all 5,215 tokens of the first from the cache, and so did a session started without the setting.
+
+**Left out:** going back in the tree with the files restored, since it could overwrite your own edits, and a search across all sessions. Both were your choice.
 
 ## Claude Code and its SDK
 
@@ -819,7 +822,7 @@ The SDK is the one fi uses, 0.5.0, the latest. A stream that sends nothing for 5
 | Hash-anchored edits | extra tokens on every line read; exact unique match works in pi |
 | Command gating by syntax tree | not a security boundary; a container is |
 | [cargo-hack](https://github.com/taiki-e/cargo-hack) in CI | it tests combinations of Cargo features, and no crate of fi has any. Add it with the first optional feature |
-| Snapshot of the files before each turn, to undo with the conversation | fast enough with a separate git index: 0.04 s on fi, 0.05 s on Nushell's 2,640 files (0.4 s the first time). But it misses ignored files and anything outside the repository, and restoring would overwrite what the user changed meanwhile. Come back to it with `fi-tui`, where going back is one key |
+| Snapshot of the files before each turn, to undo with the conversation | fast enough with a separate git index: 0.04 s on fi, 0.05 s on Nushell's 2,640 files (0.4 s the first time). But it misses ignored files and anything outside the repository, and restoring would overwrite what the user changed meanwhile. `fi-tui` uses such an index to show what changed, and restores nothing |
 | The same with [jj](https://github.com/jj-vcs/jj), asked on 2026-12-28 | later, with `fi-tui`, and only where the user already uses jj. Its operation log does most of the work: fi would store the operation id with an entry, and `jj op restore` brings the files and commits back. Tested with jj 0.48 on a Git repository: 0.05 s a snapshot on Nushell's repository. It was not exact: an ignored file kept the agent's change, a 2 MB file was deleted because jj does not snapshot new files above 1 MiB, what was staged was no longer staged, and Git was left on a detached HEAD. `jj git init` also changes the repository, so fi must never run it by itself |
 | `trust` as a list in `config.toml` | replaced on 2026-12-28 by `trust.json` and a question, as in pi, see [Configuration](../ARCHITECTURE.md#configuration). A list needs an edit by hand for each new project, and cannot say no to one below a trusted directory |
 | zstd and MessagePack payloads | plain JSON can be queried by hand, see [Other projects reviewed](#other-projects-reviewed) |

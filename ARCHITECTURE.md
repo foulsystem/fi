@@ -18,12 +18,14 @@ One binary, no required runtime dependency, built from a workspace of small crat
 | `fi-extension` | the [hooks](#extensions) of an extension, and fi's own extensions, one module each; the first is `rtk` | `fi-core` | `tokio` (`process`) |
 | `fi-compaction` | the compacted view, one module per algorithm | nothing | none |
 | `fi-runtime` | a working session: system prompt, built-in tools, `recall`, when to compact | all above except `fi-anthropic` | `globset`, `ignore`, `serde-saphyr` |
-| `fi` | the binary: arguments, paths, choice of provider, printing | `fi-core`, `fi-store`, `fi-extension`, `fi-runtime`, `fi-anthropic` | `clap`, `toml`, `tempfile` |
+| `fi-tui` | the [terminal UI](#terminal-ui): drawing, keys, scrolling, selection | `fi-core` | `ratatui`, `ratatui-textarea`, `pulldown-cmark` |
+| `fi` | the binary: arguments, paths, choice of provider, printing | `fi-core`, `fi-store`, `fi-extension`, `fi-runtime`, `fi-anthropic`, `fi-tui` | `clap`, `toml`, `tempfile` |
 
-Later: `fi-mcp` (MCP servers), `fi-acp` (editors, through the Agent Client Protocol), `fi-pi` (pi session files), `fi-piext` (pi extensions) and `fi-tui`.
+Later: `fi-mcp` (MCP servers), `fi-acp` (editors, through the Agent Client Protocol), `fi-pi` (pi session files) and `fi-piext` (pi extensions).
 
 ```text
-fi ─┬─ fi-anthropic ────────────┐
+fi ─┬─ fi-tui ──────────────────┐
+    ├─ fi-anthropic ────────────┤
     └─ fi-runtime ─┬─ fi-store ─┴─ fi-core
                    ├─ fi-nu
                    ├─ fi-tools
@@ -39,7 +41,7 @@ Rules:
 - Only `fi`, `fi-acp` and `fi-tui` write to stdout or stderr. Only `fi` reads arguments, environment variables and configuration, or chooses paths.
 - A session has its own working directory, passed in. No crate reads or changes the directory of the process, because `fi acp` runs several sessions at once.
 - Every crate may emit `tracing` and `metrics`. Only `fi` decides where they go.
-- `deny.toml` allows `anthropic` only under `fi-anthropic`, `nu-command` only under `fi-nu`, `rmcp` only under `fi-mcp`, and `agent-client-protocol` only under `fi-acp`.
+- `deny.toml` allows `anthropic` only under `fi-anthropic`, `nu-command` only under `fi-nu`, `rmcp` only under `fi-mcp`, `agent-client-protocol` only under `fi-acp`, and `ratatui` only under `fi-tui`.
 - A new crate needs a use on its own, or a heavy dependency to contain. Otherwise it is a module.
 - `fi-extension` takes what fi works without and a setting turns off. `fi-runtime` calls the hooks and names no extension; only `fi` knows which ones there are. Extensions written by others are for `fi-piext` and `fi-mcp`.
 
@@ -287,7 +289,7 @@ pub trait Journal {
     fn append(&mut self, entry: &Entry) -> Result<(), Self::Error>;
 }
 
-pub enum Outcome { Done, Length, Refusal, Cancelled, ContextFull, MaxTurns }
+pub enum Outcome { Done, Length, Refusal, Cancelled, ContextFull, MaxTurns, Waiting }
 ```
 
 ```text
@@ -296,12 +298,20 @@ loop:
   append Assistant(turn)
   match turn.stop:
     Tools -> run the calls in order, append Results;
+             a message waits: return Waiting;
              no turns left: return MaxTurns; context over the limit: return ContextFull
     Pause -> continue the loop
     Done | Length | Refusal -> return it
 ```
 
 `fi-runtime` appends the `User` entry and starts the loop. On `ContextFull` it appends a `Compaction` and starts the loop again, so the core knows nothing about compaction methods. The turns left carry over, so compaction does not reset `max_turns`.
+
+**Messages while it works.** The user can send a message at any time, for now or for the end:
+
+- **Now:** after the results of the current response. The loop returns `Waiting`, and `fi-runtime` starts it again with the message. A call that runs is not stopped.
+- **For the end:** once the model is done.
+
+Each message is its own `User` entry, since a compaction keeps the first text of an entry only. A context over the limit is compacted before them, and `max_turns` starts again. After a cancel, an error or any other outcome, the messages that still wait go back to the user.
 
 Every append is one transaction, made before the next side effect.
 
@@ -417,7 +427,7 @@ All of this section lives in `fi-anthropic`. No other crate knows a Claude heade
 
 - Beta Messages API through the SDK, streamed.
 - Retries are done by `fi-anthropic`, with those of the SDK turned off: the SDK does not show its waits, and does not retry a reply that broke while streaming. An error the SDK calls retryable is tried again up to 8 times, after 1 s, doubled each time up to 30 s, or after the delay the API asks for. When the API asks for more than 60 s, fi stops and says how long. Each wait is shown. Nothing of a broken reply is stored, and the next try prints its text from the start.
-- Default model `claude-opus-5-6`, adaptive thinking.
+- Default model `claude-opus-5-6`, adaptive thinking. It is asked for in readable form, `display: "summarized"`, which the newest models leave out otherwise. It goes out as events and stays in `native`; `parts` never holds it.
 - Effort: the first `Effort` entry of the context is the top-level value. A later one is a `system` message with empty `content` and `output_config.effort`, beta `mid-conversation-output-config-2026-07-01`.
 - Web: `web_search` and `web_fetch` are ordinary tools of fi. `fi-anthropic` implements them with a side request to `web.model`, which calls Anthropic's own web tool. See [Tools](#tools).
 - Tool input is streamed as it is written (`eager_input_streaming`), as pi does. The API then no longer checks that it is valid JSON; the SDK hands over broken input as `{"INVALID_JSON": "…"}`, which the tool refuses like any wrong argument.
@@ -484,7 +494,7 @@ Runs after `Results` or before a new `User`, when the last response's input + ca
 | Value | Method |
 |---|---|
 | `vcc` (default) | fi builds a view from the stored entries: no model call, any provider |
-| `provider` | the provider writes a summary; for Anthropic, beta `compact-2026-09-04`. Needs a `compact` method on `Provider`, added in step 15 |
+| `provider` | the provider writes a summary; for Anthropic, beta `compact-2026-09-04`. Needs a `compact` method on `Provider`, added in step 16 |
 
 **After a pause.** When a new prompt arrives after the cache has expired, the whole context must be written again at full price. fi then compacts from `compaction.idle_limit` instead, because the smaller view is what gets written. The lifetime counts from the start of the last request, not from its end.
 
@@ -747,7 +757,7 @@ An extension is a struct of optional functions. fi skips those that are `None`:
 - No hook can change an entry already stored, so none can break [append-only](#append-only).
 - A new hook is added when something needs it.
 
-**Tools**, from step 10 on. An extension can also provide tools: a list of definitions, each with the function that runs it, which gets the call and the cancel. The web tools, MCP servers and pi extensions are all extensions, so nothing else lists the sources.
+**Tools**, from step 11 on. An extension can also provide tools: a list of definitions, each with the function that runs it, which gets the call and the cancel. The web tools, MCP servers and pi extensions are all extensions, so nothing else lists the sources.
 
 - A tool with a new name is added after fi's own.
 - A tool named like one of fi's own replaces it, at the same place in the list. fi says so on stderr, because a replaced `edit` or `nu` changes what every session can do.
@@ -803,11 +813,29 @@ fi prints the session's number when it starts. Without a prompt, a session conti
 
 A continued session keeps its stored system prompt, tools and directory. The model comes from `config.toml`. So does the effort: if it differs from the session's, an `Effort` entry goes before the new prompt.
 
-Text goes to stdout, one line per tool call to stderr. `fi-core` reports through a channel of events, so a TUI can read the same channel later.
+Text goes to stdout, one line per tool call to stderr. `fi-core` reports through a channel of events, which the terminal UI reads too.
 
 Ctrl-C, SIGTERM and the end of the terminal cancel a prompt: the running command is killed and what was done is stored. A second one exits at once. Under `nohup`, the end of the terminal changes nothing.
 
 fi runs commands with the user's rights and does not ask. Isolation belongs to a container or VM around it.
+
+### Terminal UI
+
+`fi`, `fi -c` and `fi -s 42` without a prompt open it, when stdin and stdout are terminals. An interrupted prompt goes on at once. One provider, toolbox and session serve all its prompts, so shell variables stay.
+
+It looks and behaves like pi in fullscreen: the conversation scrolls, the prompt and the footer stay in place, with pi's keys and the colours of its dark theme. `fi-tui` only draws and reads keys. Two channels connect it to `fi`, and it knows no session, provider or file. When it ends, the conversation is printed to the normal screen.
+
+What pi does not have:
+
+- **Shared shell.** `!cmd` runs in the Nushell of the model, so each sees what the other defines. Its output goes with the next message; that of `!!cmd` does not.
+- **Folded turns.** A finished turn becomes one line, such as `14 calls, 3 files, 2 min`, and its last answer.
+- **Cache.** The footer says how long the provider's cache still holds. Changing the model says what it costs.
+- **Tables.** A result that is one table can be scrolled and sorted.
+- **Review.** All that changed since the last message, as one diff. Comments on its lines become one message. The state before comes from a git index of fi's own, in the directory of the session: the repository is never written to.
+- **Side question.** `/btw …` is answered from the context of the session, without tools, and not stored in it.
+- **Context.** `/context` shows what fills it, by file and by command, and what a compaction would drop.
+
+Going back in the tree does not change files: it could overwrite what the user did meanwhile.
 
 ## Build order
 
@@ -822,15 +850,15 @@ Each step is done when its check passes. API tests use the SDK's mock client. A 
 7. **Continue, branch, delete, then the lines already shown**, in two pull requests. Checks of the first: `kill -9` during a tool call, then `-c`, gives a request the API accepts; a second process on a busy session fails and changes nothing; `fi -c` alone continues after `max_turns`; after `cd` in one process, the first `nu` result of the next one says that the shell is new; `fi rm` leaves nothing in the store and no file; replayed requests are byte-identical up to the new entry. From here, fi is used to build fi. Checks of the second: reading a file again after a change returns only the changed lines; the state computed from the entries equals the live one, also in a continued session; a file changed between two prompts is named in the note stored with the second one; `write` on a file changed by a command is refused; with `read.skip_shown = false`, every `read` is whole.
 8. **`fi-compaction` and `recall`.** Checks: `view` runs over every local pi session, stays within its limit, and its size is recorded in THINKING.md; `just gungraun` reports the cost of `view` and of building the context; live, a session compacted between tool calls finishes its task; compacting twice gives the same text as compacting once at the later point; a prompt sent after the cache has expired compacts from `idle_limit`; `recall` finds a tool output that the view dropped.
 9. **Skills.** Their names, descriptions and paths go in the system prompt; the model opens the file with `read`. `trust.json` replaces `trust` in `config.toml`, covers all that comes from a project, and fi asks when it has no answer. Checks: pi's `trust.json` works as it is; the model opens a skill when a task matches its description.
+10. **`fi-tui`**, in six pull requests: messages while fi works and the thinking of the model; the UI; the shared shell, folded turns, cache, commands and file names; the tree and the pickers of sessions and models; review; side questions, context and tables. Checks: after the UI ends by Ctrl+D, a panic or `kill`, the terminal is as before; a session of 5,000 entries scrolls and streams at 30 frames a second; each request still starts with the whole previous one, with messages in between; live, the second prompt of a session reads the cache.
 
 **Pause here.** Use fi for real work, then run the same ten tasks with fi and with pi, on the same model and effort. Fix what counts as a success before the first run, alternate fi and pi on the same day, and check that the instructions were followed, not only that the task succeeded. Compare success, cost, time and the rate of Nushell errors, and record them in THINKING.md. So few tasks only show large differences. If fi makes more Nushell errors than pi, extend the guide. Run fi again with effort `high`, with `compaction.limit = 100000` and with `read.skip_shown = false`, and compare the cost of a completed task, not of a request. Then decide which of the next steps are still wanted.
 
-10. **Web tools.** Checks: live, a question that needs a search is answered with its source; a long page is cut and its full copy is readable; the side request's tokens appear under `purpose = "web"`; both work with `web.model` set to Haiku 5.5 and to Sonnet 5.6.
-11. **`fi-mcp`.** Checks: the official `server-everything` lists its tools and `echo` answers; a remote server works after an OAuth login; live, Claude finds and calls a deferred tool, and the next request reads the cache; on the mock client, a turn that ends with `Pause` continues; a session resumes after a server has added and lost a tool; a server that never answers does not block the start.
-12. **`fi-acp`.** Checks: in Zed, a prompt streams text and tool calls, cancel stops a running command, and a session started on the command line loads; two sessions run at once and cancelling one leaves the other running; every line on stdout is valid JSON-RPC, even when a command prints.
-13. **`fi-pi`.** Checks: a real pi session imports and continues; an exported one opens in pi 1.12.
-14. **`fi-piext`.** One row of its table at a time, starting with tools, then events, commands and dialogs. Checks: `git-clone` from pi-ext clones a repository, and cancelling it leaves no process; an extension that blocks a `tool_call` stops the command; the most downloaded extensions are run in a container, and the result of each is recorded in THINKING.md; without an installed extension, Bun is not started.
-15. **`compaction.method = "provider"`.** Check: the same live test as step 8. Drop this step if the view turns out to be enough.
-16. **`fi-tui`.** `ratatui` with `Viewport::Inline`: finished text goes to the terminal's own scrollback through `insert_before`, and only the prompt and the running tool are redrawn. Check: scrolling, selecting and copying old output work as in a plain terminal.
+11. **Web tools.** Checks: live, a question that needs a search is answered with its source; a long page is cut and its full copy is readable; the side request's tokens appear under `purpose = "web"`; both work with `web.model` set to Haiku 5.5 and to Sonnet 5.6.
+12. **`fi-mcp`.** Checks: the official `server-everything` lists its tools and `echo` answers; a remote server works after an OAuth login; live, Claude finds and calls a deferred tool, and the next request reads the cache; on the mock client, a turn that ends with `Pause` continues; a session resumes after a server has added and lost a tool; a server that never answers does not block the start.
+13. **`fi-acp`.** Checks: in Zed, a prompt streams text and tool calls, cancel stops a running command, and a session started on the command line loads; two sessions run at once and cancelling one leaves the other running; every line on stdout is valid JSON-RPC, even when a command prints.
+14. **`fi-pi`.** Checks: a real pi session imports and continues; an exported one opens in pi 1.12.
+15. **`fi-piext`.** One row of its table at a time, starting with tools, then events, commands and dialogs. Checks: `git-clone` from pi-ext clones a repository, and cancelling it leaves no process; an extension that blocks a `tool_call` stops the command; the most downloaded extensions are run in a container, and the result of each is recorded in THINKING.md; without an installed extension, Bun is not started.
+16. **`compaction.method = "provider"`.** Check: the same live test as step 8. Drop this step if the view turns out to be enough.
 
 A second provider comes when one is wanted. It is a new crate beside `fi-anthropic`. Try one built on `genai` or `rig-core` before writing a wire format by hand.
