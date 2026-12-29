@@ -4,7 +4,7 @@
 
 //! Markdown as rows of the conversation.
 
-use std::{iter, mem, ops::Range};
+use std::{mem, ops::Range};
 
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use ratatui::{
@@ -13,13 +13,13 @@ use ratatui::{
 };
 
 use crate::{
-    text::{Frame, Joint, Line, Row, clean},
+    text::{Frame, Joint, Line, Row, clean, clean_but_tabs},
     theme,
 };
 
 /// Adds the rows of `source` to `rows`, its plain text in `style`.
 pub(crate) fn render(source: &str, style: Style, frame: Frame, rows: &mut Vec<Row>) {
-    let source = clean(source);
+    let source = clean_but_tabs(source);
     let start = rows.len();
     let mut writer = Writer {
         frame,
@@ -29,10 +29,8 @@ pub(crate) fn render(source: &str, style: Style, frame: Frame, rows: &mut Vec<Ro
         styles: Vec::new(),
         spans: Vec::new(),
         fresh: false,
-        quotes: 0,
+        containers: Vec::new(),
         lists: Vec::new(),
-        items: Vec::new(),
-        marker: None,
         code: None,
         links: Vec::new(),
         table: None,
@@ -54,6 +52,17 @@ struct Table {
     rows: Vec<Vec<Vec<Span<'static>>>>,
 }
 
+/// What holds blocks, and leads each of their rows.
+enum Container {
+    Quote,
+    Item {
+        /// The width of its marker.
+        width: usize,
+        /// The marker, until a row shows it.
+        marker: Option<String>,
+    },
+}
+
 /// What is open while the events are read.
 struct Writer<'a> {
     frame: Frame,
@@ -66,13 +75,10 @@ struct Writer<'a> {
     spans: Vec<Span<'static>>,
     /// The next block follows what opened it without an empty line.
     fresh: bool,
-    quotes: usize,
+    /// The open quotes and items, the outer ones first.
+    containers: Vec<Container>,
     /// The next number of each open list, `None` for bullets.
     lists: Vec<Option<u64>>,
-    /// The width of the marker of each open item.
-    items: Vec<usize>,
-    /// The marker that leads the next line.
-    marker: Option<String>,
     /// The text of the open code block.
     code: Option<String>,
     /// The address of each open link and where its text starts.
@@ -90,55 +96,88 @@ impl Writer<'_> {
         self.styles.push(style);
     }
 
-    /// The borders of the open quotes.
-    fn borders(&self) -> Vec<Span<'static>> {
-        let style = Style::new().fg(theme::MD_QUOTE_BORDER);
-        iter::repeat_n(Span::styled("│ ", style), self.quotes).collect()
+    /// What leads the next row: the borders of the quotes, and the markers no row has shown yet or
+    /// the space below them.
+    fn lead(&mut self) -> Vec<Span<'static>> {
+        self.containers
+            .iter_mut()
+            .map(|container| match *container {
+                Container::Quote => Span::styled("│ ", Style::new().fg(theme::MD_QUOTE_BORDER)),
+                Container::Item {
+                    width,
+                    ref mut marker,
+                } => match marker.take() {
+                    Some(marker) => Span::styled(marker, Style::new().fg(theme::MD_LIST_BULLET)),
+                    None => Span::raw(" ".repeat(width)),
+                },
+            })
+            .collect()
+    }
+
+    /// The width of what leads a row.
+    fn margin(&self) -> usize {
+        self.containers
+            .iter()
+            .map(|container| match *container {
+                Container::Quote => 2,
+                Container::Item { width, .. } => width,
+            })
+            .sum()
     }
 
     /// Ends the line that is being read.
     fn flush(&mut self) {
-        if self.spans.is_empty() && self.marker.is_none() {
-            return;
+        if !self.spans.is_empty() {
+            self.line();
         }
-        let indent: usize = self.items.iter().sum();
-        let first = self.borders();
-        let mut rest = first.clone();
-        rest.push(Span::raw(" ".repeat(indent)));
-        let mut spans = Vec::new();
-        match self.marker.take() {
-            Some(marker) => {
-                let before = indent.saturating_sub(marker.chars().count());
-                spans.push(Span::raw(" ".repeat(before)));
-                let style = Style::new().fg(theme::MD_LIST_BULLET);
-                spans.push(Span::styled(marker, style));
-            }
-            None => spans.push(Span::raw(" ".repeat(indent))),
-        }
+    }
+
+    /// Adds the line that is being read, even if it is empty.
+    fn line(&mut self) {
+        let mut first = self.lead();
+        let rest = self.lead();
+        // The markers and the indentation are copied with the text, the borders are not.
+        let quoted = self
+            .containers
+            .iter()
+            .rposition(|container| matches!(*container, Container::Quote))
+            .map_or(0, |last| last + 1);
+        let mut spans = first.split_off(quoted);
         spans.append(&mut self.spans);
         self.frame
             .wrap(&Line { first, rest, spans }, &mut *self.rows);
     }
 
-    /// Separates a block from the one above it.
-    fn block(&mut self) {
+    /// Starts a block. An empty line separates it from the one above, but in an item only if it is
+    /// a paragraph: the parser gives those of loose lists alone.
+    fn block(&mut self, paragraph: bool) {
+        self.flush();
         let fresh = mem::take(&mut self.fresh);
-        if !fresh && self.items.is_empty() && self.rows.len() > self.start {
+        let in_item = matches!(self.containers.last(), Some(&Container::Item { .. }));
+        if !fresh && (paragraph || !in_item) && self.rows.len() > self.start {
             let mut row = Row::blank(self.frame.bg);
-            row.lead = iter::once(Span::raw(" ")).chain(self.borders()).collect();
+            row.lead.push(Span::raw(" "));
+            // Without the item that starts here, whose marker is still to be shown.
+            let style = Style::new().fg(theme::MD_QUOTE_BORDER);
+            row.lead
+                .extend(self.containers.iter().map(|container| match *container {
+                    Container::Quote => Span::styled("│ ", style),
+                    Container::Item { width, .. } => Span::raw(" ".repeat(width)),
+                }));
             self.rows.push(row);
         }
     }
 
     /// A line that is not wrapped at the indentation of the text, as in a code block.
     fn whole_line(&mut self, text: String, style: Style, lead: &str) {
-        let mut first = self.borders();
-        let indent: usize = self.items.iter().sum();
-        first.push(Span::raw(format!("{}{lead}", " ".repeat(indent))));
+        let mut first = self.lead();
+        let mut rest = self.lead();
+        first.push(Span::raw(lead.to_owned()));
+        rest.push(Span::raw(lead.to_owned()));
         self.frame.wrap(
             &Line {
-                rest: first.clone(),
                 first,
+                rest,
                 spans: vec![Span::styled(text, style)],
             },
             &mut *self.rows,
@@ -177,8 +216,8 @@ impl Writer<'_> {
             }
             Event::SoftBreak | Event::HardBreak => self.flush(),
             Event::Rule => {
-                self.block();
-                let width = self.frame.inner().saturating_sub(self.quotes * 2);
+                self.block(false);
+                let width = self.frame.inner().saturating_sub(self.margin());
                 let style = Style::new().fg(theme::MD_HR);
                 self.whole_line("─".repeat(width), style, "");
             }
@@ -190,9 +229,10 @@ impl Writer<'_> {
 
     fn open(&mut self, tag: Tag<'_>, range: Range<usize>) {
         match tag {
-            Tag::Paragraph | Tag::HtmlBlock => self.block(),
+            Tag::Paragraph => self.block(true),
+            Tag::HtmlBlock => self.block(false),
             Tag::Heading { level, .. } => {
-                self.block();
+                self.block(false);
                 let mut style = Style::new()
                     .fg(theme::MD_HEADING)
                     .add_modifier(Modifier::BOLD);
@@ -210,9 +250,8 @@ impl Writer<'_> {
                 self.text(marks);
             }
             Tag::BlockQuote(_) => {
-                self.flush();
-                self.block();
-                self.quotes += 1;
+                self.block(false);
+                self.containers.push(Container::Quote);
                 self.fresh = true;
                 self.push_style(
                     Style::new()
@@ -221,8 +260,7 @@ impl Writer<'_> {
                 );
             }
             Tag::CodeBlock(kind) => {
-                self.flush();
-                self.block();
+                self.block(false);
                 let language = match kind {
                     CodeBlockKind::Fenced(language) => language.into_string(),
                     CodeBlockKind::Indented => String::new(),
@@ -232,14 +270,11 @@ impl Writer<'_> {
                 self.code = Some(String::new());
             }
             Tag::List(number) => {
-                self.flush();
-                if self.lists.is_empty() {
-                    self.block();
-                }
+                self.block(false);
+                self.fresh = true;
                 self.lists.push(number);
             }
             Tag::Item => {
-                self.flush();
                 let marker = match self.lists.last_mut() {
                     Some(&mut Some(ref mut number)) => {
                         let marker = format!("{number}. ");
@@ -248,12 +283,13 @@ impl Writer<'_> {
                     }
                     Some(&mut None) | None => "- ".to_owned(),
                 };
-                self.items.push(marker.chars().count());
-                self.marker = Some(marker);
+                self.containers.push(Container::Item {
+                    width: marker.len(),
+                    marker: Some(marker),
+                });
             }
             Tag::Table(_) => {
-                self.flush();
-                self.block();
+                self.block(false);
                 self.table = Some(Table {
                     source: range,
                     rows: Vec::new(),
@@ -298,7 +334,7 @@ impl Writer<'_> {
             }
             TagEnd::BlockQuote(_) => {
                 self.flush();
-                self.quotes = self.quotes.saturating_sub(1);
+                self.containers.pop();
                 self.fresh = false;
                 self.styles.pop();
             }
@@ -313,10 +349,21 @@ impl Writer<'_> {
             }
             TagEnd::List(_) => {
                 self.lists.pop();
+                self.fresh = false;
             }
             TagEnd::Item => {
                 self.flush();
-                self.items.pop();
+                let last = self.containers.last();
+                if matches!(
+                    last,
+                    Some(&Container::Item {
+                        marker: Some(_),
+                        ..
+                    })
+                ) {
+                    self.line();
+                }
+                self.containers.pop();
             }
             TagEnd::Table => {
                 if let Some(table) = self.table.take() {
@@ -324,7 +371,11 @@ impl Writer<'_> {
                 }
             }
             TagEnd::TableCell => {
-                let cell = mem::take(&mut self.spans);
+                let mut cell = mem::take(&mut self.spans);
+                // Now, since the columns are as wide as what is shown.
+                for span in &mut cell {
+                    span.content = clean(&span.content).into();
+                }
                 if let Some(row) = self.table.as_mut().and_then(|table| table.rows.last_mut()) {
                     row.push(cell);
                 }
@@ -340,7 +391,9 @@ impl Writer<'_> {
                         .collect();
                     if shown != url && !url.is_empty() {
                         let style = Style::new().fg(theme::MD_LINK_URL);
-                        self.spans.push(Span::styled(format!(" ({url})"), style));
+                        let space = if shown.is_empty() { "" } else { " " };
+                        self.spans
+                            .push(Span::styled(format!("{space}({url})"), style));
                     }
                 }
             }
@@ -362,8 +415,7 @@ impl Writer<'_> {
     /// Draws `table` with borders, or as it is written if the window is too narrow for them.
     fn table(&mut self, table: &Table, source: &str) {
         let columns = table.rows.iter().map(Vec::len).max().unwrap_or(0);
-        let indent: usize = self.items.iter().sum();
-        let around = self.quotes * 2 + indent + columns * 3 + 1;
+        let around = self.margin() + columns * 3 + 1;
         let room = self.frame.inner().saturating_sub(around);
         if columns == 0 || room < columns * 2 {
             let written = source.get(table.source.clone()).unwrap_or_default();
@@ -440,10 +492,8 @@ impl Writer<'_> {
                 spans.push(Span::raw(" ".repeat(width.saturating_sub(used))));
             }
             spans.push(Span::styled(" │", self.style()));
-            let mut lead = self.borders();
-            let indent: usize = self.items.iter().sum();
+            let mut lead = self.lead();
             lead.insert(0, Span::raw(" "));
-            lead.push(Span::raw(" ".repeat(indent)));
             self.rows.push(Row {
                 lead,
                 spans,

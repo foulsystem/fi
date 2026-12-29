@@ -145,3 +145,89 @@ fn a_table_too_wide_for_its_borders_is_shown_as_written() {
         [" | a | b | c |", " |---|---|---|", " | 1 | 2 | 3 |"]
     );
 }
+
+/// The same, without the padding on the left.
+fn unpadded(source: &str, width: usize) -> Vec<String> {
+    shown(source, width)
+        .iter()
+        .map(|row| row.strip_prefix(' ').unwrap_or(row).to_owned())
+        .collect()
+}
+
+#[test]
+fn a_block_in_an_item_starts_its_own_row() {
+    for (source, rows) in [
+        ("- foo\n  # bar", &["- foo", "  bar"][..]),
+        ("- foo\n  <div>", &["- foo", "  <div>"]),
+        ("- foo\n  ***\n  bar", &["- foo", "  ────────", "  bar"]),
+        ("- - foo", &["- - foo"]),
+        ("- ```\n  a\n  ```", &["- ```", "    a", "  ```"]),
+        ("- foo\n-\n- bar", &["- foo", "-", "- bar"]),
+    ] {
+        assert_eq!(unpadded(source, 12), rows, "{source:?}");
+    }
+}
+
+#[test]
+fn quotes_and_items_lead_a_row_in_their_order() {
+    for (source, rows) in [
+        ("- a\n  > b", &["- a", "  │ b"][..]),
+        ("> - a\n> - b", &["│ - a", "│ - b"]),
+        ("1. > a\n   > b", &["1. │ a", "   │ b"]),
+        ("> 1. > a", &["│ 1. │ a"]),
+    ] {
+        assert_eq!(unpadded(source, 20), rows, "{source:?}");
+    }
+}
+
+#[test]
+fn only_a_loose_list_has_empty_lines() {
+    for (source, rows) in [
+        ("- a\n- b\n  - c\n- d", &["- a", "- b", "  - c", "- d"][..]),
+        ("- a\n\n- b", &["- a", "", "- b"]),
+        ("- a\n\n  b", &["- a", "", "  b"]),
+        ("> - a\n>\n> - b", &["│ - a", "│", "│ - b"]),
+        ("- a\n\nb", &["- a", "", "b"]),
+    ] {
+        assert_eq!(unpadded(source, 20), rows, "{source:?}");
+    }
+}
+
+#[test]
+fn a_tab_indents_as_the_specification_says() {
+    for (source, rows) in [
+        ("- a\n\n\tb", &["- a", "", "  b"][..]),
+        (" - a\n   - b\n\t - c", &["- a", "  - b", "    - c"]),
+        ("\ta", &["```", "  a", "```"]),
+        ("a\tb", &["a   b"]),
+    ] {
+        assert_eq!(unpadded(source, 20), rows, "{source:?}");
+    }
+}
+
+#[test]
+fn a_link_without_text_shows_its_address() {
+    assert_eq!(unpadded("![](u) and [a](v)", 40), ["(u) and a (v)"]);
+}
+
+#[test]
+fn a_tab_in_a_table_keeps_the_columns_aligned() {
+    let rows = unpadded("| a\tb |\n|---|\n| c |", 20);
+    assert_eq!(rows.get(1).map(String::as_str), Some("│ a   b │"));
+    assert_eq!(rows.get(3).map(String::as_str), Some("│ c     │"));
+}
+
+#[test]
+fn a_copy_has_the_markers_but_not_the_borders() {
+    for (source, copied) in [
+        ("- a\n  - b", &["- a", "  - b"][..]),
+        ("> - a", &["- a"]),
+        ("- a\n  > b", &["- a", "b"]),
+    ] {
+        let texts: Vec<String> = rows(source, 20)
+            .iter()
+            .map(|row| row.spans.iter().map(|span| &*span.content).collect())
+            .collect();
+        assert_eq!(texts, copied, "{source:?}");
+    }
+}
