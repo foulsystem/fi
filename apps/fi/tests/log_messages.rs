@@ -16,7 +16,7 @@ use fi_core::{
     Usage,
 };
 use fi_extension::Extensions;
-use fi_runtime::{Extended, Limits, NewSession, Queue, Toolbox, Trust, User, When};
+use fi_runtime::{Extended, Limits, NewSession, Queue, Toolbox, Trust, User, When, Workspace};
 use fi_store::Store;
 use serde_json::{json, value::RawValue};
 use tokio::sync::{mpsc, watch};
@@ -88,8 +88,10 @@ async fn the_log_holds_no_thinking_and_no_message_that_waited() {
     let specs = fi_runtime::specs().unwrap();
     let store = Store::open(&scratch.join("data")).unwrap();
     let user = scratch.join("config");
+    let path = [("PATH".to_owned(), "/usr/bin:/bin".to_owned())];
+    let workspace = Workspace::new(&cwd, path);
     let new = NewSession {
-        cwd: &cwd,
+        workspace: &workspace,
         user: &user,
         skills: &[],
         trust: &Trust::default(),
@@ -98,9 +100,8 @@ async fn the_log_holds_no_thinking_and_no_message_that_waited() {
     };
     let extensions = Arc::new(Extensions::default());
     let (mut session, _) = fi_runtime::start(store, new, &extensions).await.unwrap();
-    let path = [("PATH".to_owned(), "/usr/bin:/bin".to_owned())];
-    let shared = Arc::clone(&extensions);
-    let tools = Toolbox::new(&session, Path::new("fi"), &cwd, path, shared, false, true).unwrap();
+    let (fi, shared) = (Path::new("fi"), Arc::clone(&extensions));
+    let tools = Toolbox::new(&session, fi, workspace, shared, false, true).unwrap();
     let (events, mut shown) = mpsc::unbounded_channel();
     let (_cancel, cancelled) = watch::channel(false);
     let limits = Limits {

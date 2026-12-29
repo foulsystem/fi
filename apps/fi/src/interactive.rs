@@ -346,9 +346,10 @@ impl App<'_> {
         };
         let store = Store::open(&self.place.data)?;
         let effort = self.link.footer.effort;
-        let (session, left) = self.place.start(store, trust, effort).await?;
+        let workspace = self.place.workspace();
+        let (session, left) = self.place.start(store, &workspace, trust, effort).await?;
         said.extend(left.into_iter().map(crate::left_out));
-        let toolbox = self.place.toolbox(&session, false)?;
+        let toolbox = self.place.toolbox(&session, workspace, false)?;
         Ok((session, toolbox, said))
     }
 

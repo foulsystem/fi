@@ -18,10 +18,10 @@ use fi_core::{
     ToolResult, Usage,
 };
 
-use super::{Scratch, Session, append, raw, text};
+use super::{Places, Scratch, Session, append, raw, text};
 
 /// The values that `query` selects, in the column `value`.
-fn texts(scratch: &Scratch, query: &str) -> Vec<String> {
+pub(super) fn texts(scratch: &Scratch, query: &str) -> Vec<String> {
     #[derive(diesel::QueryableByName)]
     struct Row {
         #[diesel(sql_type = Text)]
@@ -74,11 +74,16 @@ fn the_title_is_the_start_of_the_first_message_of_the_user() {
 }
 
 #[test]
-fn a_first_message_that_starts_with_a_blank_line_gives_an_empty_title() {
+fn the_title_is_the_first_line_that_is_not_blank() {
     let scratch = Scratch::new("blank-title");
     let mut session = scratch.session();
-    append(&mut session, &["\nbelow", "later"]);
-    assert_eq!(title(&scratch, &session), "");
+    // Nothing but blanks and control characters.
+    append(&mut session, &["", " \n\t\n \u{1b} "]);
+    assert_eq!(title(&scratch, &session), "-");
+
+    let cut = format!("\n \n  {} b\nbelow", "a".repeat(79));
+    append(&mut session, &[&cut, "later"]);
+    assert_eq!(title(&scratch, &session), "a".repeat(79));
 }
 
 #[test]
@@ -196,7 +201,8 @@ fn the_size_of_an_entry_is_estimated_from_its_bytes() {
 fn a_session_is_in_the_project_of_its_directory() {
     let scratch = Scratch::new("project");
     let create = |cwd: &str| {
-        let session = scratch.store().create(Path::new(cwd), "system", &[]);
+        let store = scratch.store();
+        let session = store.create(Path::new(cwd), "system", &[], &Places::default());
         drop(session.unwrap());
     };
     create("/work/app");

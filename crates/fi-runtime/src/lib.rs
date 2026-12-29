@@ -6,6 +6,7 @@
 
 mod compact;
 mod extended;
+mod git;
 mod input;
 mod messages;
 mod output;
@@ -31,6 +32,7 @@ use tracing::{Instrument as _, field, info_span};
 pub use compact::{Limits, compact};
 pub use extended::Extended;
 pub use fi_nu::NuError;
+pub use git::Workspace;
 pub use messages::{Queue, User, When};
 pub use skills::SkillError;
 pub use system::{LeftOut, SystemError};
@@ -51,8 +53,8 @@ pub enum StartError {
 /// What a new session is made of.
 #[derive(Debug, Clone, Copy)]
 pub struct NewSession<'a> {
-    /// Its working directory, absolute.
-    pub cwd: &'a Path,
+    /// Its working directory, and the variables with which git is asked about it.
+    pub workspace: &'a Workspace,
     /// The directory of the user's own files, absolute.
     pub user: &'a Path,
     /// The user's places of skills, absolute, the one that wins first.
@@ -65,8 +67,9 @@ pub struct NewSession<'a> {
     pub effort: Effort,
 }
 
-/// Creates a session and stores its system prompt, which goes through `extensions`. Also returns
-/// what was left out of the prompt.
+/// Creates a session and stores its system prompt, which goes through `extensions`, in the project
+/// that git says its directory is of. A project with no language tag yet gets those of most of its
+/// files. Also returns what was left out of the prompt.
 ///
 /// # Errors
 ///
@@ -77,10 +80,15 @@ pub async fn start(
     extensions: &Extensions,
 ) -> Result<(Session, Vec<LeftOut>), StartError> {
     // Before the session, so that a file that cannot be read leaves none.
-    let (system, left) = system::prompt(new.cwd, new.user, new.skills, new.trust)?;
+    let cwd = new.workspace.directory();
+    let (system, left) = system::prompt(cwd, new.user, new.skills, new.trust)?;
     let system = extensions.system(system).await;
-    let mut session = store.create(new.cwd, &system, new.specs)?;
+    let places = new.workspace.places().await;
+    let mut session = store.create(cwd, &system, new.specs, &places)?;
     session.append(&Entry::Effort(new.effort))?;
+    if !session.has_language()? {
+        session.add_languages(&new.workspace.languages().await)?;
+    }
     Ok((session, left))
 }
 
@@ -181,6 +189,8 @@ pub async fn prompt<P: Provider>(
 ) -> Result<Outcome, LoopError<P::Error, StoreError>> {
     let span = info_span!("prompt", session = session.id(), outcome = field::Empty);
     let answer = async {
+        // Before the message and what is stored ahead of it.
+        tools.tools.look().await;
         // Before the message, which is then no part of the view.
         compact::when_passed(session, tools.tools, limits, user.events)
             .map_err(LoopError::Journal)?;
@@ -263,13 +273,13 @@ mod tests {
         Provider, ProviderId, Request, Stop, ToolResult, Turn, Usage,
     };
     use fi_extension::{Extension, Extensions, hook};
-    use fi_store::{Session, Store, StoreError};
+    use fi_store::{Places, Session, Store, StoreError};
     use serde_json::value::RawValue;
     use tokio::sync::{mpsc, watch};
 
     use super::{
-        Extended, Limits, NewSession, Queue, ResumeError, Toolbox, Trust, User, prompt, resume,
-        start,
+        Extended, Limits, NewSession, Queue, ResumeError, Toolbox, Trust, User, Workspace, prompt,
+        resume, start,
     };
 
     /// Nine turns, and nothing compacted.
@@ -313,8 +323,7 @@ mod tests {
         Toolbox::new(
             session,
             Path::new("fi"),
-            dir,
-            [],
+            Workspace::new(dir, []),
             Arc::default(),
             false,
             true,
@@ -328,7 +337,7 @@ mod tests {
         let store = Store::open(&dir).unwrap();
         let user = dir.join("user");
         let new = NewSession {
-            cwd: &dir,
+            workspace: &Workspace::new(&dir, []),
             user: &user,
             skills: &[],
             trust: &Trust::default(),
@@ -387,7 +396,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("fi-runtime-{}-{name}", process::id()));
         drop(fs::remove_dir_all(&dir));
         let store = Store::open(&dir).unwrap();
-        let session = store.create(Path::new("/tmp"), "system", &[]).unwrap();
+        let (cwd, places) = (Path::new("/tmp"), Places::default());
+        let session = store.create(cwd, "system", &[], &places).unwrap();
         (session, dir)
     }
 

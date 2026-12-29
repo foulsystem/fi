@@ -6,6 +6,7 @@
 //! before it left. A released module never changes, so every database gets the same schema, new
 //! or old.
 
+mod project;
 pub(crate) mod schema;
 mod v1;
 mod v2;
@@ -14,9 +15,8 @@ mod v3;
 use std::{
     cell::{RefCell, RefMut},
     error::Error,
-    ffi::OsStr,
     fmt,
-    fs::{self, File},
+    fs::{self, File, TryLockError},
     io::{self, Write},
     os::unix::fs::OpenOptionsExt as _,
     path::{Path, PathBuf},
@@ -39,8 +39,13 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 use uuid::Uuid;
 
-use self::schema::{entry, project, project_location, session};
-use crate::{NewSession, Row, StoreError, Stored, derived, entries};
+use self::{
+    project::{commit_of, project_of},
+    schema::{entry, session},
+};
+use crate::{
+    Commit, LOCK, NewSession, Places, Row, SESSIONS, StoreError, Stored, derived, entries,
+};
 
 /// The version this fi reads, kept in `user_version`.
 const VERSION: i64 = 3;
@@ -141,6 +146,15 @@ struct Step {
     response: Option<String>,
 }
 
+/// Why an upgrade did not happen.
+#[derive(Debug, thiserror::Error)]
+enum UpgradeError {
+    #[error(transparent)]
+    Database(#[from] diesel::result::Error),
+    #[error(transparent)]
+    Refused(#[from] StoreError),
+}
+
 /// What of a stored response tells the size of what came after it.
 #[derive(Deserialize)]
 struct Answered {
@@ -164,12 +178,17 @@ impl Database {
         };
         let (mut connection, found) = connected().map_err(failed)?;
         if (1..VERSION).contains(&found) {
+            // So that a refused upgrade leaves no copy. The upgrade looks again.
+            refuse_older(&path)?;
             copy(&mut connection, &path, found).map_err(|source| StoreError::Copy {
                 path: path.clone(),
                 source,
             })?;
         }
-        let version = upgrade(&mut connection).map_err(|source| failed(source.into()))?;
+        let version = upgrade(&mut connection, &path).map_err(|error| match error {
+            UpgradeError::Database(source) => failed(source.into()),
+            UpgradeError::Refused(refused) => refused,
+        })?;
         if version != VERSION {
             return Err(StoreError::Version {
                 path,
@@ -337,8 +356,12 @@ impl Database {
         Ok(())
     }
 
-    /// Stores a new session, in the project of its directory.
-    pub(crate) fn create(self, new: &NewSession<'_>) -> Result<Journal, StoreError> {
+    /// Stores a new session, in the project of its places.
+    pub(crate) fn create(
+        self,
+        new: &NewSession<'_>,
+        places: &Places,
+    ) -> Result<Journal, StoreError> {
         let NewSession {
             id,
             uuid,
@@ -350,7 +373,8 @@ impl Database {
             .get()
             .immediate_transaction(|connection| {
                 let now = time();
-                let project = project_of(connection, cwd, now)?;
+                let path = places.directory.as_deref().unwrap_or(cwd);
+                let project = project_of(connection, path, places.remote.as_deref(), now)?;
                 diesel::insert_into(session::table)
                     .values((
                         session::id.eq(id),
@@ -368,39 +392,6 @@ impl Database {
             .map_err(|source: diesel::result::Error| StoreError::Create(source.into()))?;
         Ok(self.journal(id))
     }
-}
-
-/// The project of the directory `cwd`, made when no project has that path.
-fn project_of(connection: &mut SqliteConnection, cwd: &str, now: i64) -> QueryResult<i64> {
-    let path = project_location::table.find(("path", cwd));
-    let known: Option<i64> = path
-        .select(project_location::project)
-        .first(connection)
-        .optional()?;
-    if let Some(project) = known {
-        diesel::update(path)
-            .set(project_location::last_seen.eq(now))
-            .execute(connection)?;
-        return Ok(project);
-    }
-    let name = Path::new(cwd)
-        .file_name()
-        .and_then(OsStr::to_str)
-        .unwrap_or(cwd);
-    let project: i64 = diesel::insert_into(project::table)
-        .values((project::name.eq(name), project::created_at.eq(now)))
-        .returning(project::id)
-        .get_result(connection)?;
-    diesel::insert_into(project_location::table)
-        .values((
-            project_location::kind.eq("path"),
-            project_location::value.eq(cwd),
-            project_location::project.eq(project),
-            project_location::first_seen.eq(now),
-            project_location::last_seen.eq(now),
-        ))
-        .execute(connection)?;
-    Ok(project)
 }
 
 impl Journal {
@@ -436,12 +427,13 @@ impl Journal {
     }
 
     /// Adds an entry after the head, with what is computed from it, and returns its number. `kind`
-    /// and `body` are those of `entry`, as stored.
+    /// and `body` are those of `entry`, as stored, and `commit` is what was checked out.
     pub(crate) fn append(
         &self,
         entry: &Entry,
         kind: &str,
         body: &RawValue,
+        commit: Option<&Commit>,
     ) -> Result<i64, StoreError> {
         let session = session::table.find(self.session);
         self.connection
@@ -456,6 +448,9 @@ impl Journal {
                     count_added(connection, parent, origin, usage)?;
                     output = counted(usage.output);
                 }
+                let git_commit: Option<i64> = commit
+                    .map(|commit| commit_of(connection, self.session, commit))
+                    .transpose()?;
                 let now = time();
                 let id: i64 = diesel::insert_into(entry::table)
                     .values((
@@ -465,6 +460,9 @@ impl Journal {
                         entry::kind.eq(kind),
                         entry::body.eq(body.get()),
                         entry::message_tokens.eq(output),
+                        entry::git_commit.eq(git_commit),
+                        entry::git_branch.eq(commit.and_then(|commit| commit.branch.as_deref())),
+                        entry::git_dirty.eq(commit.map(|commit| commit.dirty)),
                     ))
                     .returning(entry::id)
                     .get_result(connection)?;
@@ -610,15 +608,56 @@ fn unless_gone(removed: io::Result<()>) -> io::Result<()> {
     }
 }
 
-/// Brings a database up to date, an empty one included. Returns the version it has then: another
-/// than [`VERSION`] if a newer fi wrote it.
-fn upgrade(connection: &mut SqliteConnection) -> QueryResult<i64> {
+/// Fails when a session of the database at `database` is locked: the older fi that holds it would
+/// go on writing in its own way. It creates no lock file and keeps no lock.
+fn refuse_older(database: &Path) -> Result<(), StoreError> {
+    let sessions = database.with_file_name(SESSIONS);
+    let failed = |path: &Path, source| StoreError::Lock {
+        path: path.to_owned(),
+        source,
+    };
+    let directories = match fs::read_dir(&sessions) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        read => read.map_err(|source| failed(&sessions, source))?,
+    };
+    for directory in directories {
+        let directory = directory.map_err(|source| failed(&sessions, source))?;
+        let name = directory.file_name();
+        let Some(session) = name.to_str().and_then(|name| name.parse().ok()) else {
+            continue;
+        };
+        let path = directory.path().join(LOCK);
+        let lock = match File::open(&path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            opened => opened.map_err(|source| failed(&path, source))?,
+        };
+        // Dropping the file releases the lock.
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                return Err(StoreError::Older {
+                    session,
+                    path: database.to_owned(),
+                });
+            }
+            Err(TryLockError::Error(source)) => return Err(failed(&path, source)),
+        }
+    }
+    Ok(())
+}
+
+/// Brings the database at `path` up to date, an empty one included. Returns the version it has
+/// then: another than [`VERSION`] if a newer fi wrote it.
+fn upgrade(connection: &mut SqliteConnection, path: &Path) -> Result<i64, UpgradeError> {
     // An upgrade may make a table again that others name, which foreign keys would refuse. The
     // pragma does nothing inside a transaction.
     connection.batch_execute("pragma foreign_keys = off")?;
     // Immediate, so that two processes do not both upgrade it.
     let upgraded = connection.immediate_transaction(|connection| {
         let found = version(connection)?;
+        if (1..VERSION).contains(&found) {
+            refuse_older(path)?;
+        }
         let mut version = found;
         loop {
             match version {
@@ -632,7 +671,7 @@ fn upgrade(connection: &mut SqliteConnection) -> QueryResult<i64> {
         if version != found {
             connection.batch_execute(&format!("pragma user_version = {version}"))?;
         }
-        Ok::<_, diesel::result::Error>(version)
+        Ok::<_, UpgradeError>(version)
     })?;
     connection.batch_execute("pragma foreign_keys = on")?;
     Ok(upgraded)

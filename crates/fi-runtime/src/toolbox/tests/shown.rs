@@ -21,7 +21,7 @@ use tokio::{
 };
 
 use super::{PATH, Scratch, Script, call, turn};
-use crate::{Extended, Limits, NewSession, Queue, User, toolbox::Toolbox};
+use crate::{Extended, Limits, NewSession, Queue, User, Workspace, toolbox::Toolbox};
 
 /// What the model has seen, as `tools` hold it.
 fn shown(tools: &Toolbox) -> Shown {
@@ -149,7 +149,8 @@ async fn without_skip_shown_a_read_gives_everything_and_the_rest_stays() {
     let cwd = scratch.0.join("cwd");
     let env = [("PATH".to_owned(), PATH.to_owned())];
     let (session, fi) = (scratch.session(), Path::new("fi"));
-    let tools = Toolbox::new(&session, fi, &cwd, env, Arc::default(), false, false).unwrap();
+    let workspace = Workspace::new(&cwd, env);
+    let tools = Toolbox::new(&session, fi, workspace, Arc::default(), false, false).unwrap();
     fs::write(cwd.join("a"), numbered(20)).unwrap();
     for _ in 0..3_u8 {
         let read = run(&tools, "read", json!({"path": "a"})).await;
@@ -231,8 +232,9 @@ async fn session(scratch: &Scratch, extensions: &Arc<Extensions>) -> (Session, T
     let specs = crate::specs().unwrap();
     let store = Store::open(&scratch.0.join("data")).unwrap();
     let user = scratch.0.join("user");
+    let workspace = Workspace::new(&cwd, [("PATH".to_owned(), PATH.to_owned())]);
     let new = NewSession {
-        cwd: &cwd,
+        workspace: &workspace,
         user: &user,
         skills: &[],
         trust: &crate::Trust::default(),
@@ -240,9 +242,8 @@ async fn session(scratch: &Scratch, extensions: &Arc<Extensions>) -> (Session, T
         effort: Effort::High,
     };
     let (session, _) = crate::start(store, new, extensions).await.unwrap();
-    let env = [("PATH".to_owned(), PATH.to_owned())];
-    let shared = Arc::clone(extensions);
-    let tools = Toolbox::new(&session, Path::new("fi"), &cwd, env, shared, false, true).unwrap();
+    let (fi, shared) = (Path::new("fi"), Arc::clone(extensions));
+    let tools = Toolbox::new(&session, fi, workspace, shared, false, true).unwrap();
     (session, tools)
 }
 

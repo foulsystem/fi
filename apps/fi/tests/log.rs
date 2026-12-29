@@ -23,7 +23,7 @@ use fi_core::{
     Call, CallId, Effort, Events, Outcome, Part, Provider, ProviderId, Request, Stop, Turn, Usage,
 };
 use fi_extension::Extensions;
-use fi_runtime::{Extended, Limits, NewSession, Queue, Toolbox, Trust, User};
+use fi_runtime::{Extended, Limits, NewSession, Queue, Toolbox, Trust, User, Workspace};
 use fi_store::Store;
 use serde_json::{Value, json, value::RawValue};
 use tokio::sync::{mpsc, watch};
@@ -123,8 +123,10 @@ async fn answer_two_prompts(log: &Log, scratch: &Path, cwd: &Path) -> Vec<i64> {
         let store = Store::open(&scratch.join("data")).unwrap();
         let specs = fi_runtime::specs().unwrap();
         let user = scratch.join("config");
+        let path = [("PATH".to_owned(), "/usr/bin:/bin".to_owned())];
+        let workspace = Workspace::new(cwd, path);
         let new = NewSession {
-            cwd,
+            workspace: &workspace,
             user: &user,
             skills: &[],
             trust: &Trust::default(),
@@ -134,10 +136,9 @@ async fn answer_two_prompts(log: &Log, scratch: &Path, cwd: &Path) -> Vec<i64> {
         let extensions = Arc::new(Extensions::default());
         let (mut session, _) = fi_runtime::start(store, new, &extensions).await.unwrap();
         sessions.push(session.id());
-        let path = [("PATH".to_owned(), "/usr/bin:/bin".to_owned())];
         let shared = Arc::clone(&extensions);
         let tools =
-            Toolbox::new(&session, Path::new("fi"), cwd, path, shared, false, true).unwrap();
+            Toolbox::new(&session, Path::new("fi"), workspace, shared, false, true).unwrap();
         let (events, _shown) = mpsc::unbounded_channel();
         let (_cancel, cancelled) = watch::channel(false);
         // Below the first turn of each prompt, so that each compacts.

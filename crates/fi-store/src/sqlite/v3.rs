@@ -205,16 +205,27 @@ where r.input is not null or r.reported_cost is not null;
 
 /// One request for each stored response. The tokens are those of `native.usage`, as every
 /// response so far is Anthropic's, else those of the neutral `usage`, its cache writes as one
-/// hour. A request started when the entry before its response was stored.
+/// hour. A request started when the entry before its response was stored. A stop reason becomes
+/// the word of the schema that `fi-anthropic` gives it, or null when it knows none.
 const REQUESTS: &str = "
 insert into request (session, entry, purpose, provider, subscription, model, answered_by,
-  started_at, input, output, thinking, cache_read, cache_write_5m, cache_write_1h)
+  started_at, stop, input, output, thinking, cache_read, cache_write_5m, cache_write_1h)
 select e.session, e.id, 'turn',
   iif(e.body ->> '$.origin.provider' = 'anthropic-login', 'anthropic', e.body ->> '$.origin.provider'),
   e.body ->> '$.origin.provider' = 'anthropic-login',
   e.body ->> '$.origin.model',
   e.body ->> '$.native.model',
   coalesce(p.created_at, e.created_at),
+  case e.body ->> '$.native.stop_reason'
+    when 'end_turn' then 'done'
+    when 'stop_sequence' then 'done'
+    when 'tool_use' then 'tools'
+    when 'pause_turn' then 'pause'
+    when 'max_tokens' then 'length'
+    when 'model_context_window_exceeded' then 'length'
+    when 'server_timeout' then 'length'
+    when 'refusal' then 'refusal'
+  end,
   coalesce(e.body ->> '$.native.usage.input_tokens', e.body ->> '$.usage.input'),
   coalesce(e.body ->> '$.native.usage.output_tokens', e.body ->> '$.usage.output'),
   e.body ->> '$.native.usage.output_tokens_details.thinking_tokens',

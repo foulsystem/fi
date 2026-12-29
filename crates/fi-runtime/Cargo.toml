@@ -21,7 +21,7 @@ metrics.workspace = true
 serde-saphyr.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["macros", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "process", "sync", "time"] }
 tracing.workspace = true
 
 [dev-dependencies]

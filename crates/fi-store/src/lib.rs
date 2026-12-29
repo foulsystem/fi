@@ -6,6 +6,7 @@
 
 mod derived;
 mod entries;
+mod project;
 mod sqlite;
 
 use std::{
@@ -22,6 +23,11 @@ use fi_core::{Entry, Journal, Preamble, ToolSpec};
 use serde_json::value::RawValue;
 use tracing::info;
 use uuid::Uuid;
+
+pub use project::{Checkout, Commit, Places, Project, TagKind, UnknownTagKind};
+
+/// Where the sessions have their directories, beside `fi.db`.
+const SESSIONS: &str = "sessions";
 
 /// The file of a session directory that the process using the session holds locked.
 const LOCK: &str = "lock";
@@ -66,6 +72,17 @@ pub enum StoreError {
         #[source]
         source: Box<dyn Error + Send + Sync>,
     },
+    /// An older fi uses a session, so the database cannot be upgraded.
+    #[error(
+        "session {session} is open in an older fi: close it, so that {} can be upgraded",
+        path.display()
+    )]
+    Older {
+        /// The session.
+        session: i64,
+        /// The database.
+        path: PathBuf,
+    },
     /// The working directory cannot be stored as text.
     #[error("the working directory {} is not UTF-8", .0.display())]
     Cwd(PathBuf),
@@ -84,6 +101,12 @@ pub enum StoreError {
     /// No session has this number.
     #[error("no session {0}")]
     NoSession(i64),
+    /// No project has this number.
+    #[error("no project {0}")]
+    NoProject(i64),
+    /// A project cannot be merged into itself.
+    #[error("cannot merge project {0} with itself")]
+    MergeSelf(i64),
     /// An entry says it was written at a time that cannot be.
     #[error("an entry was written {0} milliseconds after 1970")]
     Time(u64),
@@ -136,6 +159,9 @@ pub enum StoreError {
     /// The entries could not be read.
     #[error("cannot read the entries")]
     Context(#[source] Box<dyn Error + Send + Sync>),
+    /// A project could not be read or changed.
+    #[error("cannot read or change the projects")]
+    Project(#[source] Box<dyn Error + Send + Sync>),
     /// A stored entry is not one this fi knows.
     #[error("cannot decode a stored {kind} entry")]
     Decode {
@@ -200,7 +226,7 @@ impl Store {
     ///
     /// When they cannot be created or opened, or another version of fi wrote the database.
     pub fn open(dir: &Path) -> Result<Self, StoreError> {
-        let sessions = dir.join("sessions");
+        let sessions = dir.join(SESSIONS);
         DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -217,7 +243,7 @@ impl Store {
         })
     }
 
-    /// Creates a session, with what starts every one of its requests.
+    /// Creates a session, with what starts every one of its requests, in the project of `places`.
     ///
     /// # Errors
     ///
@@ -227,6 +253,7 @@ impl Store {
         cwd: &Path,
         system: &str,
         tools: &[ToolSpec],
+        places: &Places,
     ) -> Result<Session, StoreError> {
         let cwd: &str = cwd
             .to_str()
@@ -242,7 +269,7 @@ impl Store {
             system,
             tools: &specs,
         };
-        let journal = self.database.create(&new)?;
+        let journal = self.database.create(&new, places)?;
         Ok(Session {
             journal,
             id,
@@ -251,6 +278,7 @@ impl Store {
             cwd: PathBuf::from(cwd),
             system: system.to_owned(),
             tools: tools.to_vec(),
+            checkout: Checkout::default(),
             _lock: lock,
         })
     }
@@ -281,6 +309,7 @@ impl Store {
             cwd: PathBuf::from(stored.cwd),
             system: stored.system,
             tools,
+            checkout: Checkout::default(),
             _lock: lock,
         })
     }
@@ -309,15 +338,16 @@ impl Store {
         if stored {
             self.database.remove(id)?;
         }
+        // The copies hold the text too, and go even if the database cannot be cleaned.
+        let cleaned = sqlite::remove_copies(&self.data)
+            .map_err(Box::from)
+            .and_then(|()| self.database.clean());
+        // Last, since running this again finishes a deletion as long as the directory is there.
         fs::remove_dir_all(self.directory(id)).map_err(|source| StoreError::Remove {
             id,
             source: source.into(),
         })?;
-        // The copies hold the text too, and go even if the database cannot be cleaned.
-        sqlite::remove_copies(&self.data)
-            .map_err(Box::from)
-            .and_then(|()| self.database.clean())
-            .map_err(|source| StoreError::Traces { id, source })
+        cleaned.map_err(|source| StoreError::Traces { id, source })
     }
 
     /// Writes every entry of session `id` to `out`, as JSON lines. It does not take the session.
@@ -390,6 +420,7 @@ pub struct Session {
     cwd: PathBuf,
     system: String,
     tools: Vec<ToolSpec>,
+    checkout: Checkout,
     /// Held while the session lives. Last, so the journal is closed first.
     _lock: File,
 }
@@ -513,8 +544,9 @@ impl Journal for Session {
         // is borrowed as written, so `native` keeps its bytes.
         let tagged: BTreeMap<&str, &RawValue> =
             serde_json::from_str(&json).map_err(StoreError::Encode)?;
+        let commit: Option<Commit> = self.checkout.current();
         for (kind, body) in tagged {
-            let entry: i64 = self.journal.append(entry, kind, body)?;
+            let entry: i64 = self.journal.append(entry, kind, body, commit.as_ref())?;
             info!(entry, kind, "stored");
         }
         Ok(())
@@ -527,6 +559,7 @@ mod properties;
 #[cfg(test)]
 mod tests {
     mod derived;
+    mod projects;
     mod tokens;
 
     use std::{
@@ -549,8 +582,11 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        Session, Store, StoreError,
-        sqlite::schema::{entry, session},
+        Places, Session, Store, StoreError,
+        sqlite::{
+            self,
+            schema::{entry, session},
+        },
     };
 
     /// A directory that does not exist yet, removed when dropped.
@@ -568,7 +604,7 @@ mod tests {
 
     /// A new session of `store` in `/tmp`.
     fn create(store: Store, tools: &[ToolSpec]) -> Result<Session, StoreError> {
-        store.create(Path::new("/tmp"), "system", tools)
+        store.create(Path::new("/tmp"), "system", tools, &Places::default())
     }
 
     impl Scratch {
@@ -825,7 +861,7 @@ mod tests {
         drop(
             scratch
                 .store()
-                .create(Path::new("/var"), "system", &[])
+                .create(Path::new("/var"), "system", &[], &Places::default())
                 .unwrap(),
         );
         // As if they were all used long ago.
@@ -988,7 +1024,12 @@ mod tests {
         let mut kept = scratch.session();
         let mut removed = scratch
             .store()
-            .create(Path::new("/tmp"), marker, &[nu_spec(marker)])
+            .create(
+                Path::new("/tmp"),
+                marker,
+                &[nu_spec(marker)],
+                &Places::default(),
+            )
             .unwrap();
         // Entries of both, of many sizes, so that they share pages and fill others.
         for size in (1..200).map(|step| step * 37 % 1500) {
@@ -1047,25 +1088,43 @@ mod tests {
             "{error:?}"
         );
         assert!(matches!(scratch.resume(id), Err(StoreError::NoSession(_))));
+        assert!(!scratch.path.join(format!("sessions/{id}")).exists());
     }
 
     #[test]
     fn an_interrupted_deletion_can_be_finished() {
-        let scratch = Scratch::new("interrupted");
-        let session = scratch.session();
-        let (id, directory) = (session.id(), session.directory().to_owned());
-        drop(session);
-        fs::write(directory.join("1.txt"), "output").unwrap();
-        scratch.store().database.remove(id).unwrap();
-        assert!(matches!(scratch.resume(id), Err(StoreError::NoSession(_))));
+        // Stopped before each step of a deletion: after none of them, after the rows, after the
+        // copies, and after the cleaning, when only the directory is left.
+        for done in 0_u8..4 {
+            let scratch = Scratch::new(&format!("interrupted-{done}"));
+            let session = scratch.session();
+            let (id, directory) = (session.id(), session.directory().to_owned());
+            drop(session);
+            fs::write(directory.join("1.txt"), "output").unwrap();
+            let copy = scratch.path.join("fi.db.v2");
+            fs::write(&copy, "copy").unwrap();
+            let store = scratch.store();
+            if done > 0 {
+                store.database.remove(id).unwrap();
+                assert!(matches!(scratch.resume(id), Err(StoreError::NoSession(_))));
+            }
+            if done > 1 {
+                sqlite::remove_copies(&scratch.path).unwrap();
+            }
+            if done > 2 {
+                store.database.clean().unwrap();
+            }
+            drop(store);
 
-        scratch.store().remove(id).unwrap();
+            scratch.store().remove(id).unwrap();
 
-        assert!(!directory.exists());
-        assert!(matches!(
-            scratch.store().remove(id),
-            Err(StoreError::NoSession(_))
-        ));
+            assert!(!directory.exists(), "{done}");
+            assert!(!copy.exists(), "{done}");
+            assert!(matches!(
+                scratch.store().remove(id),
+                Err(StoreError::NoSession(_))
+            ));
+        }
     }
 
     #[test]

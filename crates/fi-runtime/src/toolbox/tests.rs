@@ -20,7 +20,7 @@ use fi_core::{
     ProviderId, Request, Stop, ToolResult, Tools, Turn, Usage,
 };
 use fi_extension::{Extension, Extensions, hook};
-use fi_store::{Session, Store};
+use fi_store::{Places, Session, Store};
 use serde_json::{Value, json, value::RawValue};
 use tokio::{
     sync::{mpsc, watch},
@@ -28,8 +28,9 @@ use tokio::{
 };
 
 use super::{Toolbox, overflows};
-use crate::{Extended, Limits, NewSession, Queue, User};
+use crate::{Extended, Limits, NewSession, Queue, User, Workspace};
 
+mod commits;
 mod shown;
 
 /// Where the tools of these tests look for programs.
@@ -55,13 +56,17 @@ impl Scratch {
         let env = [("PATH".to_owned(), PATH.to_owned())];
         let extensions = Arc::new(Extensions(vec![extension]));
         let (session, fi, cwd) = (self.session(), Path::new("fi"), self.0.join("cwd"));
-        Toolbox::new(&session, fi, &cwd, env, extensions, false, true).unwrap()
+        let workspace = Workspace::new(&cwd, env);
+        Toolbox::new(&session, fi, workspace, extensions, false, true).unwrap()
     }
 
     /// A new session in it.
     fn session(&self) -> Session {
         let store = Store::open(&self.0.join("data")).unwrap();
-        store.create(&self.0.join("cwd"), "system", &[]).unwrap()
+        let places = Places::default();
+        store
+            .create(&self.0.join("cwd"), "system", &[], &places)
+            .unwrap()
     }
 }
 
@@ -143,8 +148,9 @@ async fn a_prompt_runs_nu_and_keeps_its_variables() {
     let specs = crate::specs().unwrap();
     let store = Store::open(&scratch.0.join("data")).unwrap();
     let user = scratch.0.join("user");
+    let workspace = Workspace::new(&cwd, [("PATH".to_owned(), PATH.to_owned())]);
     let new = NewSession {
-        cwd: &cwd,
+        workspace: &workspace,
         user: &user,
         skills: &[],
         trust: &crate::Trust::default(),
@@ -156,8 +162,7 @@ async fn a_prompt_runs_nu_and_keeps_its_variables() {
     let tools = Toolbox::new(
         &session,
         Path::new("fi"),
-        &cwd,
-        [("PATH".to_owned(), PATH.to_owned())],
+        workspace.clone(),
         Arc::clone(&extensions),
         false,
         true,
@@ -246,7 +251,8 @@ async fn a_resumed_session_says_once_that_its_shell_is_new() {
     let (session, cwd) = (scratch.session(), scratch.0.join("cwd"));
     let env = [("PATH".to_owned(), PATH.to_owned())];
     let fi = Path::new("fi");
-    let tools = Toolbox::new(&session, fi, &cwd, env, Arc::default(), true, true).unwrap();
+    let workspace = Workspace::new(&cwd, env);
+    let tools = Toolbox::new(&session, fi, workspace, Arc::default(), true, true).unwrap();
     // A call cancelled before it ran leaves the line for the next one.
     let (_sender, cancel) = watch::channel(true);
     let cancelled = answer(&tools, &call("c", "nu", r#"{"command":"1"}"#), &cancel).await;
@@ -276,7 +282,8 @@ echo "{\"id\":1,\"user\":[{\"text\":\"$*\"}]}"
     fs::set_permissions(&fi, fs::Permissions::from_mode(0o700)).unwrap();
     let (session, cwd) = (scratch.session(), scratch.0.join("cwd"));
     let env = [("PATH".to_owned(), PATH.to_owned())];
-    let tools = Toolbox::new(&session, &fi, &cwd, env, Arc::default(), false, true).unwrap();
+    let workspace = Workspace::new(&cwd, env);
+    let tools = Toolbox::new(&session, &fi, workspace, Arc::default(), false, true).unwrap();
     let (failed, said) = nu(&tools, "recall 1").await;
     assert_eq!(
         (failed, said.trim_end().to_owned()),
@@ -350,7 +357,8 @@ async fn a_missing_session_directory_is_an_error() {
     let scratch = Scratch::new("missing");
     let session = scratch.session();
     let (fi, cwd) = (Path::new("fi"), scratch.0.join("cwd"));
-    let tools = Toolbox::new(&session, fi, &cwd, [], Arc::default(), false, true).unwrap();
+    let workspace = Workspace::new(&cwd, []);
+    let tools = Toolbox::new(&session, fi, workspace, Arc::default(), false, true).unwrap();
     fs::remove_dir_all(session.directory()).unwrap();
     let (failed, text) = nu(&tools, "1").await;
     assert!(failed);
