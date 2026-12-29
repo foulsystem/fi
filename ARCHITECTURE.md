@@ -229,9 +229,9 @@ The places, in order:
 
 The `XDG_*` variables move them. fi creates its data and state directories with mode 0700, because the database and the saved outputs hold whatever the commands printed. It warns when other users can read an `mcp.toml` that has an `env` table.
 
-**One process per session.** A prompt holds an exclusive lock on `lock` (`std::fs::File::try_lock`) from before it reads the context until its last append. A second process fails at once with `session 42 is in use`. The system releases the lock when a process dies, so `kill -9` leaves nothing to clean up. Taking the lock also sets the file's modification time, which says which session was used last. Reading with `fi entries` takes no lock, so that `recall` can run inside a prompt.
+**One process per session.** A prompt holds an exclusive lock on `lock` (`std::fs::File::try_lock`) from before it reads the context until its last append. A second process fails at once with `session 42 is in use`. The system releases the lock when a process dies, so `kill -9` leaves nothing to clean up. Reading with `fi entries` takes no lock, so that `recall` can run inside a prompt.
 
-**Deletion.** `fi rm <id>` takes the lock, deletes the session from the [store](#storage), then its directory. Nothing else deletes outputs, since stored entries name those files.
+**Deletion.** `fi rm <id>` takes the lock, deletes the session from the [store](#storage), and its directory last, so that an interrupted one can be run again. Nothing else deletes outputs, since stored entries name those files.
 
 **API keys stay out of commands.** `fi` removes `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` from the environment it gives to Nushell, MCP servers and extensions. This prevents accidents, such as a command that prints its environment. It does not stop a hostile command, which runs as the user and can read `auth.json`.
 
@@ -445,7 +445,7 @@ create table request (
   started_at        integer not null,
   first_token_ms    integer,
   duration_ms       integer,
-  stop              text,
+  stop              text,                          -- 'done', 'tools', 'pause', 'length' or 'refusal'
   error             text,                          -- a kind such as 'overloaded_error', never a text
   request_id        text,
   input             integer,
@@ -537,7 +537,7 @@ where r.input is not null or r.reported_cost is not null;
 
 **Tree.** `head` is the active leaf, and branching means pointing `head` at an older entry. If that entry holds calls, they are answered as after a kill. Context is a recursive query from `head` through `parent`, stopping at the first `Compaction`. Compacted entries stay in the database.
 
-**Projects.** A project is known by its places: the main directory of its repository, which all worktrees share, and its remote `origin` as `host/owner/repo`. Without git, the place is the working directory. When a session starts:
+**Projects.** A project is known by its places: the main directory of its repository, which all worktrees share, and its remote `origin` as `host/owner/repo`. The main directory is the parent of git's common directory when that is named `.git`, else the common directory itself, as for a submodule or a bare repository. Without git, the place is the working directory. When a session starts:
 
 | Remote | Path | |
 |---|---|---|
@@ -556,6 +556,8 @@ What this cannot tell, such as a directory without a remote that moved, is joine
 **Deletion.** `fi rm` deletes all that belongs to the session, its requests included, and rewrites the files so that no text is left in them. `VACUUM` does it: overwriting the rows would miss the copies that SQLite leaves in its pages. The search is optimised first, since FTS5 keeps deleted words until then. If another process prevents that, `fi rm` fails and says that the text may remain until the next one. An interrupted `fi rm` is finished by running it again. See [the measurements](docs/THINKING.md#deleting-a-session).
 
 **Versions.** `user_version` holds the version of the schema, and each version has its module, `sqlite/v1.rs`, `sqlite/v2.rs`. A module changes what the one before it left, and never changes once released. An empty database goes through all of them, so old and new ones end up with the same schema. Before it changes a database that has sessions, fi copies it to `fi.db.v2`, named after the old version. The next `fi rm` deletes that copy, which would keep the text.
+
+fi refuses to upgrade while a session is locked: the older fi that holds it would go on writing in its own way. The error names the session.
 
 WAL mode, foreign keys on.
 
