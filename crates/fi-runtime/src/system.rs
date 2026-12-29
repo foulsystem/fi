@@ -278,7 +278,7 @@ mod tests {
 
     use fi_core::Effort;
     use fi_extension::Extensions;
-    use fi_store::{Format, Store};
+    use fi_store::Store;
     use serde_json::Value;
 
     use super::{LeftOut, PROMPT, list, prompt};
@@ -572,7 +572,6 @@ mod tests {
         let store = Store::open(&scratch.join("data")).unwrap();
         let user = scratch.join("user");
         let new = NewSession {
-            format: Format::Jsonl,
             cwd: scratch,
             user: &user,
             skills: &[scratch.join("user/skills")],
@@ -659,7 +658,10 @@ mod tests {
         let session = session(scratch.root(), &scratch.trust(ALL)).await.unwrap();
         scratch.write("AGENTS.md", "after");
         scratch.write(skill, "---\ndescription: listed after\n---\n");
-        let file = fs::read_to_string(session.directory().join("session.jsonl")).unwrap();
+        let mut stored: Vec<u8> = Vec::new();
+        let store = Store::open(&scratch.root().join("data")).unwrap();
+        store.export(session.id(), &mut stored).unwrap();
+        let file = String::from_utf8(stored).unwrap();
         let header: Value = serde_json::from_str(file.lines().next().unwrap()).unwrap();
         let system = header["system"].as_str().unwrap();
         assert_eq!(system, session.preamble().system);

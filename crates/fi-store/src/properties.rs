@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! The same entries, whatever the format.
+//! Every entry comes back as it was stored.
 
 use fi_core::{
     CallId, Compaction, Content, Effort, Entry, Journal as _, Origin, Part, ProviderId, ToolResult,
@@ -11,10 +11,7 @@ use fi_core::{
 use proptest::prelude::*;
 use serde_json::value::RawValue;
 
-use crate::{
-    Format,
-    tests::{Scratch, json, raw},
-};
+use crate::tests::{Scratch, json, raw};
 
 /// What may be between two tokens of JSON.
 fn gap() -> impl Strategy<Value = &'static str> {
@@ -77,18 +74,17 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(64))]
 
     #[test]
-    fn both_formats_give_the_same_entries(entries in prop::collection::vec(entry(), 1..8)) {
-        let scratches = [Format::Sqlite, Format::Jsonl].map(|format| Scratch::new("same", format));
-        let [mut sqlite, mut jsonl] = scratches.each_ref().map(Scratch::session);
-        for entry in &entries {
-            sqlite.append(entry).unwrap();
-            jsonl.append(entry).unwrap();
-            // Only JSON lines changes them: a line break between two tokens becomes a space.
-            let expected: Vec<String> = json(&sqlite.context().unwrap())
-                .iter()
-                .map(|entry| entry.replace(['\n', '\r'], " "))
-                .collect();
-            prop_assert_eq!(json(&jsonl.context().unwrap()), expected);
+    fn every_entry_comes_back_byte_for_byte(entries in prop::collection::vec(entry(), 1..8)) {
+        let scratch = Scratch::new("properties");
+        let mut session = scratch.session();
+        let mut context: Vec<Entry> = Vec::new();
+        for entry in entries {
+            session.append(&entry).unwrap();
+            if matches!(entry, Entry::Compaction(_)) {
+                context.clear();
+            }
+            context.push(entry);
+            prop_assert_eq!(json(&session.context().unwrap()), json(&context));
         }
     }
 }

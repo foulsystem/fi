@@ -44,6 +44,21 @@ fn api(statuses: impl IntoIterator<Item = &'static str> + Send + 'static) -> Str
     url
 }
 
+/// What `fi entries` prints of session `session`, with the directories under `scratch`.
+fn entries(scratch: &Path, session: u8) -> String {
+    let output = Command::new(env!("CARGO_BIN_EXE_fi"))
+        .args(["entries", &session.to_string()])
+        .env_clear()
+        // Where `just cov` wants the coverage of the program.
+        .envs(env::var_os("LLVM_PROFILE_FILE").map(|file| ("LLVM_PROFILE_FILE", file)))
+        .env("HOME", scratch.join("home"))
+        .env("XDG_DATA_HOME", scratch.join("data"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
 /// Runs fi in `cwd`, without a terminal and with its directories under `scratch`. Returns the
 /// exit code and stderr.
 fn fi(scratch: &Path, cwd: &Path, url: &str, argument: &str) -> (Option<i32>, String) {
@@ -100,13 +115,13 @@ fn a_prompt_uses_the_xdg_directories_and_an_error_says_its_cause() {
     );
     assert!(!scratch.join("data").exists());
 
-    fs::write(&settings, "[store]\nformat = \"jsonl\"").unwrap();
+    fs::remove_file(&settings).unwrap();
     let (code, said) = ask();
     assert_eq!(code, Some(1_i32), "{said}");
     assert!(said.starts_with("session 1, API key\n"), "{said}");
     assert!(said.contains("; trying again in "), "{said}");
     assert!(said.contains("400"), "{said}");
-    assert!(scratch.join("data/fi/sessions/1/session.jsonl").is_file());
+    assert!(entries(&scratch, 1).contains(r#""user":[{"text":"hi"}]"#));
     assert_eq!(
         fs::read_dir(scratch.join("state/fi/log")).unwrap().count(),
         1
@@ -124,14 +139,12 @@ fn without_a_terminal_a_new_project_is_named_and_not_used() {
     fs::write(repo.join("AGENTS.md"), "from the project").unwrap();
     let settings = scratch.join("config/fi");
     fs::create_dir_all(&settings).unwrap();
-    fs::write(settings.join("config.toml"), "[store]\nformat = \"jsonl\"").unwrap();
     let trust = settings.join("trust.json");
     let url = api(iter::repeat("400 Bad Request"));
     // What a new session says, and what it stored.
     let ask = |session: u8| {
         let (_, said) = fi(&scratch, &repo, &url, "hi");
-        let stored = scratch.join(format!("data/fi/sessions/{session}/session.jsonl"));
-        (said, fs::read_to_string(stored).unwrap())
+        (said, entries(&scratch, session))
     };
 
     let (said, stored) = ask(1);
@@ -201,11 +214,6 @@ fn a_broken_skill_is_named_and_the_session_goes_on() {
         "description: from the project",
     );
     let broken = skill("config/fi/skills/broken", "name: broken");
-    fs::write(
-        scratch.join("config/fi/config.toml"),
-        "[store]\nformat = \"jsonl\"",
-    )
-    .unwrap();
     let url = api(iter::repeat("400 Bad Request"));
 
     let (_, said) = fi(&scratch, &repo, &url, "hi");
@@ -219,8 +227,7 @@ fn a_broken_skill_is_named_and_the_session_goes_on() {
     assert!(said.contains("\nsession 1, API key\n"), "{said}");
     assert!(said.contains(&reason), "{said}");
     assert!(said.contains("400"), "{said}");
-    let stored = scratch.join("data/fi/sessions/1/session.jsonl");
-    let stored = fs::read_to_string(stored).unwrap();
+    let stored = entries(&scratch, 1);
     assert!(stored.contains("- mine: from fi ("), "{stored}");
     assert!(stored.contains("- shared: from the home ("), "{stored}");
     assert!(!stored.contains("from the project"), "{stored}");

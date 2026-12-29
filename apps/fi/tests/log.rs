@@ -24,7 +24,7 @@ use fi_core::{
 };
 use fi_extension::Extensions;
 use fi_runtime::{Extended, Limits, NewSession, Queue, Toolbox, Trust, User};
-use fi_store::{Format, Store};
+use fi_store::Store;
 use serde_json::{Value, json, value::RawValue};
 use tokio::sync::{mpsc, watch};
 
@@ -124,7 +124,6 @@ async fn answer_two_prompts(log: &Log, scratch: &Path, cwd: &Path) -> Vec<i64> {
         let specs = fi_runtime::specs().unwrap();
         let user = scratch.join("config");
         let new = NewSession {
-            format: Format::Sqlite,
             cwd,
             user: &user,
             skills: &[],

@@ -17,7 +17,7 @@ use fi_core::{
     Provider, ProviderId, Request, Stop, ToolResult, Turn, Usage,
 };
 use fi_extension::Extensions;
-use fi_store::{Format, Record, Session, Store};
+use fi_store::{Record, Session, Store};
 use serde_json::value::RawValue;
 use tokio::sync::{mpsc, watch};
 
@@ -237,7 +237,7 @@ fn scratch(name: &str) -> (Session, Toolbox, PathBuf) {
     let store = Store::open(&dir).unwrap();
     // Enough lines that `read` leaves them out once they are shown.
     fs::write(dir.join("a.txt"), LINES).unwrap();
-    let session = store.create(Format::Sqlite, &dir, "system", &[]).unwrap();
+    let session = store.create(&dir, "system", &[]).unwrap();
     let extensions = Arc::new(Extensions::default());
     let tools = Toolbox::new(&session, Path::new("fi"), &dir, [], extensions, false, true).unwrap();
     (session, tools, dir)
