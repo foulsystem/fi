@@ -16,13 +16,22 @@ use unicode_width::UnicodeWidthStr as _;
 /// `text` without what a terminal would obey: no escape sequence and no control character but
 /// `\n`. A tab is three spaces.
 pub(crate) fn clean(text: &str) -> String {
+    strip(text, "   ")
+}
+
+/// The same, with the tabs as they are, for a parser to which they mean something.
+pub(crate) fn clean_but_tabs(text: &str) -> String {
+    strip(text, "\t")
+}
+
+fn strip(text: &str, tab: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
             '\u{1b}' => skip_escape(&mut chars),
             '\n' => out.push('\n'),
-            '\t' => out.push_str("   "),
+            '\t' => out.push_str(tab),
             c if c.is_control() => {}
             c => out.push(c),
         }
