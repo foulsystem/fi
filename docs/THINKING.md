@@ -722,6 +722,7 @@ Reconsider if fi's own sessions show many turns lost to syntax errors.
 | foulwaf has | Why fi waits |
 |---|---|
 | [Creusot](https://github.com/creusot-rs/creusot) | it proves annotated code correct, and needs a nightly compiler and OCaml's `opam`. fi's risks are in processes, files and the API, which it cannot model without writing their contracts by hand |
+| [Flux](https://github.com/flux-rs/flux) | tried on 2026-12-29 with `nightly-2026-12-25`: 17 warnings, all false alarms, and crashes on ordinary iterator and async code in 5 of the 6 crates tried. One file at a time, 12 of the 24 files of `fi-tools` and `fi-tui` pass. It is fast, 4 to 13 s per crate, and its annotations need no dependency behind `cfg(flux)`. But it proves arithmetic and bounds, while fi's risks are in processes, files and the API. It needs its own nightly compiler, and its dated builds are kept for 30 days. Try again once it no longer crashes on fi |
 | Kani, Shuttle, Miri | fi has no `unsafe`, no lock-free code and few threads |
 | `cargo vet` | about 470 crates to exempt by hand; `cargo deny` covers advisories, licences and sources |
 | `cargo-shear` | Cargo 1.100 finds most unused dependencies itself; it misses one that another dependency also uses |
