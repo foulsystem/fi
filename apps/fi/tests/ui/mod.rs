@@ -5,115 +5,24 @@
 //! The UI of the binary, in a pseudo-terminal. What it draws is not read here: what it does shows
 //! in its requests, its session and its last line.
 
-use std::{
-    fs::File,
-    io::{Read as _, Write as _},
-    process::{Child, Command},
-    sync::{Arc, Mutex},
-    thread,
-    time::{Duration, Instant},
-};
+use std::{fs, path::Path, process::Command, thread, time::Duration};
 
-use rustix::{
-    pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt},
-    termios::{Winsize, tcsetwinsize},
-};
+use serde_json::json;
 
-use super::{Sandbox, done, nu, result, wait_for};
+use super::{
+    Sandbox, done, nu,
+    pty::{Terminal, wait_for},
+    response, result,
+};
 
 /// How long without output means that the UI waits: while it works it draws all the time.
 const QUIET: Duration = Duration::from_secs(1);
-/// What a program writes to leave the alternate screen.
-const LEFT: &str = "\u{1b}[?1049l";
 
-/// `fi` with a pseudo-terminal.
-struct Terminal {
-    child: Child,
-    keys: File,
-    /// What it wrote, and when it last did.
-    written: Arc<Mutex<(Vec<u8>, Instant)>>,
-}
-
-impl Terminal {
-    /// Starts `command` and waits until its UI has the terminal, so that keys are read as they are.
-    fn start(mut command: Command) -> Self {
-        let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
-        grantpt(&master).unwrap();
-        unlockpt(&master).unwrap();
-        let size = Winsize {
-            ws_row: 24,
-            ws_col: 80,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        };
-        let name = ptsname(&master, Vec::new()).unwrap();
-        let terminal = File::options()
-            .read(true)
-            .write(true)
-            .open(name.to_str().unwrap())
-            .unwrap();
-        tcsetwinsize(&terminal, size).unwrap();
-        command
-            .stdin(terminal.try_clone().unwrap())
-            .stdout(terminal.try_clone().unwrap())
-            .stderr(terminal);
-        let child = command.spawn().unwrap();
-        // It holds the terminal, which would never end.
-        drop(command);
-        let keys = File::from(master);
-        let mut screen = keys.try_clone().unwrap();
-        let written = Arc::new(Mutex::new((Vec::new(), Instant::now())));
-        let kept = Arc::clone(&written);
-        thread::spawn(move || {
-            let mut bytes = [0_u8; 4096];
-            // It ends with fi: by an error on Linux, by the end of the file on macOS.
-            while let Ok(length @ 1..) = screen.read(&mut bytes) {
-                let mut kept = kept.lock().unwrap();
-                kept.0.extend_from_slice(bytes.get(..length).unwrap());
-                kept.1 = Instant::now();
-            }
-        });
-        let terminal = Self {
-            child,
-            keys,
-            written,
-        };
-        wait_for(|| terminal.said().contains("\u{1b}[?1049h"));
-        terminal
-    }
-
-    fn said(&self) -> String {
-        String::from_utf8_lossy(&self.written.lock().unwrap().0).into_owned()
-    }
-
-    /// Waits until the UI waits.
-    fn settle(&self) {
-        // What was just typed may not have been read yet.
-        thread::sleep(Duration::from_millis(100));
-        wait_for(|| self.written.lock().unwrap().1.elapsed() > QUIET);
-    }
-
-    fn type_in(&mut self, keys: &str) {
-        self.keys.write_all(keys.as_bytes()).unwrap();
-    }
-
-    /// Waits for the end. Returns the exit code and what follows the UI.
-    fn end(mut self) -> (Option<i32>, String) {
-        wait_for(|| self.child.try_wait().unwrap().is_some());
-        let code = self.child.wait().unwrap().code();
-        wait_for(|| self.written.lock().unwrap().1.elapsed() > Duration::from_millis(100));
-        let said = self.said();
-        // Without it, the screen was not left.
-        let after = said.rsplit_once(LEFT).unwrap().1;
-        (code, after.to_owned())
-    }
-}
-
-impl Drop for Terminal {
-    fn drop(&mut self) {
-        // Of a failed test: an ended one is not there to kill.
-        drop(self.child.kill());
-    }
+/// Waits until the UI waits.
+fn settle(terminal: &Terminal) {
+    // What was just typed may not have been read yet.
+    thread::sleep(Duration::from_millis(100));
+    wait_for(|| terminal.quiet() > QUIET);
 }
 
 /// A response that fails.
@@ -138,21 +47,21 @@ fn prompts_share_a_shell_until_new_starts_another_session() {
     terminal.type_in("set it\r");
     sandbox.api.request();
     run("a", "$env.FI_UI = 'kept'");
-    terminal.settle();
+    settle(&terminal);
     terminal.type_in("read it\r");
     sandbox.api.request();
     let read = run("b", "$env.FI_UI");
     assert!(read.contains("kept"), "{read}");
-    terminal.settle();
+    settle(&terminal);
 
     terminal.type_in("/new\r");
-    terminal.settle();
+    settle(&terminal);
     terminal.type_in("again\r");
     let request = sandbox.api.request();
     assert!(!request.contains("set it"), "{request}");
     let read = run("c", "$env.FI_UI? | default 'gone'");
     assert!(read.contains("gone"), "{read}");
-    terminal.settle();
+    settle(&terminal);
 
     terminal.type_in("\u{4}");
     let (code, after) = terminal.end();
@@ -171,14 +80,14 @@ fn an_error_keeps_the_session_an_effort_is_stored_once_and_compact_compacts() {
     terminal.type_in("one\r");
     sandbox.api.request();
     sandbox.api.reply(done());
-    terminal.settle();
+    settle(&terminal);
     terminal.type_in("two\r");
     sandbox.api.request();
     sandbox.api.reply(failed());
-    terminal.settle();
+    settle(&terminal);
     // Twice Shift+Tab: the last effort is what the next message gets.
     terminal.type_in("\u{1b}[Z\u{1b}[Z");
-    terminal.settle();
+    settle(&terminal);
     assert_eq!(efforts(&stored()), 1, "{}", stored());
     terminal.type_in("three\r");
     let request = sandbox.api.request();
@@ -188,11 +97,11 @@ fn an_error_keeps_the_session_an_effort_is_stored_once_and_compact_compacts() {
     );
     assert_eq!(efforts(&stored()), 2, "{}", stored());
     sandbox.api.reply(done());
-    terminal.settle();
+    settle(&terminal);
 
     assert!(!stored().contains("\"compaction\""), "{}", stored());
     terminal.type_in("/compact\r");
-    terminal.settle();
+    settle(&terminal);
     assert!(stored().contains("\"compaction\""), "{}", stored());
     assert_eq!(efforts(&stored()), 3, "{}", stored());
 
@@ -229,7 +138,12 @@ fn a_kill_ends_the_command_and_the_session_goes_on_at_once() {
     let (said, failed) = result(&request, "a");
     assert!(failed, "{said}");
     sandbox.api.reply(done());
-    terminal.settle();
+    settle(&terminal);
+    // The UI stays once it has gone on.
+    terminal.type_in("more\r");
+    assert!(sandbox.api.request().contains("more"));
+    sandbox.api.reply(done());
+    settle(&terminal);
     terminal.type_in("\u{4}");
     assert_eq!(terminal.end().0, Some(0_i32));
     assert!(!sandbox.work.join("ended").exists());
@@ -243,6 +157,134 @@ fn without_a_terminal_fi_alone_is_an_error() {
     assert_eq!(code, Some(2_i32), "{stderr}");
     assert!(stderr.contains("a prompt is required"), "{stderr}");
     assert_eq!(stdout, "");
+    // A screen to draw is not enough: there must be keys to read.
+    let mut command = sandbox.command(Path::new("/bin/sh"));
+    command
+        .args(["-c", "\"$0\" </dev/null"])
+        .arg(env!("CARGO_BIN_EXE_fi"));
+    let mut terminal = Terminal::spawn(command);
+    wait_for(|| terminal.child.try_wait().unwrap().is_some());
+    assert_eq!(terminal.child.wait().unwrap().code(), Some(2_i32));
+    wait_for(|| terminal.said().contains("a prompt is required"));
     assert!(!sandbox.root.join("data").exists());
+    sandbox.remove();
+}
+
+/// A response that says `text` and ends the prompt.
+fn says(text: &str) -> String {
+    response(
+        &json!({ "type": "text", "text": "" }),
+        &json!({ "type": "text_delta", "text": text }),
+        "end_turn",
+    )
+}
+
+#[test]
+fn the_screen_shows_the_conversation_and_where_it_is() {
+    let sandbox = Sandbox::new("ui-screen");
+    let git = sandbox.work.join(".git");
+    fs::create_dir(&git).unwrap();
+    fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    let mut command = sandbox.fi(&[]);
+    command.env("HOME", &sandbox.root);
+    let mut terminal = Terminal::start(command);
+    terminal.shows("~/work (main)");
+    terminal.type_in("go\r");
+    sandbox.api.request();
+    sandbox
+        .api
+        .reply(nu("a", "'ref: refs/heads/other' | save -f .git/HEAD"));
+    sandbox.api.request();
+    // The command changed the branch.
+    terminal.shows("~/work (other)");
+    sandbox.api.reply(says("the answer"));
+    terminal.shows("the answer");
+    terminal.type_in("\u{4}");
+    assert_eq!(terminal.end().0, Some(0_i32));
+
+    // In the home directory itself.
+    let mut command = sandbox.fi(&["-c"]);
+    command.env("HOME", &sandbox.work);
+    let mut terminal = Terminal::start(command);
+    terminal.shows("~ (other)");
+    terminal.type_in("\u{4}");
+    assert_eq!(terminal.end().0, Some(0_i32));
+    sandbox.remove();
+}
+
+#[test]
+fn messages_wait_and_are_taken_back() {
+    let sandbox = Sandbox::new("ui-waiting");
+    let mut terminal = Terminal::start(sandbox.fi(&[]));
+    terminal.type_in("go\r");
+    sandbox.api.request();
+    // It runs until the test lets it end, and ends by itself if the test fails.
+    sandbox.api.reply(nu(
+        "a",
+        "^sh -c 'i=0; while [ ! -e release ] && [ $i -lt 1200 ]; do sleep 0.05; i=$((i+1)); done'",
+    ));
+    terminal.type_in("quince\r");
+    terminal.shows("Steering: quince");
+    terminal.type_in("walnut\u{1b}\r");
+    terminal.shows("Follow-up: walnut");
+    // Alt+Up.
+    terminal.type_in("\u{1b}[1;3A");
+    wait_for(|| {
+        let screen = terminal.screen();
+        !screen.contains("Steering") && !screen.contains("Follow-up")
+    });
+    terminal.shows("quince");
+    terminal.shows("walnut");
+
+    terminal.type_in("\u{3}damson\r");
+    terminal.shows("Steering: damson");
+    fs::write(sandbox.work.join("release"), "").unwrap();
+    let request = sandbox.api.request();
+    assert!(request.contains("damson"), "{request}");
+    assert!(!request.contains("quince"), "{request}");
+    // It was sent, so it waits no more.
+    wait_for(|| !terminal.screen().contains("Steering"));
+    sandbox.api.reply(done());
+    settle(&terminal);
+    terminal.type_in("\u{4}");
+    assert_eq!(terminal.end().0, Some(0_i32));
+    sandbox.remove();
+}
+
+#[test]
+fn a_session_with_nothing_to_go_on_with_is_shown() {
+    let sandbox = Sandbox::new("ui-resume");
+    sandbox.session();
+    let mut terminal = Terminal::start(sandbox.fi(&["-c"]));
+    terminal.shows("go");
+    terminal.type_in("\u{4}");
+    assert_eq!(terminal.end().0, Some(0_i32));
+    sandbox.remove();
+}
+
+#[test]
+fn a_new_session_takes_what_the_user_trusts() {
+    let sandbox = Sandbox::new("ui-trust");
+    sandbox.session();
+    fs::create_dir(sandbox.work.join(".fi")).unwrap();
+    fs::write(sandbox.work.join(".fi/SYSTEM.md"), "the project's prompt").unwrap();
+    let mut terminal = Terminal::start(sandbox.fi(&["-c"]));
+    terminal.type_in("/new\r");
+    terminal.shows("not used, because");
+    let decided = json!({ sandbox.work.to_str().unwrap(): true });
+    fs::write(
+        sandbox.root.join("config/fi/trust.json"),
+        decided.to_string(),
+    )
+    .unwrap();
+    terminal.type_in("/new\r");
+    terminal.shows("session 3");
+    terminal.type_in("hi\r");
+    let request = sandbox.api.request();
+    assert!(request.contains("the project's prompt"), "{request}");
+    sandbox.api.reply(done());
+    settle(&terminal);
+    terminal.type_in("\u{4}");
+    assert_eq!(terminal.end().0, Some(0_i32));
     sandbox.remove();
 }

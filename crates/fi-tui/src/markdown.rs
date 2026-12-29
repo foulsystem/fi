@@ -37,8 +37,9 @@ pub(crate) fn render(source: &str, style: Style, frame: Frame, rows: &mut Vec<Ro
         links: Vec::new(),
         table: None,
     };
-    let options =
-        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    let options = Options::ENABLE_TABLES
+        .union(Options::ENABLE_STRIKETHROUGH)
+        .union(Options::ENABLE_TASKLISTS);
     for (event, range) in Parser::new_ext(&source, options).into_offset_iter() {
         writer.event(event, range, &source);
     }
@@ -481,4 +482,23 @@ fn fit(natural: &[usize], room: usize) -> Vec<usize> {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fit;
+
+    #[test]
+    fn the_narrow_columns_stay_and_the_wide_ones_share_the_rest() {
+        for (natural, room, widths) in [
+            (&[3, 4][..], 7, &[3, 4][..]),
+            (&[10], 4, &[4]),
+            (&[10, 10], 7, &[4, 3]),
+            (&[10, 10], 6, &[3, 3]),
+            (&[3, 10, 10], 10, &[3, 4, 3]),
+            (&[1, 10, 10], 8, &[1, 4, 3]),
+        ] {
+            assert_eq!(fit(natural, room), widths, "{natural:?} in {room}");
+        }
+    }
 }

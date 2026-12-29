@@ -3,8 +3,10 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! The UI with a script in place of fi, for `just tui`. A message gets an answer of forty long
-//! lines, piece by piece; `caught` panics on a thread that catches it, and `panic` ends the
-//! program by one. `SIGTERM` ends the UI, as in fi.
+//! lines, piece by piece. Other messages are for the tests of the terminal: `caught` panics on a
+//! thread that catches it, `panic` ends the program by one, `short` answers at once, `stay` works
+//! without a word, `burst` says much in a short time, and after `hold` the program does not end the
+//! UI when the user quits. `SIGTERM` ends the UI, as in fi.
 #![expect(
     clippy::unwrap_used,
     clippy::panic,
@@ -44,6 +46,7 @@ async fn main() {
     let ui = task::spawn_blocking(move || fi_tui::run(shown, asked));
     let say = |update| updates.send(update).unwrap();
     let mut pieces: Vec<String> = Vec::new();
+    let mut held = false;
     loop {
         tokio::select! {
             _ = stop.recv() => break,
@@ -54,12 +57,28 @@ async fn main() {
                         assert!(thread::spawn(|| panic!("caught")).join().is_err());
                         say(Update::Notice("caught it".to_owned()));
                     }
+                    "short" => {
+                        say(Update::Event(Event::Sent(text)));
+                        say(Update::Event(Event::Text("short answer".to_owned())));
+                    }
+                    "stay" => say(Update::Working(true)),
+                    "burst" => {
+                        for number in 1_u16..=300 {
+                            say(Update::Notice(format!("burst {number}")));
+                            time::sleep(Duration::from_millis(1)).await;
+                        }
+                    }
+                    "hold" => {
+                        held = true;
+                        say(Update::Notice("held".to_owned()));
+                    }
                     _ => {
                         pieces = answer();
                         say(Update::Working(true));
                         say(Update::Event(Event::Sent(text)));
                     }
                 },
+                Some(Command::Quit) if held => {}
                 Some(Command::Quit) | None => break,
                 Some(_) => {}
             },

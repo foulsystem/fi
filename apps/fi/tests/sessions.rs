@@ -15,19 +15,18 @@ use std::{
     io::{self, BufRead as _, BufReader, Read as _, Write as _},
     net::{Shutdown, TcpListener, TcpStream},
     os::{fd::OwnedFd, unix::net::UnixStream},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{self, Child, Command, Output, Stdio},
     sync::mpsc::{self, Receiver, Sender},
     thread,
-    time::{Duration, Instant},
 };
 
+use pty::{LIMIT, wait_for};
 use serde_json::{Value, json, value::RawValue};
 
+#[path = "../../../crates/fi-tui/tests/pty/mod.rs"]
+mod pty;
 mod ui;
-
-/// How long a condition is waited for.
-const LIMIT: Duration = Duration::from_secs(60);
 
 /// An API that takes one request at a time: the test reads it, then gives the reply.
 struct Api {
@@ -241,14 +240,6 @@ fn result(request: &str, call: &str) -> (String, bool) {
     (text.to_owned(), failed)
 }
 
-fn wait_for(mut done: impl FnMut() -> bool) {
-    let start = Instant::now();
-    while !done() {
-        assert!(start.elapsed() < LIMIT, "waited for too long");
-        thread::sleep(Duration::from_millis(10));
-    }
-}
-
 /// The exit code of an ended `fi`, its stdout and its stderr.
 fn finish(mut child: Child) -> (Option<i32>, String, String) {
     wait_for(|| child.try_wait().unwrap().is_some());
@@ -285,9 +276,15 @@ impl Sandbox {
     }
 
     fn fi(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_fi"));
+        let mut command = self.command(Path::new(env!("CARGO_BIN_EXE_fi")));
+        command.args(args);
         command
-            .args(args)
+    }
+
+    /// `program`, with the directories and the API of this test.
+    fn command(&self, program: &Path) -> Command {
+        let mut command = Command::new(program);
+        command
             .current_dir(&self.work)
             .env_clear()
             .env("PATH", "/usr/bin:/bin")

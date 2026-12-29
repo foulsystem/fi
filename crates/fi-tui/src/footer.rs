@@ -176,7 +176,11 @@ pub(crate) fn effort(effort: Effort) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::short;
+    use fi_core::Usage;
+    use ratatui::text::Line;
+
+    use super::{Footer, Totals, lines, short};
+    use crate::theme;
 
     #[test]
     fn tokens_are_short() {
@@ -185,12 +189,104 @@ mod tests {
             (999, "999"),
             (1200, "1.2k"),
             (9999, "10.0k"),
+            (10_499, "10k"),
             (46_400, "46k"),
+            (46_500, "47k"),
             (200_000, "200k"),
             (1_250_000, "1.3M"),
             (41_000_000, "41M"),
         ] {
             assert_eq!(short(tokens), text);
         }
+    }
+
+    fn footer() -> Footer {
+        Footer {
+            directory: "~/code".to_owned(),
+            model: "opus-5-6".to_owned(),
+            limit: 200_000,
+            ..Footer::default()
+        }
+    }
+
+    /// The line of the tokens and the model in `width` columns, after responses that took `usage`.
+    fn second(usage: Usage, width: usize) -> Line<'static> {
+        let mut totals = Totals::default();
+        totals.add(usage);
+        let [_, second] = lines(&footer(), &totals, width);
+        second
+    }
+
+    #[test]
+    fn only_tokens_that_were_used_are_counted() {
+        let none = Usage::default();
+        for (usage, left) in [
+            (none, ""),
+            (Usage { input: 10, ..none }, "↑10 "),
+            (Usage { output: 10, ..none }, "↓10 "),
+            (
+                Usage {
+                    cache_read: 10,
+                    ..none
+                },
+                "R10 CH100.0% ",
+            ),
+            (
+                Usage {
+                    cache_write: 10,
+                    ..none
+                },
+                "W10 CH0.0% ",
+            ),
+        ] {
+            let line = second(usage, 80).to_string();
+            let expected = format!("{left}0.0%/200k (auto) ");
+            assert!(line.starts_with(&expected), "{line}");
+        }
+    }
+
+    #[test]
+    fn the_model_gives_way_to_the_tokens() {
+        let usage = Usage {
+            input: 150_000,
+            ..Usage::default()
+        };
+        let left = "↑150k 75.0%/200k (auto)";
+        for (width, expected) in [
+            (40, format!("{left}  opus-5-6 • high")),
+            (39, format!("{left}  opus-5-6 • ...")),
+        ] {
+            assert_eq!(second(usage, width).to_string(), expected);
+        }
+        // The left side fits exactly, so it keeps its colours.
+        let exact = second(usage, left.chars().count());
+        assert_eq!(exact.to_string(), left);
+        assert_eq!(exact.spans[0].style.fg, Some(theme::DIM));
+        assert_eq!(exact.spans[1].style.fg, Some(theme::WARNING));
+    }
+
+    #[test]
+    fn a_context_near_its_limit_warns() {
+        for (input, color) in [
+            (140_000, theme::DIM),
+            (140_200, theme::WARNING),
+            (180_000, theme::WARNING),
+            (180_200, theme::ERROR),
+        ] {
+            let usage = Usage {
+                input,
+                ..Usage::default()
+            };
+            let line = second(usage, 80);
+            assert_eq!(line.spans[1].style.fg, Some(color), "{input}");
+        }
+    }
+
+    #[test]
+    fn the_context_is_unknown_after_a_compaction() {
+        let mut totals = Totals::default();
+        totals.compacted();
+        let [_, second] = lines(&footer(), &totals, 80);
+        assert!(second.to_string().starts_with("?/200k (auto) "), "{second}");
     }
 }

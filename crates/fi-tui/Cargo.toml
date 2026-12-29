@@ -27,6 +27,7 @@ unicode-segmentation.workspace = true
 unicode-width.workspace = true
 
 [dev-dependencies]
+rustix = { workspace = true, features = ["process", "pty", "termios"] }
 tokio = { workspace = true, features = ["signal"] }
 
 [lints]

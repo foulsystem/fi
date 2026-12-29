@@ -171,11 +171,10 @@ impl Prompt {
 
     /// Wraps the text for the last width, without drawing it.
     fn lay_out(&mut self, height: u16) {
-        if self.width > 0 && height > 0 {
-            // The editor learns its size from drawing alone, and draws what it was given.
-            let area = Rect::new(0, 0, self.width, height.min(64));
-            (&self.area).render(area, &mut Buffer::empty(area));
-        }
+        // The editor learns its size from drawing alone, and draws what it was given. Before the
+        // first width, it draws nothing and wraps nothing.
+        let area = Rect::new(0, 0, self.width, height.min(64));
+        (&self.area).render(area, &mut Buffer::empty(area));
     }
 
     /// The rows it takes in a window of `width`, at most `most`.

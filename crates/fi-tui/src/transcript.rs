@@ -7,7 +7,7 @@
 //! Rows are made only for the blocks that are looked at, so a long conversation costs what a short
 //! one does.
 
-use std::time::Instant;
+use std::{iter, time::Instant};
 
 use unicode_segmentation::UnicodeSegmentation as _;
 use unicode_width::UnicodeWidthStr as _;
@@ -136,22 +136,15 @@ impl Transcript {
                 row: at.row.min(last),
                 ..at
             }),
-            None => self.first_from(at.block + 1, now),
+            None => self.first_from(at.block, now),
         }
     }
 
     /// The rows from `top` on, at most `height`.
     fn down_from(&mut self, top: Position, height: usize, now: Instant) -> Vec<Position> {
-        let mut rows = vec![top];
-        let mut at = top;
-        while rows.len() < height
-            && let Some(next) = self.next(at, now)
-        {
-            rows.push(next);
-            at = next;
-        }
-        rows.truncate(height);
-        rows
+        iter::successors(Some(top), |&at| self.next(at, now))
+            .take(height)
+            .collect()
     }
 
     /// The last `height` rows.
@@ -190,7 +183,7 @@ impl Transcript {
             return;
         };
         for _ in 0..rows.unsigned_abs() {
-            let moved = if rows < 0 {
+            let moved = if rows.is_negative() {
                 self.previous(top, now)
             } else {
                 self.next(top, now)
@@ -338,15 +331,15 @@ fn lower(c: char) -> char {
 }
 
 fn matches_in(line: &[(char, Point)], query: &[char], matches: &mut Vec<(Point, Point)>) {
-    let mut start = 0;
-    while let Some(found) = line.get(start..start + query.len()) {
-        if found.iter().map(|&(c, _)| c).eq(query.iter().copied()) {
-            if let (Some(&(_, first)), Some(&(_, last))) = (found.first(), found.last()) {
-                matches.push((first, last));
-            }
-            start += query.len();
-        } else {
-            start += 1;
+    // Where the next match may start: matches do not overlap.
+    let mut next = 0;
+    for (start, found) in line.windows(query.len()).enumerate() {
+        if start >= next
+            && found.iter().map(|&(c, _)| c).eq(query.iter().copied())
+            && let (Some(&(_, first)), Some(&(_, last))) = (found.first(), found.last())
+        {
+            matches.push((first, last));
+            next = start + query.len();
         }
     }
 }
