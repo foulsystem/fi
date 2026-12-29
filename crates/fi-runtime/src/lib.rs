@@ -25,7 +25,7 @@ use fi_core::{
     ToolSpec, UserSide,
 };
 use fi_extension::Extensions;
-use fi_store::{Format, Record, Session, Store, StoreError};
+use fi_store::{Record, Session, Store, StoreError};
 use tracing::{Instrument as _, field, info_span};
 
 pub use compact::{Limits, compact};
@@ -51,8 +51,6 @@ pub enum StartError {
 /// What a new session is made of.
 #[derive(Debug, Clone, Copy)]
 pub struct NewSession<'a> {
-    /// How it is stored.
-    pub format: Format,
     /// Its working directory, absolute.
     pub cwd: &'a Path,
     /// The directory of the user's own files, absolute.
@@ -81,7 +79,7 @@ pub async fn start(
     // Before the session, so that a file that cannot be read leaves none.
     let (system, left) = system::prompt(new.cwd, new.user, new.skills, new.trust)?;
     let system = extensions.system(system).await;
-    let mut session = store.create(new.format, new.cwd, &system, new.specs)?;
+    let mut session = store.create(new.cwd, &system, new.specs)?;
     session.append(&Entry::Effort(new.effort))?;
     Ok((session, left))
 }
@@ -265,7 +263,7 @@ mod tests {
         Provider, ProviderId, Request, Stop, ToolResult, Turn, Usage,
     };
     use fi_extension::{Extension, Extensions, hook};
-    use fi_store::{Format, Session, Store, StoreError};
+    use fi_store::{Session, Store, StoreError};
     use serde_json::value::RawValue;
     use tokio::sync::{mpsc, watch};
 
@@ -330,7 +328,6 @@ mod tests {
         let store = Store::open(&dir).unwrap();
         let user = dir.join("user");
         let new = NewSession {
-            format: Format::Sqlite,
             cwd: &dir,
             user: &user,
             skills: &[],
@@ -390,9 +387,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("fi-runtime-{}-{name}", process::id()));
         drop(fs::remove_dir_all(&dir));
         let store = Store::open(&dir).unwrap();
-        let session = store
-            .create(Format::Sqlite, Path::new("/tmp"), "system", &[])
-            .unwrap();
+        let session = store.create(Path::new("/tmp"), "system", &[]).unwrap();
         (session, dir)
     }
 

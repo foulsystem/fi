@@ -13,7 +13,6 @@ use std::{
 use fi::log::Level;
 use fi_anthropic::{CacheLifetime, DEFAULT_MODEL};
 use fi_core::Effort;
-use fi_store::Format;
 use serde::{Deserialize, de::DeserializeOwned};
 
 /// Why the settings could not be read.
@@ -46,7 +45,6 @@ pub(crate) struct Config {
     pub(crate) effort: Effort,
     pub(crate) max_turns: NonZeroU32,
     pub(crate) compaction: Compaction,
-    pub(crate) store: Store,
     pub(crate) read: Read,
     pub(crate) anthropic: Anthropic,
     pub(crate) log: Log,
@@ -80,22 +78,6 @@ impl TryFrom<u64> for Tokens {
             Ok(Self(tokens))
         }
     }
-}
-
-/// `[store]`.
-#[derive(Debug, Default, PartialEq, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub(crate) struct Store {
-    #[serde(with = "FormatName")]
-    pub(crate) format: Format,
-}
-
-/// The names [`Format`] has in the file.
-#[derive(Deserialize)]
-#[serde(remote = "Format", rename_all = "lowercase")]
-enum FormatName {
-    Sqlite,
-    Jsonl,
 }
 
 /// `[read]`.
@@ -134,7 +116,6 @@ impl Default for Config {
             effort: Effort::Medium,
             max_turns: NonZeroU32::MIN.saturating_add(199),
             compaction: Compaction::default(),
-            store: Store::default(),
             read: Read::default(),
             anthropic: Anthropic::default(),
             log: Log::default(),
@@ -185,11 +166,10 @@ mod tests {
     use fi::log::Level;
     use fi_anthropic::CacheLifetime;
     use fi_core::Effort;
-    use fi_store::Format;
 
     use serde::de::DeserializeOwned;
 
-    use super::{Anthropic, Compaction, Config, ConfigError, Extension, Log, Read, Store, Tokens};
+    use super::{Anthropic, Compaction, Config, ConfigError, Extension, Log, Read, Tokens};
 
     /// Reads a `config.toml` that holds `text`, or none at all.
     fn read<T: DeserializeOwned + Default>(
@@ -217,9 +197,6 @@ mod tests {
                 limit: Tokens(200_000),
                 idle_limit: Tokens(100_000),
             },
-            store: Store {
-                format: Format::Sqlite,
-            },
             read: Read { skip_shown: true },
             anthropic: Anthropic {
                 cache: CacheLifetime::OneHour,
@@ -239,8 +216,6 @@ mod tests {
             [compaction]
             limit = 20000
             idle_limit = 30000
-            [store]
-            format = "jsonl"
             [read]
             skip_shown = false
             [anthropic]
@@ -255,9 +230,6 @@ mod tests {
             compaction: Compaction {
                 limit: Tokens(20_000),
                 idle_limit: Tokens(30_000),
-            },
-            store: Store {
-                format: Format::Jsonl,
             },
             read: Read { skip_shown: false },
             anthropic: Anthropic {
@@ -282,7 +254,7 @@ mod tests {
     fn an_error_names_what_is_wrong_and_the_file() {
         for (text, named) in [
             (r#"modle = "m""#, "modle"),
-            ("[store]\nfromat = \"jsonl\"", "fromat"),
+            ("[store]\nformat = \"sqlite\"", "store"),
             ("[wbe]", "wbe"),
             (r#"effort = "hihg""#, "hihg"),
             ("max_turns = 0", "max_turns = 0"),

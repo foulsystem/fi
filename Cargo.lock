@@ -1540,6 +1540,7 @@ dependencies = [
  "gungraun",
  "libsqlite3-sys",
  "proptest",
+ "serde",
  "serde_json",
  "thiserror 2.0.24",
  "tracing",

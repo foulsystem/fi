@@ -1,0 +1,121 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! What is computed from an entry and stored beside it: its estimated size, its text for the
+//! search, and the title of its session.
+
+use diesel::{
+    QueryResult, RunQueryDsl as _, SqliteConnection, sql_query,
+    sql_types::{BigInt, Nullable, Text},
+};
+use fi_core::{Compaction, Content, Entry, Part};
+
+/// The way of estimating that `estimate` follows, as `entry.estimator` says it.
+const ESTIMATOR: i64 = 1;
+/// The most characters of a title.
+const TITLE: usize = 80;
+
+/// Stores what is computed from entry `id` of session `session`. Raw SQL, since `v3` calls it on
+/// the tables of its own version.
+pub(crate) fn store(
+    connection: &mut SqliteConnection,
+    session: i64,
+    id: i64,
+    entry: &Entry,
+) -> QueryResult<()> {
+    if let Some(estimate) = estimate(entry) {
+        sql_query("update entry set estimated_message_tokens = ?, estimator = ? where id = ?")
+            .bind::<BigInt, _>(estimate)
+            .bind::<BigInt, _>(ESTIMATOR)
+            .bind::<BigInt, _>(id)
+            .execute(connection)?;
+    }
+    if let Some(text) = searched(entry) {
+        sql_query("insert into search (rowid, text) values (?, ?)")
+            .bind::<BigInt, _>(id)
+            .bind::<Text, _>(text)
+            .execute(connection)?;
+    }
+    if let Some(title) = title(entry) {
+        // The first one stays.
+        sql_query("update session set title = coalesce(title, ?) where id = ?")
+            .bind::<Nullable<Text>, _>(Some(title))
+            .bind::<BigInt, _>(session)
+            .execute(connection)?;
+    }
+    Ok(())
+}
+
+/// The title a session gets when `entry` is its first message of the user.
+fn title(entry: &Entry) -> Option<String> {
+    let Entry::User(ref content) = *entry else {
+        return None;
+    };
+    let line = first_text(content)?.lines().next().unwrap_or_default();
+    Some(
+        line.chars()
+            .filter(|character| !character.is_control())
+            .take(TITLE)
+            .collect(),
+    )
+}
+
+/// What the search finds `entry` by: what the user or the model wrote.
+fn searched(entry: &Entry) -> Option<String> {
+    let text: String = match *entry {
+        Entry::User(ref content) => first_text(content)?.to_owned(),
+        Entry::Assistant { ref parts, .. } => parts
+            .iter()
+            .filter_map(|part| match *part {
+                Part::Text(ref text) => Some(text.as_str()),
+                Part::Call(_) => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Entry::Results(_) | Entry::Effort(_) | Entry::Compaction(_) => return None,
+    };
+    (!text.is_empty()).then_some(text)
+}
+
+fn first_text(content: &[Content]) -> Option<&str> {
+    content.iter().find_map(|content| match *content {
+        Content::Text(ref text) => Some(text.as_str()),
+        Content::Media { .. } => None,
+    })
+}
+
+/// About how many tokens the model reads for `entry`: one for 2.24 bytes. `None` when that cannot
+/// be told from its bytes.
+fn estimate(entry: &Entry) -> Option<i64> {
+    let bytes: usize = match *entry {
+        Entry::User(ref content) => text_bytes(content)?,
+        Entry::Assistant { ref parts, .. } => parts
+            .iter()
+            .map(|part| match *part {
+                Part::Text(ref text) => text.len(),
+                Part::Call(ref call) => call.name.len().saturating_add(call.input.get().len()),
+            })
+            .sum(),
+        Entry::Results(ref results) => results
+            .iter()
+            .map(|result| text_bytes(&result.content))
+            .sum::<Option<usize>>()?,
+        Entry::Compaction(Compaction::View(ref view)) => view.len(),
+        Entry::Compaction(Compaction::Native { ref native, .. }) => native.get().len(),
+        Entry::Effort(_) => return None,
+    };
+    // 2.24 is 56 / 25.
+    i64::try_from(bytes.saturating_mul(25).div_ceil(56)).ok()
+}
+
+/// The bytes of `content`, or `None` with a media in it.
+fn text_bytes(content: &[Content]) -> Option<usize> {
+    content
+        .iter()
+        .map(|content| match *content {
+            Content::Text(ref text) => Some(text.len()),
+            Content::Media { .. } => None,
+        })
+        .sum()
+}

@@ -11,7 +11,7 @@ use fi_core::{
     ToolResult, Tools,
 };
 use fi_extension::{Extension, Extensions, hook};
-use fi_store::{Format, Session, Store};
+use fi_store::{Session, Store};
 use fi_tools::Shown;
 use proptest::prelude::*;
 use serde_json::{Value, json};
@@ -232,7 +232,6 @@ async fn session(scratch: &Scratch, extensions: &Arc<Extensions>) -> (Session, T
     let store = Store::open(&scratch.0.join("data")).unwrap();
     let user = scratch.0.join("user");
     let new = NewSession {
-        format: Format::Sqlite,
         cwd: &cwd,
         user: &user,
         skills: &[],

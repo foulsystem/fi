@@ -17,7 +17,7 @@ use fi_core::{
 };
 use fi_extension::Extensions;
 use fi_runtime::{Extended, Limits, NewSession, Queue, Toolbox, Trust, User, When};
-use fi_store::{Format, Store};
+use fi_store::Store;
 use serde_json::{json, value::RawValue};
 use tokio::sync::{mpsc, watch};
 
@@ -89,7 +89,6 @@ async fn the_log_holds_no_thinking_and_no_message_that_waited() {
     let store = Store::open(&scratch.join("data")).unwrap();
     let user = scratch.join("config");
     let new = NewSession {
-        format: Format::Sqlite,
         cwd: &cwd,
         user: &user,
         skills: &[],

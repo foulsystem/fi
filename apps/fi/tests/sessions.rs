@@ -686,78 +686,75 @@ fn rows(request: &str, call: &str) -> Vec<(i64, String)> {
 }
 
 #[test]
-fn recall_finds_what_the_session_holds_in_both_formats() {
-    for format in ["sqlite", "jsonl"] {
-        let sandbox = Sandbox::new(&format!("recall-{format}"));
-        let config = sandbox.root.join("config/fi/config.toml");
-        let settings = format!("[compaction]\nlimit = 20000\n[store]\nformat = \"{format}\"\n");
-        fs::write(config, settings).unwrap();
-        let asked = r#"remember it's "quoted""#;
-        let (code, said, _) = sandbox.answered(
-            &mut sandbox.fi(&[asked]),
-            &[nu("c", "'the zebra ' + 'output'"), large(&done())],
-        );
-        assert_eq!(code, Some(0_i32), "{said}");
+fn recall_finds_what_the_session_holds() {
+    let sandbox = Sandbox::new("recall");
+    let config = sandbox.root.join("config/fi/config.toml");
+    fs::write(config, "[compaction]\nlimit = 20000\n").unwrap();
+    let asked = r#"remember it's "quoted""#;
+    let (code, said, _) = sandbox.answered(
+        &mut sandbox.fi(&[asked]),
+        &[nu("c", "'the zebra ' + 'output'"), large(&done())],
+    );
+    assert_eq!(code, Some(0_i32), "{said}");
 
-        let search = |call: &str| nu(call, "recall 'ZEBRA OUTPUT' | to json --raw");
-        // Calls the tool refuses, which are stored all the same.
-        let (code, said, requests) = sandbox.answered(
-            &mut sandbox.fi(&["-c", "recall it"]),
-            &[
-                called("list", "nu", &json!({"command": ["ls"]})),
-                called("bare", "nu", &json!("ls")),
-                search("first"),
-                search("again"),
-                nu("quoted", r#"recall r#'it's "quoted"'# | to json --raw"#),
-                nu("back", r"recall '(z)ebra out(p)ut|(\w)\3' | to json --raw"),
-                nu("number", "recall 4"),
-                nu("calls", "recall 3"),
-                nu("absent", "recall 'walrus'"),
-                nu("unknown", "recall 99"),
-                done(),
-            ],
-        );
-        assert_eq!(code, Some(0_i32), "{said}");
-        // The last response was too large, so the output left the context before this prompt.
-        assert!(said.contains("compacted 30005 tokens into "), "{said}");
-        let first: &String = &requests[0];
-        assert!(first.contains("This session was compacted."), "{first}");
-        assert!(!first.contains("the zebra output"), "{first}");
-        let last = requests.last().unwrap();
-        // Neither a search nor what one gave is found by the next.
-        for call in ["first", "again"] {
-            assert_eq!(rows(last, call), [(4, "output".to_owned())], "{format}");
-        }
-        assert_eq!(rows(last, "quoted"), [(2, "user".to_owned())]);
-        // A backreference keeps its number.
-        assert!(rows(last, "back").contains(&(4, "output".to_owned())));
-        let (shown, failed) = result(last, "number");
-        assert!(
-            !failed
-                && shown.contains(
-                    "#4 output\n[nu {\"command\":\"'the zebra ' + 'output'\"}]\nthe zebra output"
-                ),
-            "{shown}"
-        );
-        let (calls, failed) = result(last, "calls");
-        assert!(!failed && calls.contains("\n[results: #4]"), "{calls}");
-        let (absent, failed) = result(last, "absent");
-        assert!(
-            !failed && absent.contains("no entry matches walrus"),
-            "{absent}"
-        );
-        let (unknown, failed) = result(last, "unknown");
-        assert!(failed && unknown.contains("no entry 99"), "{unknown}");
-
-        // Each call gives two entries that match: the call, then its output.
-        let mut replies: Vec<String> = (0..26_u8)
-            .map(|call| nu(&format!("needle{call}"), "'needle'"))
-            .collect();
-        replies.extend([nu("many", "recall 'needle' | to json --raw"), done()]);
-        let (code, said, requests) = sandbox.answered(&mut sandbox.fi(&["-c", "many"]), &replies);
-        assert_eq!(code, Some(0_i32), "{said}");
-        let last = requests.last().unwrap();
-        assert_eq!(rows(last, "many").len(), 52);
-        sandbox.remove();
+    let search = |call: &str| nu(call, "recall 'ZEBRA OUTPUT' | to json --raw");
+    // Calls the tool refuses, which are stored all the same.
+    let (code, said, requests) = sandbox.answered(
+        &mut sandbox.fi(&["-c", "recall it"]),
+        &[
+            called("list", "nu", &json!({"command": ["ls"]})),
+            called("bare", "nu", &json!("ls")),
+            search("first"),
+            search("again"),
+            nu("quoted", r#"recall r#'it's "quoted"'# | to json --raw"#),
+            nu("back", r"recall '(z)ebra out(p)ut|(\w)\3' | to json --raw"),
+            nu("number", "recall 4"),
+            nu("calls", "recall 3"),
+            nu("absent", "recall 'walrus'"),
+            nu("unknown", "recall 99"),
+            done(),
+        ],
+    );
+    assert_eq!(code, Some(0_i32), "{said}");
+    // The last response was too large, so the output left the context before this prompt.
+    assert!(said.contains("compacted 30005 tokens into "), "{said}");
+    let first: &String = &requests[0];
+    assert!(first.contains("This session was compacted."), "{first}");
+    assert!(!first.contains("the zebra output"), "{first}");
+    let last = requests.last().unwrap();
+    // Neither a search nor what one gave is found by the next.
+    for call in ["first", "again"] {
+        assert_eq!(rows(last, call), [(4, "output".to_owned())]);
     }
+    assert_eq!(rows(last, "quoted"), [(2, "user".to_owned())]);
+    // A backreference keeps its number.
+    assert!(rows(last, "back").contains(&(4, "output".to_owned())));
+    let (shown, failed) = result(last, "number");
+    assert!(
+        !failed
+            && shown.contains(
+                "#4 output\n[nu {\"command\":\"'the zebra ' + 'output'\"}]\nthe zebra output"
+            ),
+        "{shown}"
+    );
+    let (calls, failed) = result(last, "calls");
+    assert!(!failed && calls.contains("\n[results: #4]"), "{calls}");
+    let (absent, failed) = result(last, "absent");
+    assert!(
+        !failed && absent.contains("no entry matches walrus"),
+        "{absent}"
+    );
+    let (unknown, failed) = result(last, "unknown");
+    assert!(failed && unknown.contains("no entry 99"), "{unknown}");
+
+    // Each call gives two entries that match: the call, then its output.
+    let mut replies: Vec<String> = (0..26_u8)
+        .map(|call| nu(&format!("needle{call}"), "'needle'"))
+        .collect();
+    replies.extend([nu("many", "recall 'needle' | to json --raw"), done()]);
+    let (code, said, requests) = sandbox.answered(&mut sandbox.fi(&["-c", "many"]), &replies);
+    assert_eq!(code, Some(0_i32), "{said}");
+    let last = requests.last().unwrap();
+    assert_eq!(rows(last, "many").len(), 52);
+    sandbox.remove();
 }

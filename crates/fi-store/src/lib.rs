@@ -2,9 +2,10 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Sessions and their entries, in `SQLite` or as JSON lines, and the directory of each session.
+//! Sessions and their entries, in `SQLite`, and the directory of each session.
 
-mod jsonl;
+mod derived;
+mod entries;
 mod sqlite;
 
 use std::{
@@ -22,19 +23,8 @@ use serde_json::value::RawValue;
 use tracing::info;
 use uuid::Uuid;
 
-/// The file of a session directory that the process using the session holds locked. It is
-/// modified when the lock is taken.
+/// The file of a session directory that the process using the session holds locked.
 const LOCK: &str = "lock";
-
-/// How a session is stored.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Format {
-    /// In `fi.db`, with the other sessions.
-    #[default]
-    Sqlite,
-    /// In `session.jsonl`, in the directory of the session.
-    Jsonl,
-}
 
 /// Why the store failed.
 #[derive(Debug, thiserror::Error)]
@@ -67,6 +57,15 @@ pub enum StoreError {
         /// The one this fi reads.
         reads: i64,
     },
+    /// The database could not be copied before its upgrade.
+    #[error("cannot copy {} before its upgrade", path.display())]
+    Copy {
+        /// The database.
+        path: PathBuf,
+        /// Why.
+        #[source]
+        source: Box<dyn Error + Send + Sync>,
+    },
     /// The working directory cannot be stored as text.
     #[error("the working directory {} is not UTF-8", .0.display())]
     Cwd(PathBuf),
@@ -86,7 +85,7 @@ pub enum StoreError {
     #[error("no session {0}")]
     NoSession(i64),
     /// An entry says it was written at a time that cannot be.
-    #[error("an entry was written {0} seconds after 1970")]
+    #[error("an entry was written {0} milliseconds after 1970")]
     Time(u64),
     /// The session has no entry with this number.
     #[error("entry {entry} is not of session {session}")]
@@ -125,6 +124,9 @@ pub enum StoreError {
     /// The session could not be created.
     #[error("cannot create a session")]
     Create(#[source] Box<dyn Error + Send + Sync>),
+    /// That the session is continued could not be stored.
+    #[error("cannot continue the session")]
+    Resume(#[source] Box<dyn Error + Send + Sync>),
     /// Something could not be written as JSON.
     #[error("cannot encode as JSON")]
     Encode(#[source] serde_json::Error),
@@ -145,7 +147,7 @@ pub enum StoreError {
     },
 }
 
-/// What a new session is stored with, in every format.
+/// What a new session is stored with.
 #[derive(Clone, Copy, Debug)]
 struct NewSession<'a> {
     id: i64,
@@ -167,7 +169,7 @@ struct Stored {
     tools: String,
 }
 
-/// An entry of a history as stored: its number, when in seconds since 1970, its kind and its body.
+/// An entry of a history as stored: its number, when in milliseconds since 1970, its kind and its body.
 type Row = (i64, u64, String, String);
 
 /// An entry of a session, with where and when it was stored.
@@ -175,7 +177,7 @@ type Row = (i64, u64, String, String);
 pub struct Record {
     /// Its number.
     pub id: i64,
-    /// When it was stored, to the second.
+    /// When it was stored, to the millisecond.
     pub created_at: SystemTime,
     /// The entry.
     pub entry: Entry,
@@ -185,6 +187,8 @@ pub struct Record {
 #[derive(Debug)]
 pub struct Store {
     database: sqlite::Database,
+    /// Where `fi.db` is.
+    data: PathBuf,
     /// Where the sessions have their directories.
     sessions: PathBuf,
 }
@@ -206,17 +210,20 @@ impl Store {
                 source,
             })?;
         let database = sqlite::Database::open(dir.join("fi.db"))?;
-        Ok(Self { database, sessions })
+        Ok(Self {
+            database,
+            data: dir.to_owned(),
+            sessions,
+        })
     }
 
-    /// Creates a session, stored in `format`, with what starts every one of its requests.
+    /// Creates a session, with what starts every one of its requests.
     ///
     /// # Errors
     ///
     /// When `cwd` is not UTF-8, or the session cannot be stored.
     pub fn create(
         self,
-        format: Format,
         cwd: &Path,
         system: &str,
         tools: &[ToolSpec],
@@ -235,10 +242,7 @@ impl Store {
             system,
             tools: &specs,
         };
-        let journal = match format {
-            Format::Sqlite => Backend::Sqlite(self.database.create(&new)?),
-            Format::Jsonl => Backend::Jsonl(jsonl::Journal::create(&directory, &new)?),
-        };
+        let journal = self.database.create(&new)?;
         Ok(Session {
             journal,
             id,
@@ -251,29 +255,24 @@ impl Store {
         })
     }
 
-    /// Continues session `id`, in the format it is stored in.
+    /// Continues session `id`.
     ///
     /// # Errors
     ///
     /// When there is no such session, another process uses it, or it cannot be read.
     pub fn resume(self, id: i64) -> Result<Session, StoreError> {
-        let (lock, format) = self.claim(id)?;
+        let (lock, stored) = self.claim(id)?;
+        if !stored {
+            return Err(StoreError::NoSession(id));
+        }
         let directory: PathBuf = self.directory(id);
-        let (journal, stored) = match format.ok_or(StoreError::NoSession(id))? {
-            Format::Sqlite => {
-                let stored: Stored = self.database.stored(id)?;
-                (Backend::Sqlite(self.database.journal(id)), stored)
-            }
-            Format::Jsonl => {
-                let journal = jsonl::Journal::at(&directory);
-                let stored: Stored = journal.stored()?;
-                (Backend::Jsonl(journal), stored)
-            }
-        };
+        let stored: Stored = self.database.stored(id)?;
         let uuid =
             Uuid::parse_str(&stored.uuid).map_err(|source| StoreError::Context(source.into()))?;
         let tools: Vec<ToolSpec> = serde_json::from_str(&stored.tools)
             .map_err(|source| StoreError::Context(source.into()))?;
+        self.database.resumed(id)?;
+        let journal = self.database.journal(id);
         Ok(Session {
             journal,
             id,
@@ -286,7 +285,7 @@ impl Store {
         })
     }
 
-    /// The number of the session of the directory `cwd` used last, among those that can be read.
+    /// The number of the session of the directory `cwd` used last.
     ///
     /// # Errors
     ///
@@ -296,76 +295,41 @@ impl Store {
         let Some(cwd) = cwd.to_str() else {
             return Ok(None);
         };
-        let failed = |source: io::Error| StoreError::List(source.into());
-        let mut sessions: Vec<i64> = self.database.sessions_of(cwd)?;
-        for entry in fs::read_dir(&self.sessions).map_err(failed)? {
-            let directory: PathBuf = entry.map_err(failed)?.path();
-            let name = directory.file_name().and_then(|name| name.to_str());
-            let Some(id) = name.and_then(|name| name.parse().ok()) else {
-                continue;
-            };
-            if jsonl::Journal::at(&directory)
-                .stored()
-                .is_ok_and(|stored| stored.cwd == cwd)
-            {
-                sessions.push(id);
-            }
-        }
-        // By when it was used, then by number. One without a lock has no time, which is first.
-        let mut used: Vec<(Option<SystemTime>, i64)> = sessions
-            .into_iter()
-            .map(|id| {
-                let lock = fs::metadata(self.directory(id).join(LOCK));
-                (lock.and_then(|lock| lock.modified()).ok(), id)
-            })
-            .collect();
-        used.sort_unstable();
-        Ok(used
-            .into_iter()
-            .rev()
-            .map(|(_, id)| id)
-            .find(|&id| self.context(id).is_ok()))
+        self.database.latest(cwd)
     }
 
-    /// Deletes session `id`: from its store, then its directory. It also finishes a deletion that
-    /// was interrupted.
+    /// Deletes session `id`: from the database, then its directory. It also finishes a deletion
+    /// that was interrupted.
     ///
     /// # Errors
     ///
     /// When there is no such session, another process uses it, or it cannot be deleted.
     pub fn remove(self, id: i64) -> Result<(), StoreError> {
-        let (_lock, format) = self.claim(id)?;
-        let directory: PathBuf = self.directory(id);
-        let failed = |source: io::Error| StoreError::Remove {
+        let (_lock, stored) = self.claim(id)?;
+        if stored {
+            self.database.remove(id)?;
+        }
+        fs::remove_dir_all(self.directory(id)).map_err(|source| StoreError::Remove {
             id,
             source: source.into(),
-        };
-        match format {
-            Some(Format::Sqlite) => self.database.remove(id)?,
-            // First, so that what is left of an interrupted deletion is no session.
-            Some(Format::Jsonl) => fs::remove_file(directory.join(jsonl::FILE)).map_err(failed)?,
-            None => {}
-        }
-        fs::remove_dir_all(&directory).map_err(failed)?;
-        if format == Some(Format::Jsonl) {
-            return Ok(());
-        }
-        self.database
-            .clean()
+        })?;
+        // The copies hold the text too, and go even if the database cannot be cleaned.
+        sqlite::remove_copies(&self.data)
+            .map_err(Box::from)
+            .and_then(|()| self.database.clean())
             .map_err(|source| StoreError::Traces { id, source })
     }
 
-    /// Writes every entry of session `id` to `out`, as the lines of its `session.jsonl`. It does
-    /// not take the session.
+    /// Writes every entry of session `id` to `out`, as JSON lines. It does not take the session.
     ///
     /// # Errors
     ///
     /// When there is no such session, it cannot be read, or `out` cannot be written.
     pub fn export(&self, id: i64, out: &mut impl Write) -> Result<(), StoreError> {
-        match self.format(id)?.ok_or(StoreError::NoSession(id))? {
-            Format::Sqlite => self.database.export(id, out)?,
-            Format::Jsonl => jsonl::Journal::at(&self.directory(id)).export(out)?,
+        if !self.database.has(id)? {
+            return Err(StoreError::NoSession(id));
         }
+        self.database.export(id, out)?;
         out.flush().map_err(StoreError::Write)
     }
 
@@ -373,25 +337,16 @@ impl Store {
         self.sessions.join(id.to_string())
     }
 
-    /// Where session `id` is stored: the database, else its `session.jsonl`.
-    fn format(&self, id: i64) -> Result<Option<Format>, StoreError> {
-        Ok(if self.database.has(id)? {
-            Some(Format::Sqlite)
-        } else if jsonl::Journal::at(&self.directory(id)).exists() {
-            Some(Format::Jsonl)
-        } else {
-            None
-        })
-    }
-
-    /// Takes a session, and says where it is stored: nowhere when its deletion was interrupted. All
+    /// Takes a session, and says whether it is stored: not when its deletion was interrupted. All
     /// that is read of it is read after this.
-    fn claim(&self, id: i64) -> Result<(File, Option<Format>), StoreError> {
+    fn claim(&self, id: i64) -> Result<(File, bool), StoreError> {
         let directory: PathBuf = self.directory(id);
         // A session of the database may have lost its directory. A number with no session gets
         // none.
         if !directory.is_dir() {
-            self.format(id)?.ok_or(StoreError::NoSession(id))?;
+            if !self.database.has(id)? {
+                return Err(StoreError::NoSession(id));
+            }
             DirBuilder::new()
                 .recursive(true)
                 .mode(0o700)
@@ -402,16 +357,7 @@ impl Store {
                 })?;
         }
         let lock = lock(id, &directory)?;
-        Ok((lock, self.format(id)?))
-    }
-
-    /// The context of session `id`, read without taking it.
-    fn context(&self, id: i64) -> Result<Vec<Entry>, StoreError> {
-        let stored = match self.format(id)?.ok_or(StoreError::NoSession(id))? {
-            Format::Sqlite => self.database.context(id)?,
-            Format::Jsonl => jsonl::Journal::at(&self.directory(id)).context()?,
-        };
-        stored.into_iter().map(decode).collect()
+        Ok((lock, self.database.has(id)?))
     }
 
     /// Takes a number for a new session by creating its directory, which only one process can do.
@@ -434,17 +380,10 @@ impl Store {
     }
 }
 
-/// Where the entries of a session are.
-#[derive(Debug)]
-enum Backend {
-    Sqlite(sqlite::Journal),
-    Jsonl(jsonl::Journal),
-}
-
 /// One session, and the journal of its loop.
 #[derive(Debug)]
 pub struct Session {
-    journal: Backend,
+    journal: sqlite::Journal,
     id: i64,
     uuid: Uuid,
     directory: PathBuf,
@@ -474,7 +413,6 @@ fn lock(id: i64, directory: &Path) -> Result<File, StoreError> {
         Err(TryLockError::WouldBlock) => return Err(StoreError::InUse(id)),
         Err(TryLockError::Error(source)) => return Err(failed(source)),
     }
-    file.set_modified(SystemTime::now()).map_err(failed)?;
     Ok(file)
 }
 
@@ -504,10 +442,7 @@ impl Session {
     ///
     /// When the session has no entry `to`, or it cannot be read.
     pub fn history(&self, to: Option<i64>) -> Result<Vec<Record>, StoreError> {
-        let stored: Vec<Row> = match self.journal {
-            Backend::Sqlite(ref journal) => journal.history(to)?,
-            Backend::Jsonl(ref journal) => journal.history(to)?,
-        };
+        let stored: Vec<Row> = self.journal.history(to)?;
         if let Some(to) = to
             && stored.is_empty()
         {
@@ -515,13 +450,13 @@ impl Session {
         }
         stored
             .into_iter()
-            .map(|(id, seconds, kind, body)| {
-                let since = Duration::from_secs(seconds);
+            .map(|(id, millis, kind, body)| {
+                let since = Duration::from_millis(millis);
                 Ok(Record {
                     id,
                     created_at: UNIX_EPOCH
                         .checked_add(since)
-                        .ok_or(StoreError::Time(seconds))?,
+                        .ok_or(StoreError::Time(millis))?,
                     entry: decode((kind, body))?,
                 })
             })
@@ -534,11 +469,7 @@ impl Session {
     ///
     /// When the session has no such entry, or the head cannot be stored.
     pub fn branch(&mut self, entry: i64) -> Result<(), StoreError> {
-        let moved: bool = match self.journal {
-            Backend::Sqlite(ref journal) => journal.branch(entry)?,
-            Backend::Jsonl(ref journal) => journal.branch(entry)?,
-        };
-        if moved {
+        if self.journal.branch(entry)? {
             Ok(())
         } else {
             Err(self.no_entry(entry))
@@ -573,11 +504,7 @@ impl Journal for Session {
     type Error = StoreError;
 
     fn context(&self) -> Result<Vec<Entry>, StoreError> {
-        let stored = match self.journal {
-            Backend::Sqlite(ref journal) => journal.context()?,
-            Backend::Jsonl(ref journal) => journal.context()?,
-        };
-        stored.into_iter().map(decode).collect()
+        self.journal.context()?.into_iter().map(decode).collect()
     }
 
     fn append(&mut self, entry: &Entry) -> Result<(), StoreError> {
@@ -587,10 +514,7 @@ impl Journal for Session {
         let tagged: BTreeMap<&str, &RawValue> =
             serde_json::from_str(&json).map_err(StoreError::Encode)?;
         for (kind, body) in tagged {
-            let entry: i64 = match self.journal {
-                Backend::Sqlite(ref mut journal) => journal.append(kind, body)?,
-                Backend::Jsonl(ref journal) => journal.append(kind, body)?,
-            };
+            let entry: i64 = self.journal.append(entry, kind, body)?;
             info!(entry, kind, "stored");
         }
         Ok(())
@@ -602,10 +526,11 @@ mod properties;
 
 #[cfg(test)]
 mod tests {
+    mod derived;
+    mod tokens;
+
     use std::{
-        collections::BTreeMap,
-        fs::{self, File},
-        io::Write as _,
+        fs,
         os::unix::fs::PermissionsExt as _,
         path::{Path, PathBuf},
         process,
@@ -624,14 +549,13 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        Format, Session, Store, StoreError,
+        Session, Store, StoreError,
         sqlite::schema::{entry, session},
     };
 
-    /// A directory that does not exist yet, removed when dropped, and the format of its sessions.
+    /// A directory that does not exist yet, removed when dropped.
     pub(crate) struct Scratch {
-        path: PathBuf,
-        format: Format,
+        pub(crate) path: PathBuf,
     }
 
     /// What a session holds, read without the store.
@@ -642,20 +566,21 @@ mod tests {
         kinds: Vec<String>,
     }
 
+    /// A new session of `store` in `/tmp`.
+    fn create(store: Store, tools: &[ToolSpec]) -> Result<Session, StoreError> {
+        store.create(Path::new("/tmp"), "system", tools)
+    }
+
     impl Scratch {
-        pub(crate) fn new(name: &str, format: Format) -> Self {
+        pub(crate) fn new(name: &str) -> Self {
             let id = process::id();
-            let path = std::env::temp_dir().join(format!("fi-store-{id}-{name}-{format:?}"));
+            let path = std::env::temp_dir().join(format!("fi-store-{id}-{name}"));
             drop(fs::remove_dir_all(&path));
-            Self { path, format }
+            Self { path }
         }
 
         pub(crate) fn session(&self) -> Session {
-            self.create(Store::open(&self.path).unwrap(), &[]).unwrap()
-        }
-
-        fn create(&self, store: Store, tools: &[ToolSpec]) -> Result<Session, StoreError> {
-            store.create(self.format, Path::new("/tmp"), "system", tools)
+            create(Store::open(&self.path).unwrap(), &[]).unwrap()
         }
 
         fn store(&self) -> Store {
@@ -666,7 +591,7 @@ mod tests {
             self.store().resume(id)
         }
 
-        fn latest(&self, cwd: &str) -> Option<i64> {
+        pub(crate) fn latest(&self, cwd: &str) -> Option<i64> {
             self.store().latest(Path::new(cwd)).unwrap()
         }
 
@@ -691,57 +616,29 @@ mod tests {
         }
 
         /// A connection of its own to the database.
-        fn database(&self) -> SqliteConnection {
+        pub(crate) fn database(&self) -> SqliteConnection {
             let path = self.path.join("fi.db");
             SqliteConnection::establish(path.to_str().unwrap()).unwrap()
         }
 
-        /// The file of a session stored as JSON lines.
-        fn file(&self, id: i64) -> PathBuf {
-            self.path.join(format!("sessions/{id}/session.jsonl"))
-        }
-
         fn written(&self, id: i64) -> Written {
-            match self.format {
-                Format::Sqlite => {
-                    let mut database = self.database();
-                    let (uuid, system, tools): (String, String, String) = session::table
-                        .find(id)
-                        .select((session::uuid, session::system, session::tools))
-                        .first(&mut database)
-                        .unwrap();
-                    let kinds: Vec<String> = entry::table
-                        .filter(entry::session.eq(id))
-                        .order(entry::id)
-                        .select(entry::kind)
-                        .load(&mut database)
-                        .unwrap();
-                    Written {
-                        uuid: uuid.parse().unwrap(),
-                        system,
-                        tools,
-                        kinds,
-                    }
-                }
-                Format::Jsonl => {
-                    let file = fs::read_to_string(self.file(id)).unwrap();
-                    let mut lines = file.lines().map(|line| {
-                        serde_json::from_str::<BTreeMap<String, Box<RawValue>>>(line).unwrap()
-                    });
-                    let header = lines.next().unwrap();
-                    let string =
-                        |field: &str| serde_json::from_str::<String>(header[field].get()).unwrap();
-                    let kinds: Vec<String> = lines
-                        .flat_map(BTreeMap::into_keys)
-                        .filter(|key| !["id", "parent", "created_at"].contains(&key.as_str()))
-                        .collect();
-                    Written {
-                        uuid: string("uuid").parse().unwrap(),
-                        system: string("system"),
-                        tools: header["tools"].get().to_owned(),
-                        kinds,
-                    }
-                }
+            let mut database = self.database();
+            let (uuid, system, tools): (String, String, String) = session::table
+                .find(id)
+                .select((session::uuid, session::system, session::tools))
+                .first(&mut database)
+                .unwrap();
+            let kinds: Vec<String> = entry::table
+                .filter(entry::session.eq(id))
+                .order(entry::id)
+                .select(entry::kind)
+                .load(&mut database)
+                .unwrap();
+            Written {
+                uuid: uuid.parse().unwrap(),
+                system,
+                tools,
+                kinds,
             }
         }
     }
@@ -756,7 +653,7 @@ mod tests {
         RawValue::from_string(json.to_owned()).unwrap()
     }
 
-    fn text(text: &str) -> Entry {
+    pub(crate) fn text(text: &str) -> Entry {
         Entry::User(vec![Content::Text(text.to_owned())])
     }
 
@@ -813,46 +710,6 @@ mod tests {
         ]
     }
 
-    /// Runs each test on each format.
-    macro_rules! on_each_format {
-        ($($test:ident),* $(,)?) => {
-            mod sqlite {
-                $(#[test]
-                fn $test() {
-                    super::$test(crate::Format::Sqlite);
-                })*
-            }
-            mod jsonl {
-                $(#[test]
-                fn $test() {
-                    super::$test(crate::Format::Jsonl);
-                })*
-            }
-        };
-    }
-
-    on_each_format!(
-        every_kind_of_entry_comes_back_as_stored,
-        the_context_starts_at_the_last_compaction,
-        two_sessions_do_not_see_each_other,
-        the_preamble_is_stored,
-        the_provider_gets_the_stored_uuid,
-        a_new_directory_has_mode_0700,
-        two_stores_give_different_numbers_and_directories,
-        a_number_whose_directory_exists_is_skipped,
-        a_session_without_a_place_for_its_directory_is_refused,
-        the_directory_of_a_session_has_mode_0700,
-        a_newer_version_is_refused,
-        a_resumed_session_is_the_one_that_was_left,
-        a_session_in_use_is_refused,
-        a_number_with_no_session_is_refused,
-        latest_is_the_session_of_the_directory_used_last,
-        a_branch_goes_on_from_an_older_entry,
-        a_removed_session_leaves_nothing_behind,
-        an_interrupted_deletion_can_be_finished,
-        the_history_goes_through_compactions_along_one_branch,
-    );
-
     /// What a session is, as the loop and the runtime see it.
     fn seen(session: &Session) -> (i64, Uuid, String, String, PathBuf, PathBuf, Vec<String>) {
         let preamble = session.preamble();
@@ -885,11 +742,10 @@ mod tests {
         fs::metadata(path).unwrap().permissions().mode() & 0o777
     }
 
-    fn a_resumed_session_is_the_one_that_was_left(format: Format) {
-        let scratch = Scratch::new("resumed", format);
-        let mut session = scratch
-            .create(scratch.store(), &[nu_spec("Runs.")])
-            .unwrap();
+    #[test]
+    fn a_resumed_session_is_the_one_that_was_left() {
+        let scratch = Scratch::new("resumed");
+        let mut session = create(scratch.store(), &[nu_spec("Runs.")]).unwrap();
         for entry in every_kind() {
             session.append(&entry).unwrap();
         }
@@ -908,12 +764,23 @@ mod tests {
         assert_eq!(json(&resumed.context().unwrap()), context);
     }
 
-    fn a_session_in_use_is_refused(format: Format) {
-        let scratch = Scratch::new("in-use", format);
+    #[test]
+    fn a_session_in_use_is_refused() {
+        let scratch = Scratch::new("in-use");
         let mut session = scratch.session();
         append(&mut session, &["a"]);
         let id = session.id();
-        let used = || fs::metadata(scratch.lock(id)).unwrap().modified().unwrap();
+        let used = || {
+            session::table
+                .find(id)
+                .select(session::last_active_at)
+                .first::<i64>(&mut scratch.database())
+                .unwrap()
+        };
+        scratch
+            .database()
+            .batch_execute("update session set last_active_at = 0")
+            .unwrap();
         let before = (used(), scratch.exported(id));
 
         let refused = |result: Result<(), StoreError>| {
@@ -932,8 +799,9 @@ mod tests {
         scratch.store().remove(id).unwrap();
     }
 
-    fn a_number_with_no_session_is_refused(format: Format) {
-        let scratch = Scratch::new("no-session", format);
+    #[test]
+    fn a_number_with_no_session_is_refused() {
+        let scratch = Scratch::new("no-session");
         drop(scratch.session());
 
         let refused = |result: Result<(), StoreError>| {
@@ -948,37 +816,72 @@ mod tests {
         assert!(!scratch.path.join("sessions/7").exists());
     }
 
-    fn latest_is_the_session_of_the_directory_used_last(format: Format) {
-        let scratch = Scratch::new("latest", format);
+    #[test]
+    fn latest_is_the_session_of_the_directory_used_last() {
+        let scratch = Scratch::new("latest");
         assert_eq!(scratch.latest("/tmp"), None);
-        drop(scratch.session());
+        let mut first = scratch.session();
         drop(scratch.session());
         drop(
             scratch
                 .store()
-                .create(format, Path::new("/var"), "system", &[])
+                .create(Path::new("/var"), "system", &[])
                 .unwrap(),
         );
-        assert_eq!(scratch.latest("/tmp"), Some(2));
+        // As if they were all used long ago.
+        let age = || {
+            scratch
+                .database()
+                .batch_execute("update session set last_active_at = 0")
+                .unwrap();
+        };
+
+        age();
+        assert_eq!(scratch.latest("/tmp"), Some(2), "the higher number");
+        append(&mut first, &["a"]);
+        assert_eq!(scratch.latest("/tmp"), Some(1), "an entry was added");
+        drop(first);
+        age();
         drop(scratch.resume(1).unwrap());
-        assert_eq!(scratch.latest("/tmp"), Some(1));
+        assert_eq!(scratch.latest("/tmp"), Some(1), "it was resumed");
         assert_eq!(scratch.latest("/var"), Some(3));
         assert_eq!(scratch.latest("/nowhere"), None);
-
-        let time = SystemTime::now();
-        for id in [1, 2] {
-            let lock = File::options().write(true).open(scratch.lock(id)).unwrap();
-            lock.set_modified(time).unwrap();
-        }
-        assert_eq!(scratch.latest("/tmp"), Some(2), "the higher number");
-        fs::remove_file(scratch.lock(2)).unwrap();
-        assert_eq!(scratch.latest("/tmp"), Some(1), "before any with a lock");
-        fs::remove_file(scratch.lock(1)).unwrap();
-        assert_eq!(scratch.latest("/tmp"), Some(2), "the higher number");
     }
 
-    fn a_branch_goes_on_from_an_older_entry(format: Format) {
-        let scratch = Scratch::new("branch", format);
+    #[test]
+    fn a_session_of_another_agent_is_the_latest_once_fi_has_continued_it() {
+        let scratch = Scratch::new("imported");
+        drop(scratch.session());
+        drop(scratch.session());
+        scratch
+            .database()
+            .batch_execute(
+                "update session set origin = 'pi', fi_version = null,
+                 last_active_at = last_active_at + 100000 where id = 2",
+            )
+            .unwrap();
+        assert_eq!(scratch.latest("/tmp"), Some(1));
+
+        drop(scratch.resume(2).unwrap());
+        assert_eq!(scratch.latest("/tmp"), Some(2));
+        // A session of another origin that fi made counts too.
+        scratch
+            .database()
+            .batch_execute("update session set origin = 'pi' where id = 1")
+            .unwrap();
+        drop(scratch.resume(1).unwrap());
+        scratch
+            .database()
+            .batch_execute(
+                "update session set last_active_at = last_active_at + 200000 where id = 1",
+            )
+            .unwrap();
+        assert_eq!(scratch.latest("/tmp"), Some(1));
+    }
+
+    #[test]
+    fn a_branch_goes_on_from_an_older_entry() {
+        let scratch = Scratch::new("branch");
         let mut other = scratch.session();
         append(&mut other, &["other"; 10]);
         let mut session = scratch.session();
@@ -1029,21 +932,82 @@ mod tests {
             .collect()
     }
 
-    fn a_removed_session_leaves_nothing_behind(format: Format) {
-        let marker = "zq-marker";
-        let scratch = Scratch::new("removed", format);
+    /// Adds a request, a tool call and a commit to the last entry of session `id`, as later
+    /// versions of fi will, with `text` in them.
+    fn record(scratch: &Scratch, id: i64, text: &str) {
+        let last = format!("(select max(id) from entry where session = {id})");
+        scratch
+            .database()
+            .batch_execute(&format!(
+                "insert into request (session, entry, purpose, provider, subscription, model,
+                   started_at) values ({id}, {last}, 'turn', 'p', 0, '{text}', 0);
+                 insert into tool_call (session, entry, call, tool, started_at, failed,
+                   output_bytes) values ({id}, {last}, '{text}', 'nu', 0, 0, 0);
+                 insert into git_commit (project, hash, subject)
+                   select project, '{id}', '{text}' from session where id = {id};
+                 update entry set git_commit = last_insert_rowid() where id = {last};"
+            ))
+            .unwrap();
+    }
+
+    /// That no file under `directory` holds `marker`.
+    fn assert_no_trace(directory: &Path, marker: &str) {
+        for file in files(directory) {
+            let bytes = fs::read(&file).unwrap();
+            assert!(
+                !bytes
+                    .windows(marker.len())
+                    .any(|window| window == marker.as_bytes()),
+                "{}",
+                file.display()
+            );
+        }
+    }
+
+    #[test]
+    fn the_search_forgets_the_words_of_a_removed_session() {
+        let scratch = Scratch::new("forgotten");
+        let mut kept = scratch.session();
+        // So many that SQLite does not merge the index of its own accord for one deletion.
+        append(&mut kept, &["kept"; 100]);
+        let mut removed = scratch.session();
+        append(&mut removed, &["zqmarker"]);
+        let id = removed.id();
+        drop(removed);
+
+        scratch.store().remove(id).unwrap();
+
+        assert_no_trace(&scratch.path, "zqmarker");
+    }
+
+    #[test]
+    fn a_removed_session_leaves_nothing_behind() {
+        // One word, as the search keeps words.
+        let marker = "zqmarker";
+        let scratch = Scratch::new("removed");
         let mut kept = scratch.session();
         let mut removed = scratch
             .store()
-            .create(format, Path::new("/tmp"), marker, &[nu_spec(marker)])
+            .create(Path::new("/tmp"), marker, &[nu_spec(marker)])
             .unwrap();
         // Entries of both, of many sizes, so that they share pages and fill others.
         for size in (1..200).map(|step| step * 37 % 1500) {
             append(&mut kept, &[&"k".repeat(size)]);
             append(&mut removed, &[&marker.repeat(size / 8 + 1)]);
         }
-        append(&mut removed, &[&marker.repeat(5000)]);
+        append(&mut removed, &[&marker.repeat(5000), marker]);
+        removed
+            .append(&Entry::Results(vec![ToolResult {
+                call: CallId::new("c"),
+                content: vec![Content::Text(marker.to_owned())],
+                failed: false,
+            }]))
+            .unwrap();
         fs::write(removed.directory().join("1.txt"), marker).unwrap();
+        // As an upgrade leaves it.
+        fs::write(scratch.path.join("fi.db.v2"), marker).unwrap();
+        record(&scratch, removed.id(), marker);
+        record(&scratch, kept.id(), "kept");
         let left = (seen(&kept), scratch.exported(kept.id()));
         let (id, directory) = (removed.id(), removed.directory().to_owned());
         drop(removed);
@@ -1055,17 +1019,13 @@ mod tests {
         let dangling = sql::<BigInt>("select count(*) from pragma_foreign_key_check")
             .get_result::<i64>(&mut scratch.database());
         assert_eq!(dangling, Ok(0));
-        assert!(!directory.exists());
-        for file in files(&scratch.path) {
-            let bytes = fs::read(&file).unwrap();
-            assert!(
-                !bytes
-                    .windows(marker.len())
-                    .any(|window| window == marker.as_bytes()),
-                "{}",
-                file.display()
-            );
+        for table in ["request", "tool_call", "git_commit"] {
+            let left = sql::<BigInt>(&format!("select count(*) from {table}"))
+                .get_result::<i64>(&mut scratch.database());
+            assert_eq!(left, Ok(1), "{table}");
         }
+        assert!(!directory.exists());
+        assert_no_trace(&scratch.path, marker);
         let resumed = scratch.resume(id);
         assert!(
             matches!(resumed, Err(StoreError::NoSession(_))),
@@ -1073,16 +1033,30 @@ mod tests {
         );
     }
 
-    fn an_interrupted_deletion_can_be_finished(format: Format) {
-        let scratch = Scratch::new("interrupted", format);
+    #[test]
+    fn a_copy_that_stays_is_reported() {
+        let scratch = Scratch::new("copy-stays");
+        let id = scratch.session().id();
+        // Not a file, so it cannot be deleted as one.
+        fs::create_dir(scratch.path.join("fi.db.v9")).unwrap();
+
+        let error = scratch.store().remove(id);
+
+        assert!(
+            matches!(error, Err(StoreError::Traces { id: found, .. }) if found == id),
+            "{error:?}"
+        );
+        assert!(matches!(scratch.resume(id), Err(StoreError::NoSession(_))));
+    }
+
+    #[test]
+    fn an_interrupted_deletion_can_be_finished() {
+        let scratch = Scratch::new("interrupted");
         let session = scratch.session();
         let (id, directory) = (session.id(), session.directory().to_owned());
         drop(session);
         fs::write(directory.join("1.txt"), "output").unwrap();
-        match format {
-            Format::Sqlite => scratch.store().database.remove(id).unwrap(),
-            Format::Jsonl => fs::remove_file(scratch.file(id)).unwrap(),
-        }
+        scratch.store().database.remove(id).unwrap();
         assert!(matches!(scratch.resume(id), Err(StoreError::NoSession(_))));
 
         scratch.store().remove(id).unwrap();
@@ -1095,117 +1069,64 @@ mod tests {
     }
 
     #[test]
-    fn latest_ranges_over_both_formats() {
-        let scratch = Scratch::new("mixed", Format::Sqlite);
-        let create = |format| {
-            scratch
-                .store()
-                .create(format, Path::new("/tmp"), "system", &[])
-                .unwrap()
-                .id()
-        };
-        assert_eq!(create(Format::Sqlite), 1);
-        assert_eq!(create(Format::Jsonl), 2);
-        assert_eq!(scratch.latest("/tmp"), Some(2));
-        drop(scratch.resume(1).unwrap());
-        assert_eq!(scratch.latest("/tmp"), Some(1));
-        drop(scratch.resume(2).unwrap());
-        assert_eq!(scratch.latest("/tmp"), Some(2));
-    }
+    fn the_export_is_a_line_for_the_session_one_per_entry_and_the_head() {
+        let scratch = Scratch::new("export");
+        let mut session = create(scratch.store(), &[nu_spec("Runs.")]).unwrap();
+        session.append(&Entry::Effort(Effort::Low)).unwrap();
+        session.append(&text("a\nb")).unwrap();
+        let written = scratch.written(session.id());
 
-    #[test]
-    fn latest_skips_a_session_that_cannot_be_read() {
-        let scratch = Scratch::new("unreadable", Format::Jsonl);
-        for _ in 0..3_u8 {
-            drop(scratch.session());
-        }
-        let mut stored = scratch
-            .store()
-            .create(Format::Sqlite, Path::new("/tmp"), "system", &[])
-            .unwrap();
-        append(&mut stored, &["a"]);
-        drop(stored);
-        diesel::update(entry::table)
-            .set(entry::kind.eq("nonsense"))
-            .execute(&mut scratch.database())
-            .unwrap();
-        let mut broken = File::options().append(true).open(scratch.file(2)).unwrap();
-        broken.write_all(b"garbage\n").unwrap();
-        fs::write(scratch.file(3), "{\"version\":2}\n").unwrap();
+        // The session is locked.
+        let export = scratch.exported(session.id());
 
-        assert_eq!(scratch.latest("/tmp"), Some(1));
-    }
-
-    #[test]
-    fn both_formats_export_the_same_lines() {
-        // Every line without what is of the moment or of the run, and without the head, which a
-        // file only says after a branch.
-        let lines = |export: &str| -> Vec<Vec<(String, String)>> {
-            export
-                .lines()
-                .map(|line| serde_json::from_str::<BTreeMap<String, Box<RawValue>>>(line).unwrap())
-                .filter(|fields| !fields.contains_key("head"))
-                .map(|fields| {
-                    fields
-                        .into_iter()
-                        .filter(|field| !["uuid", "created_at"].contains(&field.0.as_str()))
-                        .map(|(name, value)| (name, value.get().to_owned()))
-                        .collect()
-                })
-                .collect()
-        };
-        let filled = |format| {
-            let scratch = Scratch::new("export", format);
-            let mut session = scratch
-                .create(scratch.store(), &[nu_spec("Runs.")])
-                .unwrap();
-            for entry in every_kind() {
-                session.append(&entry).unwrap();
-            }
-            (scratch, session)
-        };
-        let (sqlite, stored) = filled(Format::Sqlite);
-        let (jsonl, written) = filled(Format::Jsonl);
-
-        // Both sessions are locked.
-        let export = sqlite.exported(stored.id());
-
-        assert_eq!(lines(&export), lines(&jsonl.exported(written.id())));
-        assert_eq!(export.lines().last(), Some(r#"{"head":6}"#));
-
-        let copy = Scratch::new("export-copy", Format::Jsonl);
-        let directory = copy.path.join("sessions/1");
-        fs::create_dir_all(&directory).unwrap();
-        fs::write(copy.file(1), &export).unwrap();
-        let mut left = seen(&stored);
-        left.4 = directory;
-        assert_eq!(seen(&copy.resume(1).unwrap()), left);
-    }
-
-    #[test]
-    fn a_branch_after_a_cut_line_keeps_the_file_whole() {
-        let scratch = Scratch::new("cut-branch", Format::Jsonl);
-        let mut session = scratch.session();
-        append(&mut session, &["a", "b"]);
-        drop(session);
-        let mut file = File::options().append(true).open(scratch.file(1)).unwrap();
-        file.write_all(br#"{"id":3,"par"#).unwrap();
-        assert!(scratch.exported(1).ends_with("]}\n"));
-
-        let mut resumed = scratch.resume(1).unwrap();
-        resumed.branch(1).unwrap();
-        append(&mut resumed, &["c"]);
-
+        // Without the times, which are of the moment.
+        let lines: Vec<String> = export
+            .lines()
+            .map(|line| match line.split_once(r#""created_at":"#) {
+                Some((before, after)) => {
+                    let after = after.trim_start_matches(|digit: char| digit.is_ascii_digit());
+                    format!("{before}{}", after.trim_start_matches(','))
+                }
+                None => line.to_owned(),
+            })
+            .collect();
+        let (uuid, tools) = (written.uuid, written.tools);
         assert_eq!(
-            json(&resumed.context().unwrap()),
-            json(&[text("a"), text("c")])
+            lines,
+            [
+                format!(
+                    r#"{{"version":1,"id":1,"uuid":"{uuid}","cwd":"/tmp","system":"system","tools":{tools}}}"#
+                ),
+                r#"{"id":1,"parent":null,"effort":"low"}"#.to_owned(),
+                r#"{"id":2,"parent":1,"user":[{"text":"a\nb"}]}"#.to_owned(),
+                r#"{"head":2}"#.to_owned(),
+            ]
         );
-        assert_eq!(scratch.numbers(1), [1, 2, 3]);
+    }
+
+    #[test]
+    fn a_directory_with_only_a_file_of_lines_is_no_session() {
+        let scratch = Scratch::new("lines");
+        let directory = scratch.path.join("sessions/1");
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(directory.join("session.jsonl"), "{\"version\":1}\n").unwrap();
+
+        assert_eq!(scratch.latest("/tmp"), None);
+        for refused in [
+            scratch.store().export(1, &mut Vec::new()),
+            scratch.resume(1).map(drop),
+        ] {
+            assert!(
+                matches!(refused, Err(StoreError::NoSession(1))),
+                "{refused:?}"
+            );
+        }
+        assert_eq!(scratch.session().id(), 2);
     }
 
     #[test]
     fn a_session_without_lock_or_directory_is_resumed() {
-        let scratch = Scratch::new("old", Format::Sqlite);
+        let scratch = Scratch::new("old");
         let mut session = scratch.session();
         append(&mut session, &["a"]);
         let left = seen(&session);
@@ -1220,8 +1141,9 @@ mod tests {
         assert_eq!(mode(&scratch.lock(1)), 0o600);
     }
 
-    fn every_kind_of_entry_comes_back_as_stored(format: Format) {
-        let scratch = Scratch::new("kinds", format);
+    #[test]
+    fn every_kind_of_entry_comes_back_as_stored() {
+        let scratch = Scratch::new("kinds");
         let mut session = scratch.session();
         for entry in every_kind() {
             // A compaction hides what is before it, so each entry is read right away.
@@ -1242,8 +1164,9 @@ mod tests {
         );
     }
 
-    fn the_context_starts_at_the_last_compaction(format: Format) {
-        let scratch = Scratch::new("compaction", format);
+    #[test]
+    fn the_context_starts_at_the_last_compaction() {
+        let scratch = Scratch::new("compaction");
         let mut session = scratch.session();
         let view = |view: &str| Entry::Compaction(Compaction::View(view.to_owned()));
         for entry in [text("a"), view("first"), text("b"), view("last"), text("c")] {
@@ -1255,17 +1178,18 @@ mod tests {
         );
     }
 
-    fn the_history_goes_through_compactions_along_one_branch(format: Format) {
-        let scratch = Scratch::new("history", format);
+    #[test]
+    fn the_history_goes_through_compactions_along_one_branch() {
+        let scratch = Scratch::new("history");
         let mut other = scratch.session();
-        // More than this session will have: JSON lines numbers each session from 1.
+        // Numbers of another session.
         append(&mut other, &["other"; 10]);
         let mut session = scratch.session();
         assert!(session.history(None).unwrap().is_empty());
         let view = |view: &str| Entry::Compaction(Compaction::View(view.to_owned()));
         let entries = [text("a"), view("first"), text("b"), view("last"), text("c")];
-        // The times are whole seconds.
-        let before = SystemTime::now() - Duration::from_secs(1);
+        // The times are whole milliseconds.
+        let before = SystemTime::now() - Duration::from_millis(1);
         for entry in &entries {
             session.append(entry).unwrap();
         }
@@ -1310,8 +1234,9 @@ mod tests {
         }
     }
 
-    fn two_sessions_do_not_see_each_other(format: Format) {
-        let scratch = Scratch::new("sessions", format);
+    #[test]
+    fn two_sessions_do_not_see_each_other() {
+        let scratch = Scratch::new("sessions");
         let (mut first, mut second) = (scratch.session(), scratch.session());
         first.append(&text("a")).unwrap();
         second.append(&text("b")).unwrap();
@@ -1324,24 +1249,24 @@ mod tests {
         assert_eq!(json(&second.context().unwrap()), json(&[text("b")]));
     }
 
-    fn the_preamble_is_stored(format: Format) {
-        let scratch = Scratch::new("preamble", format);
+    #[test]
+    fn the_preamble_is_stored() {
+        let scratch = Scratch::new("preamble");
         let tools = [ToolSpec {
             name: "nu".to_owned(),
             description: "runs".to_owned(),
             input: raw(r#"{"type":  "object"}"#),
         }];
-        let session = scratch
-            .create(Store::open(&scratch.path).unwrap(), &tools)
-            .unwrap();
+        let session = create(Store::open(&scratch.path).unwrap(), &tools).unwrap();
         assert_eq!(session.preamble().system, "system");
         let written = scratch.written(session.id());
         assert_eq!(written.system, "system");
         assert_eq!(written.tools, serde_json::to_string(&tools).unwrap());
     }
 
-    fn the_provider_gets_the_stored_uuid(format: Format) {
-        let scratch = Scratch::new("uuid", format);
+    #[test]
+    fn the_provider_gets_the_stored_uuid() {
+        let scratch = Scratch::new("uuid");
         let sessions = [scratch.session(), scratch.session()];
         let given = sessions
             .each_ref()
@@ -1351,45 +1276,50 @@ mod tests {
         assert_eq!(written, given);
     }
 
-    fn a_new_directory_has_mode_0700(format: Format) {
-        let scratch = Scratch::new("mode", format);
+    #[test]
+    fn a_new_directory_has_mode_0700() {
+        let scratch = Scratch::new("mode");
         let nested = scratch.path.join("data");
-        scratch.create(Store::open(&nested).unwrap(), &[]).unwrap();
+        create(Store::open(&nested).unwrap(), &[]).unwrap();
         for dir in [&scratch.path, &nested] {
             let mode = fs::metadata(dir).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o700);
         }
     }
 
-    fn two_stores_give_different_numbers_and_directories(format: Format) {
-        let scratch = Scratch::new("stores", format);
+    #[test]
+    fn two_stores_give_different_numbers_and_directories() {
+        let scratch = Scratch::new("stores");
         // Both are open before either creates a session.
         let stores = [(); 2].map(|()| Store::open(&scratch.path).unwrap());
-        let [first, second] = stores.map(|store| scratch.create(store, &[]).unwrap());
+        let [first, second] = stores.map(|store| create(store, &[]).unwrap());
         assert_eq!((first.id(), second.id()), (1, 2));
         assert_eq!(first.directory(), scratch.path.join("sessions/1"));
         assert_eq!(second.directory(), scratch.path.join("sessions/2"));
         assert!(first.directory().is_dir() && second.directory().is_dir());
     }
 
-    fn a_number_whose_directory_exists_is_skipped(format: Format) {
-        let scratch = Scratch::new("skipped", format);
+    #[test]
+    fn a_number_whose_directory_exists_is_skipped() {
+        let scratch = Scratch::new("skipped");
         fs::create_dir_all(scratch.path.join("sessions/1")).unwrap();
         fs::create_dir_all(scratch.path.join("sessions/2")).unwrap();
         assert_eq!(scratch.session().id(), 3);
         assert_eq!(scratch.session().id(), 4);
     }
 
-    fn a_session_without_a_place_for_its_directory_is_refused(format: Format) {
-        let scratch = Scratch::new("no-place", format);
+    #[test]
+    fn a_session_without_a_place_for_its_directory_is_refused() {
+        let scratch = Scratch::new("no-place");
         let store = Store::open(&scratch.path).unwrap();
         fs::remove_dir(scratch.path.join("sessions")).unwrap();
-        let error = scratch.create(store, &[]).unwrap_err();
+        let error = create(store, &[]).unwrap_err();
         assert!(matches!(error, StoreError::Directory { .. }), "{error:?}");
     }
 
-    fn the_directory_of_a_session_has_mode_0700(format: Format) {
-        let scratch = Scratch::new("session-mode", format);
+    #[test]
+    fn the_directory_of_a_session_has_mode_0700() {
+        let scratch = Scratch::new("session-mode");
         let session = scratch.session();
         let mode = fs::metadata(session.directory())
             .unwrap()
@@ -1398,23 +1328,15 @@ mod tests {
         assert_eq!(mode & 0o777, 0o700);
     }
 
-    fn a_newer_version_is_refused(format: Format) {
-        let scratch = Scratch::new("version", format);
-        let (error, newer) = match format {
-            Format::Sqlite => {
-                fs::create_dir_all(&scratch.path).unwrap();
-                scratch
-                    .database()
-                    .batch_execute("pragma user_version = 3")
-                    .unwrap();
-                (Store::open(&scratch.path).unwrap_err(), 3)
-            }
-            Format::Jsonl => {
-                let session = scratch.session();
-                fs::write(scratch.file(session.id()), "{\"version\":2}\n").unwrap();
-                (session.context().unwrap_err(), 2)
-            }
-        };
+    #[test]
+    fn a_newer_version_is_refused() {
+        let scratch = Scratch::new("version");
+        fs::create_dir_all(&scratch.path).unwrap();
+        scratch
+            .database()
+            .batch_execute("pragma user_version = 4")
+            .unwrap();
+        let (error, newer) = (Store::open(&scratch.path).unwrap_err(), 4);
         assert!(
             matches!(error, StoreError::Version { found, .. } if found == newer),
             "{error:?}"
@@ -1422,123 +1344,33 @@ mod tests {
     }
 
     #[test]
-    fn a_file_cut_in_its_last_line_keeps_the_entries_before_it() {
-        let scratch = Scratch::new("cut", Format::Jsonl);
+    fn each_line_says_when_it_was_written() {
+        let now = || {
+            let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+            u64::try_from(since.as_millis()).unwrap()
+        };
+        let scratch = Scratch::new("times");
+        let before = now();
         let mut session = scratch.session();
         session.append(&text("a")).unwrap();
-        // Cuts inside a character too.
-        session.append(&text("é€🎉")).unwrap();
-        let file = scratch.file(session.id());
-        let whole = fs::read(&file).unwrap();
-        let last = whole[..whole.len() - 1]
-            .iter()
-            .rposition(|byte| *byte == b'\n')
-            .unwrap()
-            + 1;
-        for cut in last..whole.len() {
-            fs::write(&file, &whole[..cut]).unwrap();
-            let read = session.context().unwrap();
-            assert_eq!(json(&read), json(&[text("a")]), "cut at {cut}");
-            session.append(&text("c")).unwrap();
-            let read = session.context().unwrap();
-            assert_eq!(json(&read), json(&[text("a"), text("c")]), "cut at {cut}");
-            let after = fs::read_to_string(&file).unwrap();
-            assert!(after.ends_with('\n') && after.lines().count() == 3);
-            for line in after.lines() {
-                serde_json::from_str::<serde_json::Value>(line).unwrap();
-            }
-        }
-    }
-
-    #[test]
-    fn a_broken_line_before_the_end_is_an_error() {
-        let scratch = Scratch::new("broken", Format::Jsonl);
-        let mut session = scratch.session();
-        session.append(&text("a")).unwrap();
-        session.append(&text("b")).unwrap();
-        let file = scratch.file(session.id());
-        let whole = fs::read_to_string(&file).unwrap();
-        let lines: Vec<&str> = whole.lines().collect();
-        for broken in [
-            "",
-            "{\"id\":1,",
-            r#"{"id":1,"parent":7,"created_at":0,"user":[]}"#,
-            r#"{"head":7}"#,
-        ] {
-            let text_of_file = format!("{}\n{broken}\n{}\n", lines[0], lines[2]);
-            fs::write(&file, &text_of_file).unwrap();
-            for error in [
-                session.context().unwrap_err(),
-                session.append(&text("c")).unwrap_err(),
-            ] {
-                let StoreError::Context(cause) = error else {
-                    panic!("{error:?}");
-                };
-                assert!(cause.to_string().starts_with("line 2 of "), "{cause}");
-            }
-            assert_eq!(fs::read_to_string(&file).unwrap(), text_of_file);
-        }
-    }
-
-    #[test]
-    fn a_head_line_moves_the_head() {
-        let scratch = Scratch::new("head", Format::Jsonl);
-        let mut session = scratch.session();
-        session.append(&text("a")).unwrap();
-        session.append(&text("b")).unwrap();
-        let mut file = File::options()
-            .append(true)
-            .open(scratch.file(session.id()))
-            .unwrap();
-        file.write_all(b"{\"head\": 1}\n").unwrap();
-        assert_eq!(json(&session.context().unwrap()), json(&[text("a")]));
-        session.append(&text("c")).unwrap();
-        assert_eq!(
-            json(&session.context().unwrap()),
-            json(&[text("a"), text("c")])
+        let after = now();
+        let times: Vec<u64> = scratch
+            .exported(session.id())
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter_map(|line| line["created_at"].as_u64())
+            .collect();
+        assert_eq!(times.len(), 2);
+        assert!(
+            times.iter().all(|time| (before..=after).contains(time)),
+            "{times:?}"
         );
     }
 
     #[test]
-    fn each_line_says_when_it_was_written() {
-        let now = || {
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_secs()
-        };
-        for format in [Format::Sqlite, Format::Jsonl] {
-            let scratch = Scratch::new("times", format);
-            let before = now();
-            let mut session = scratch.session();
-            session.append(&text("a")).unwrap();
-            let after = now();
-            let times: Vec<u64> = scratch
-                .exported(session.id())
-                .lines()
-                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
-                .filter_map(|line| line["created_at"].as_u64())
-                .collect();
-            assert_eq!(times.len(), 2);
-            assert!(
-                times.iter().all(|time| (before..=after).contains(time)),
-                "{times:?}"
-            );
-        }
-    }
-
-    #[test]
     fn a_session_that_lost_its_directory_keeps_its_number() {
-        let scratch = Scratch::new("lost", Format::Sqlite);
+        let scratch = Scratch::new("lost");
         fs::remove_dir_all(scratch.session().directory()).unwrap();
         assert_eq!(scratch.session().id(), 2);
-    }
-
-    #[test]
-    fn the_file_of_a_session_has_mode_0600() {
-        let scratch = Scratch::new("file-mode", Format::Jsonl);
-        let session = scratch.session();
-        let file = fs::metadata(scratch.file(session.id())).unwrap();
-        assert_eq!(file.permissions().mode() & 0o777, 0o600);
     }
 }

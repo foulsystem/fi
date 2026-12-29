@@ -12,7 +12,7 @@
 use std::{env, fs, hint::black_box, path::Path, process};
 
 use fi_core::{Content, Entry, Journal as _, Origin, Part, ProviderId, Usage};
-use fi_store::{Format, Session, Store};
+use fi_store::{Session, Store};
 use gungraun::{
     Dhat,
     prelude::{LibraryBenchmarkConfig, library_benchmark, library_benchmark_group, main},
@@ -23,7 +23,8 @@ fn user() -> Entry {
     Entry::User(vec![Content::Text("What does this file do? ".repeat(20))])
 }
 
-fn assistant() -> Entry {
+/// A response to a prompt of `input` tokens.
+fn assistant(input: u64) -> Entry {
     let text = "It reads the entries of a session. ".repeat(50);
     let native = format!(r#"{{"content":[{{"type":"text","text":"{text}"}}]}}"#);
     Entry::Assistant {
@@ -33,40 +34,49 @@ fn assistant() -> Entry {
         },
         parts: vec![Part::Text(text)],
         native: RawValue::from_string(native).unwrap(),
-        usage: Usage::default(),
+        usage: Usage {
+            input,
+            output: 400,
+            cache_read: 0,
+            cache_write: 0,
+        },
     }
 }
 
-/// A session of `turns` questions and answers, stored in `format`.
-fn session(format: Format, turns: usize) -> Session {
+/// A session of `turns` questions and answers.
+fn session(turns: usize) -> Session {
     let directory = env::temp_dir().join(format!("fi-bench-{}", process::id()));
     drop(fs::remove_dir_all(&directory));
     let mut session = Store::open(&directory)
         .unwrap()
-        .create(format, Path::new("/"), "system", &[])
+        .create(Path::new("/"), "system", &[])
         .unwrap();
     for _ in 0..turns {
         session.append(&user()).unwrap();
-        session.append(&assistant()).unwrap();
+        session.append(&assistant(1000)).unwrap();
     }
     session
 }
 
+/// The same, then a question that the next response counts.
+fn asked(turns: usize) -> Session {
+    let mut session = session(turns);
+    session.append(&user()).unwrap();
+    session
+}
+
 #[library_benchmark(setup = session)]
-#[bench::turns_10(Format::Sqlite, 10)]
-#[bench::turns_200(Format::Sqlite, 200)]
-#[bench::jsonl_turns_10(Format::Jsonl, 10)]
-#[bench::jsonl_turns_200(Format::Jsonl, 200)]
+#[bench::turns_10(10)]
+#[bench::turns_200(200)]
 fn context(session: Session) -> (Session, Vec<Entry>) {
     let entries = black_box(&session).context().unwrap();
     (session, entries)
 }
 
-#[library_benchmark(setup = session)]
-#[bench::turns_200(Format::Sqlite, 200)]
-#[bench::jsonl_turns_200(Format::Jsonl, 200)]
+#[library_benchmark(setup = asked)]
+#[bench::turns_200(200)]
 fn append(mut session: Session) -> Session {
-    session.append(&assistant()).unwrap();
+    session.append(&assistant(2000)).unwrap();
     session
 }
 

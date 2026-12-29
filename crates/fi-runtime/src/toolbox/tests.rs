@@ -20,7 +20,7 @@ use fi_core::{
     ProviderId, Request, Stop, ToolResult, Tools, Turn, Usage,
 };
 use fi_extension::{Extension, Extensions, hook};
-use fi_store::{Format, Session, Store};
+use fi_store::{Session, Store};
 use serde_json::{Value, json, value::RawValue};
 use tokio::{
     sync::{mpsc, watch},
@@ -61,9 +61,7 @@ impl Scratch {
     /// A new session in it.
     fn session(&self) -> Session {
         let store = Store::open(&self.0.join("data")).unwrap();
-        store
-            .create(Format::Sqlite, &self.0.join("cwd"), "system", &[])
-            .unwrap()
+        store.create(&self.0.join("cwd"), "system", &[]).unwrap()
     }
 }
 
@@ -139,10 +137,6 @@ fn turn(stop: Stop, parts: Vec<Part>) -> Turn {
 }
 
 #[tokio::test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one session, from its start to its entries"
-)]
 async fn a_prompt_runs_nu_and_keeps_its_variables() {
     let scratch = Scratch::new("prompt");
     let cwd = scratch.0.join("cwd");
@@ -150,7 +144,6 @@ async fn a_prompt_runs_nu_and_keeps_its_variables() {
     let store = Store::open(&scratch.0.join("data")).unwrap();
     let user = scratch.0.join("user");
     let new = NewSession {
-        format: Format::Sqlite,
         cwd: &cwd,
         user: &user,
         skills: &[],

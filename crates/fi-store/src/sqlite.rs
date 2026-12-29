@@ -9,40 +9,48 @@
 pub(crate) mod schema;
 mod v1;
 mod v2;
+mod v3;
 
 use std::{
     cell::{RefCell, RefMut},
     error::Error,
+    ffi::OsStr,
     fmt,
-    io::Write,
-    path::PathBuf,
+    fs::{self, File},
+    io::{self, Write},
+    os::unix::fs::OpenOptionsExt as _,
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use diesel::{
-    Connection as _, ExpressionMethods as _, QueryDsl as _, QueryResult, QueryableByName,
-    RunQueryDsl as _, SelectableHelper as _, SqliteConnection,
+    BoolExpressionMethods as _, Connection as _, ExpressionMethods as _, OptionalExtension as _,
+    QueryDsl as _, QueryResult, QueryableByName, RunQueryDsl as _, SelectableHelper as _,
+    SqliteConnection,
     connection::SimpleConnection as _,
     dsl::{exists, max, select, sql},
     sql_query,
-    sql_types::{BigInt, Integer, Nullable, Text},
+    sql_types::{BigInt, Bool, Integer, Nullable, Text},
 };
+use fi_core::{Entry, Origin, Usage};
 // Builds SQLite into the program.
 use libsqlite3_sys as _;
+use serde::Deserialize;
 use serde_json::value::RawValue;
 use uuid::Uuid;
 
-use self::schema::{entry, session};
-use crate::{
-    NewSession, Row, StoreError, Stored,
-    jsonl::{now, v1 as line},
-};
+use self::schema::{entry, project, project_location, session};
+use crate::{NewSession, Row, StoreError, Stored, derived, entries};
 
 /// The version this fi reads, kept in `user_version`.
-const VERSION: i64 = 2;
+const VERSION: i64 = 3;
 
-/// How each connection starts. The first is how many milliseconds to wait for another process:
+/// What `session.fi_version` says of this fi.
+const FI: &str = env!("CARGO_PKG_VERSION");
+
+/// How each connection starts: how many milliseconds to wait for another process, as
 /// [`Database::clean`] holds a large database for seconds.
-const START: &str = "pragma busy_timeout = 30000; pragma foreign_keys = on";
+const START: &str = "pragma busy_timeout = 30000";
 
 /// From the head of a session back to its last compaction, oldest first.
 const CONTEXT: &str = "
@@ -61,6 +69,17 @@ with recursive path(id, parent, created_at, kind, body) as (
   union all
   select e.id, e.parent, e.created_at, e.kind, e.body from path p join entry e on e.id = p.parent
 ) select id, created_at, kind, body from path order by id
+";
+
+/// From an entry back to the response before it, or to a compaction: what was added since that
+/// response, newest first, then the response with its body. An effort is nothing added.
+const ADDED: &str = "
+with recursive back(id, parent, kind, response) as (
+  select id, parent, kind, iif(kind = 'assistant', body, null) from entry where id = ?
+  union all
+  select e.id, e.parent, e.kind, iif(e.kind = 'assistant', e.body, null)
+  from back b join entry e on e.id = b.parent where b.kind not in ('assistant', 'compaction')
+) select id, response from back where kind <> 'effort' order by id desc
 ";
 
 /// The database.
@@ -112,29 +131,57 @@ struct Past {
     body: String,
 }
 
+/// An entry as [`ADDED`] gives it.
+#[derive(QueryableByName)]
+struct Step {
+    #[diesel(sql_type = BigInt)]
+    id: i64,
+    /// Its body, when it is a response.
+    #[diesel(sql_type = Nullable<Text>)]
+    response: Option<String>,
+}
+
+/// What of a stored response tells the size of what came after it.
+#[derive(Deserialize)]
+struct Answered {
+    origin: Origin,
+    usage: Usage,
+}
+
 impl Database {
     /// Opens the database at `path`, and creates or upgrades it.
     pub(crate) fn open(path: PathBuf) -> Result<Self, StoreError> {
-        let opened = || -> Result<(SqliteConnection, i64), Box<dyn Error + Send + Sync>> {
+        let failed = |source| StoreError::Open {
+            path: path.clone(),
+            source,
+        };
+        let connected = || -> Result<(SqliteConnection, i64), Box<dyn Error + Send + Sync>> {
             let mut connection =
                 SqliteConnection::establish(path.to_str().ok_or("the path is not UTF-8")?)?;
             connection.batch_execute(START)?;
-            let version = upgrade(&mut connection)?;
-            // After the version check, so that a database of another version stays as it is.
-            if version == VERSION {
-                connection.batch_execute("pragma journal_mode = wal")?;
-            }
-            Ok((connection, version))
+            let found = version(&mut connection)?;
+            Ok((connection, found))
         };
-        match opened() {
-            Ok((connection, VERSION)) => Ok(Self(Connection(RefCell::new(connection)))),
-            Ok((_, found)) => Err(StoreError::Version {
-                path,
-                found,
-                reads: VERSION,
-            }),
-            Err(source) => Err(StoreError::Open { path, source }),
+        let (mut connection, found) = connected().map_err(failed)?;
+        if (1..VERSION).contains(&found) {
+            copy(&mut connection, &path, found).map_err(|source| StoreError::Copy {
+                path: path.clone(),
+                source,
+            })?;
         }
+        let version = upgrade(&mut connection).map_err(|source| failed(source.into()))?;
+        if version != VERSION {
+            return Err(StoreError::Version {
+                path,
+                found: version,
+                reads: VERSION,
+            });
+        }
+        // After the version check, so that a database of another version stays as it is.
+        connection
+            .batch_execute("pragma journal_mode = wal")
+            .map_err(|source| failed(source.into()))?;
+        Ok(Self(Connection(RefCell::new(connection))))
     }
 
     /// The highest number of a session of the database, or 0.
@@ -153,13 +200,35 @@ impl Database {
             .map_err(|source| StoreError::Context(source.into()))
     }
 
-    /// The numbers of the sessions of the directory `cwd`.
-    pub(crate) fn sessions_of(&self, cwd: &str) -> Result<Vec<i64>, StoreError> {
+    /// The number of the session of the directory `cwd` used last, among those that fi made or
+    /// continued, or could have.
+    pub(crate) fn latest(&self, cwd: &str) -> Result<Option<i64>, StoreError> {
         session::table
             .filter(session::cwd.eq(cwd))
+            .filter(
+                session::fi_version
+                    .is_not_null()
+                    .or(session::origin.eq("fi")),
+            )
+            .order((session::last_active_at.desc(), session::id.desc()))
             .select(session::id)
-            .load(&mut *self.0.get())
+            .first(&mut *self.0.get())
+            .optional()
             .map_err(|source| StoreError::List(source.into()))
+    }
+
+    /// Records that session `id` is continued.
+    pub(crate) fn resumed(&self, id: i64) -> Result<(), StoreError> {
+        sql_query(
+            "update session set last_active_at = ?, fi_version = coalesce(fi_version, ?) \
+             where id = ?",
+        )
+        .bind::<BigInt, _>(time())
+        .bind::<Text, _>(FI)
+        .bind::<BigInt, _>(id)
+        .execute(&mut *self.0.get())
+        .map(|_| ())
+        .map_err(|source| StoreError::Resume(source.into()))
     }
 
     /// What session `id` is stored with.
@@ -179,16 +248,12 @@ impl Database {
         }
     }
 
-    pub(crate) fn context(&self, id: i64) -> Result<Vec<(String, String)>, StoreError> {
-        context(&self.0, id)
-    }
-
-    /// Writes session `id` as the lines of a `session.jsonl`.
+    /// Writes session `id` as the lines of `fi entries`.
     pub(crate) fn export(&self, id: i64, out: &mut impl Write) -> Result<(), StoreError> {
-        type Entries = Vec<(i64, Option<i64>, i64, String, String)>;
+        type Rows = Vec<(i64, Option<i64>, i64, String, String)>;
         // One transaction, so that the head is one of the entries written. It ends before the
         // writing, which a slow reader can hold up for long.
-        let (stored, created_at, head, entries): (Stored, i64, Option<i64>, Entries) = self
+        let (stored, created_at, head, rows): (Stored, i64, Option<i64>, Rows) = self
             .0
             .get()
             .transaction(|connection| {
@@ -196,7 +261,7 @@ impl Database {
                     .find(id)
                     .select((Stored::as_select(), session::created_at, session::head))
                     .first(connection)?;
-                let entries = entry::table
+                let rows = entry::table
                     .filter(entry::session.eq(id))
                     .order(entry::id)
                     .select((
@@ -207,7 +272,7 @@ impl Database {
                         entry::body,
                     ))
                     .load(connection)?;
-                Ok((stored, created_at, head, entries))
+                Ok((stored, created_at, head, rows))
             })
             .map_err(|source: diesel::result::Error| StoreError::Context(source.into()))?;
         let session = NewSession {
@@ -218,36 +283,38 @@ impl Database {
             system: &stored.system,
             tools: &stored.tools,
         };
-        let mut lines: String = line::header(&session, seconds(created_at));
-        for (id, parent, created_at, kind, body) in entries {
+        let mut lines: String = entries::header(&session, unsigned(created_at));
+        for (id, parent, created_at, kind, body) in rows {
             let body: &RawValue = serde_json::from_str(&body).map_err(StoreError::Encode)?;
-            let entry = line::Entry {
+            let entry = entries::Entry {
                 parent,
-                created_at: seconds(created_at),
+                created_at: unsigned(created_at),
                 kind: &kind,
                 body,
             };
-            lines.push_str(&line::entry(id, &entry));
+            lines.push_str(&entries::entry(id, &entry));
         }
-        lines.extend(head.map(line::head));
+        lines.extend(head.map(entries::head));
         out.write_all(lines.as_bytes()).map_err(StoreError::Write)
     }
 
-    /// Deletes session `id` and its entries. Some of their bytes stay until [`Self::clean`].
+    /// Deletes all that is of session `id`, and the commits that no entry names any more. Some of
+    /// their bytes stay until [`Self::clean`].
     pub(crate) fn remove(&self, id: i64) -> Result<(), StoreError> {
-        let mut connection = self.0.get();
-        // Checking foreign keys would read all entries for each one deleted, see docs/THINKING.md.
-        // The pragma does nothing inside a transaction.
-        connection
-            .batch_execute("pragma foreign_keys = off")
-            .and_then(|()| {
-                connection.immediate_transaction(|connection| {
-                    diesel::delete(entry::table.filter(entry::session.eq(id)))
-                        .execute(connection)?;
-                    diesel::delete(session::table.find(id)).execute(connection)?;
-                    Ok(())
-                })
-            })
+        // The head first: it names an entry.
+        let delete = format!(
+            "update session set head = null where id = {id};
+             delete from search where rowid in (select id from entry where session = {id});
+             delete from request where session = {id};
+             delete from tool_call where session = {id};
+             delete from entry where session = {id};
+             delete from session where id = {id};
+             delete from git_commit where not exists
+               (select 1 from entry where entry.git_commit = git_commit.id);"
+        );
+        self.0
+            .get()
+            .immediate_transaction(|connection| connection.batch_execute(&delete))
             .map_err(|source| StoreError::Remove {
                 id,
                 source: source.into(),
@@ -255,10 +322,11 @@ impl Database {
     }
 
     /// Writes the files again without what was deleted. Overwriting it instead would miss the
-    /// copies that SQLite leaves in its pages when it moves entries.
+    /// copies that SQLite leaves in its pages when it moves entries. The search keeps the words
+    /// of deleted rows until it is optimised.
     pub(crate) fn clean(&self) -> Result<(), Box<dyn Error + Send + Sync>> {
         let mut connection = self.0.get();
-        connection.batch_execute("vacuum")?;
+        connection.batch_execute("insert into search (search) values ('optimize'); vacuum")?;
         // The old pages stay in the database until the WAL is copied over them.
         let (blocked, _, _): (i32, i32, i32) =
             sql::<(Integer, Integer, Integer)>("pragma wal_checkpoint(truncate)")
@@ -269,7 +337,7 @@ impl Database {
         Ok(())
     }
 
-    /// Stores a new session.
+    /// Stores a new session, in the project of its directory.
     pub(crate) fn create(self, new: &NewSession<'_>) -> Result<Journal, StoreError> {
         let NewSession {
             id,
@@ -278,19 +346,61 @@ impl Database {
             system,
             tools,
         } = *new;
-        diesel::insert_into(session::table)
-            .values((
-                session::id.eq(id),
-                session::uuid.eq(uuid.to_string()),
-                session::cwd.eq(cwd),
-                session::created_at.eq(time()),
-                session::system.eq(system),
-                session::tools.eq(tools),
-            ))
-            .execute(&mut *self.0.get())
-            .map_err(|source| StoreError::Create(source.into()))?;
+        self.0
+            .get()
+            .immediate_transaction(|connection| {
+                let now = time();
+                let project = project_of(connection, cwd, now)?;
+                diesel::insert_into(session::table)
+                    .values((
+                        session::id.eq(id),
+                        session::uuid.eq(uuid.to_string()),
+                        session::project.eq(project),
+                        session::fi_version.eq(FI),
+                        session::cwd.eq(cwd),
+                        session::created_at.eq(now),
+                        session::last_active_at.eq(now),
+                        session::system.eq(system),
+                        session::tools.eq(tools),
+                    ))
+                    .execute(connection)
+            })
+            .map_err(|source: diesel::result::Error| StoreError::Create(source.into()))?;
         Ok(self.journal(id))
     }
+}
+
+/// The project of the directory `cwd`, made when no project has that path.
+fn project_of(connection: &mut SqliteConnection, cwd: &str, now: i64) -> QueryResult<i64> {
+    let path = project_location::table.find(("path", cwd));
+    let known: Option<i64> = path
+        .select(project_location::project)
+        .first(connection)
+        .optional()?;
+    if let Some(project) = known {
+        diesel::update(path)
+            .set(project_location::last_seen.eq(now))
+            .execute(connection)?;
+        return Ok(project);
+    }
+    let name = Path::new(cwd)
+        .file_name()
+        .and_then(OsStr::to_str)
+        .unwrap_or(cwd);
+    let project: i64 = diesel::insert_into(project::table)
+        .values((project::name.eq(name), project::created_at.eq(now)))
+        .returning(project::id)
+        .get_result(connection)?;
+    diesel::insert_into(project_location::table)
+        .values((
+            project_location::kind.eq("path"),
+            project_location::value.eq(cwd),
+            project_location::project.eq(project),
+            project_location::first_seen.eq(now),
+            project_location::last_seen.eq(now),
+        ))
+        .execute(connection)?;
+    Ok(project)
 }
 
 impl Journal {
@@ -309,7 +419,7 @@ impl Journal {
             .map_err(|source| StoreError::Context(source.into()))?;
         Ok(rows
             .into_iter()
-            .map(|past| (past.id, seconds(past.created_at), past.kind, past.body))
+            .map(|past| (past.id, unsigned(past.created_at), past.kind, past.body))
             .collect())
     }
 
@@ -325,30 +435,88 @@ impl Journal {
             .map_err(|source| StoreError::Append(source.into()))
     }
 
-    /// Adds an entry after the head, and returns its number.
-    pub(crate) fn append(&self, kind: &str, body: &RawValue) -> Result<i64, StoreError> {
+    /// Adds an entry after the head, with what is computed from it, and returns its number. `kind`
+    /// and `body` are those of `entry`, as stored.
+    pub(crate) fn append(
+        &self,
+        entry: &Entry,
+        kind: &str,
+        body: &RawValue,
+    ) -> Result<i64, StoreError> {
         let session = session::table.find(self.session);
         self.connection
             .get()
             .immediate_transaction(|connection| {
                 let parent: Option<i64> = session.select(session::head).first(connection)?;
+                let mut output: Option<i64> = None;
+                if let Entry::Assistant {
+                    ref origin, usage, ..
+                } = *entry
+                {
+                    count_added(connection, parent, origin, usage)?;
+                    output = counted(usage.output);
+                }
+                let now = time();
                 let id: i64 = diesel::insert_into(entry::table)
                     .values((
                         entry::session.eq(self.session),
                         entry::parent.eq(parent),
-                        entry::created_at.eq(time()),
+                        entry::created_at.eq(now),
                         entry::kind.eq(kind),
                         entry::body.eq(body.get()),
+                        entry::message_tokens.eq(output),
                     ))
                     .returning(entry::id)
                     .get_result(connection)?;
+                derived::store(connection, self.session, id, entry)?;
                 diesel::update(session)
-                    .set(session::head.eq(id))
+                    .set((session::head.eq(id), session::last_active_at.eq(now)))
                     .execute(connection)?;
                 Ok(id)
             })
             .map_err(|source: diesel::result::Error| StoreError::Append(source.into()))
     }
+}
+
+/// A count of tokens to store: 0 is none.
+fn counted(tokens: u64) -> Option<i64> {
+    i64::try_from(tokens).ok().filter(|tokens| *tokens > 0)
+}
+
+/// Counts the tokens of the entry added before a response of `origin`, after `parent`: what its
+/// prompt holds beyond the prompt and the output of the response before. Only when one entry was
+/// added, both responses are of one model, and no compaction is between them.
+fn count_added(
+    connection: &mut SqliteConnection,
+    parent: Option<i64>,
+    origin: &Origin,
+    usage: Usage,
+) -> QueryResult<()> {
+    let steps: Vec<Step> = sql_query(ADDED)
+        .bind::<Nullable<BigInt>, _>(parent)
+        .load(connection)?;
+    let [ref added, ref before] = *steps.as_slice() else {
+        return Ok(());
+    };
+    let Some(ref body) = before.response else {
+        return Ok(());
+    };
+    let before: Answered = serde_json::from_str(body)
+        .map_err(|source| diesel::result::Error::DeserializationError(Box::new(source)))?;
+    if before.origin != *origin {
+        return Ok(());
+    }
+    // The context after a response is its prompt and its output.
+    let prompt = usage.context().saturating_sub(usage.output);
+    if let Some(tokens) = counted(prompt.saturating_sub(before.usage.context())) {
+        let uncounted = entry::table
+            .find(added.id)
+            .filter(entry::message_tokens.is_null());
+        diesel::update(uncounted)
+            .set(entry::message_tokens.eq(tokens))
+            .execute(connection)?;
+    }
+    Ok(())
 }
 
 /// The kind and body of each entry from the last compaction to the head of `session`, oldest first.
@@ -360,27 +528,103 @@ fn context(connection: &Connection, session: i64) -> Result<Vec<(String, String)
     Ok(rows.into_iter().map(|row| (row.kind, row.body)).collect())
 }
 
-/// Now, as the database keeps it.
+/// Now, as the database keeps it: in milliseconds since 1970.
 fn time() -> i64 {
-    i64::try_from(now()).unwrap_or(i64::MAX)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| {
+            i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
+        })
 }
 
 /// A time of the database, which is never before 1970.
-fn seconds(time: i64) -> u64 {
+fn unsigned(time: i64) -> u64 {
     u64::try_from(time).unwrap_or_default()
+}
+
+/// The version of the schema of a database.
+fn version(connection: &mut SqliteConnection) -> QueryResult<i64> {
+    sql::<BigInt>("pragma user_version").get_result(connection)
+}
+
+/// Copies the database at `path`, of version `old`, to `<path>.v<old>` if it has sessions, for the
+/// fi that wrote it. Two processes may do it at once: each writes its own file, and renames it only
+/// if it still has that version.
+fn copy(
+    connection: &mut SqliteConnection,
+    path: &Path,
+    old: i64,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let used: bool = sql::<Bool>("select exists (select 1 from session)").get_result(connection)?;
+    if !used {
+        return Ok(());
+    }
+    let mut copy = path.as_os_str().to_owned();
+    copy.push(format!(".v{old}"));
+    let mut temporary = copy.clone();
+    temporary.push(format!(".{}", Uuid::new_v4()));
+    let temporary = temporary.to_str().ok_or("the path is not UTF-8")?;
+    // SQLite writes into an empty file, and keeps its mode.
+    File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(temporary)?;
+    let copied = || -> Result<(), Box<dyn Error + Send + Sync>> {
+        sql_query("vacuum into ?")
+            .bind::<Text, _>(temporary)
+            .execute(connection)?;
+        // Another process may have upgraded the database before this copy was made.
+        if version(&mut SqliteConnection::establish(temporary)?)? == old {
+            fs::rename(temporary, copy)?;
+        } else {
+            fs::remove_file(temporary)?;
+        }
+        Ok(())
+    }();
+    if copied.is_err() {
+        // The error of the copy says more than one of this.
+        drop(fs::remove_file(temporary));
+    }
+    copied
+}
+
+/// Deletes the copies made before upgrades in `directory`, which would keep the text of what was
+/// deleted since.
+pub(crate) fn remove_copies(directory: &Path) -> io::Result<()> {
+    for file in fs::read_dir(directory)? {
+        let file = file?;
+        if !file.file_name().as_encoded_bytes().starts_with(b"fi.db.v") {
+            continue;
+        }
+        unless_gone(fs::remove_file(file.path()))?;
+    }
+    Ok(())
+}
+
+/// `removed`, unless another process removed the file first.
+fn unless_gone(removed: io::Result<()>) -> io::Result<()> {
+    match removed {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        removed => removed,
+    }
 }
 
 /// Brings a database up to date, an empty one included. Returns the version it has then: another
 /// than [`VERSION`] if a newer fi wrote it.
 fn upgrade(connection: &mut SqliteConnection) -> QueryResult<i64> {
+    // An upgrade may make a table again that others name, which foreign keys would refuse. The
+    // pragma does nothing inside a transaction.
+    connection.batch_execute("pragma foreign_keys = off")?;
     // Immediate, so that two processes do not both upgrade it.
-    connection.immediate_transaction(|connection| {
-        let found: i64 = sql::<BigInt>("pragma user_version").get_result(connection)?;
+    let upgraded = connection.immediate_transaction(|connection| {
+        let found = version(connection)?;
         let mut version = found;
         loop {
             match version {
                 0 => v1::upgrade(connection)?,
                 1 => v2::upgrade(connection)?,
+                2 => v3::upgrade(connection)?,
                 _ => break,
             }
             version += 1;
@@ -388,105 +632,11 @@ fn upgrade(connection: &mut SqliteConnection) -> QueryResult<i64> {
         if version != found {
             connection.batch_execute(&format!("pragma user_version = {version}"))?;
         }
-        Ok(version)
-    })
+        Ok::<_, diesel::result::Error>(version)
+    })?;
+    connection.batch_execute("pragma foreign_keys = on")?;
+    Ok(upgraded)
 }
 
 #[cfg(test)]
-mod tests {
-    use std::{env, fs, process};
-
-    use diesel::{
-        Connection as _, ExpressionMethods as _, JoinOnDsl as _, NullableExpressionMethods as _,
-        QueryDsl as _, RunQueryDsl as _, SqliteConnection, connection::SimpleConnection as _,
-        dsl::sql, sql_types::Text,
-    };
-    use uuid::Uuid;
-
-    use super::{
-        Database, VERSION,
-        schema::{entry, session},
-        upgrade, v1,
-    };
-    use crate::StoreError;
-
-    fn uuids(database: &mut SqliteConnection) -> Vec<Uuid> {
-        let stored: Vec<String> = session::table
-            .order(session::id)
-            .select(session::uuid)
-            .load(database)
-            .unwrap();
-        stored.iter().map(|uuid| uuid.parse().unwrap()).collect()
-    }
-
-    #[test]
-    fn version_1_gets_uuids_and_keeps_its_sessions() {
-        let mut database = SqliteConnection::establish(":memory:").unwrap();
-        v1::upgrade(&mut database).unwrap();
-        database
-            .batch_execute(
-                "insert into session values (1, '/a', 0, 's', '[]', null), (2, '/b', 0, 's', '[]', null);
-                 insert into entry values (1, 1, null, 0, 'user', '[]');
-                 update session set head = 1 where id = 1;
-                 pragma user_version = 1;",
-            )
-            .unwrap();
-
-        assert_eq!(upgrade(&mut database).unwrap(), VERSION);
-        let given = uuids(&mut database);
-        assert_eq!(given.len(), 2);
-        assert_ne!(given[0], given[1]);
-        let head: (String, i64) = session::table
-            .inner_join(entry::table.on(session::head.eq(entry::id.nullable())))
-            .select((session::cwd, entry::id))
-            .first(&mut database)
-            .unwrap();
-        assert_eq!(head, ("/a".to_owned(), 1));
-        // Only once.
-        assert_eq!(upgrade(&mut database).unwrap(), VERSION);
-        assert_eq!(uuids(&mut database), given);
-    }
-
-    #[test]
-    fn only_a_database_of_this_version_gets_a_wal() {
-        let path = env::temp_dir().join(format!("fi-wal-{}.db", process::id()));
-        let mode = |connection: &mut SqliteConnection| -> String {
-            sql::<Text>("pragma journal_mode")
-                .get_result(connection)
-                .unwrap()
-        };
-        let database = Database::open(path.clone()).unwrap();
-        assert_eq!(mode(&mut database.0.get()), "wal");
-        assert_eq!(format!("{database:?}"), "Database(Connection)");
-        drop(database);
-
-        fs::remove_file(&path).unwrap();
-        let mut newer = SqliteConnection::establish(path.to_str().unwrap()).unwrap();
-        newer.batch_execute("pragma user_version = 9").unwrap();
-        let refused = Database::open(path.clone());
-        assert!(
-            matches!(refused, Err(StoreError::Version { found: 9, .. })),
-            "{refused:?}"
-        );
-        assert_eq!(mode(&mut newer), "delete");
-        drop(newer);
-        fs::remove_file(&path).unwrap();
-    }
-
-    #[test]
-    fn a_reader_that_blocks_the_cleaning_is_reported() {
-        let path = env::temp_dir().join(format!("fi-clean-{}.db", process::id()));
-        let database = Database::open(path.clone()).unwrap();
-        let wait = "pragma busy_timeout = 0";
-        database.0.get().batch_execute(wait).unwrap();
-        let mut reader = SqliteConnection::establish(path.to_str().unwrap()).unwrap();
-        reader
-            .batch_execute("begin; select count(*) from session")
-            .unwrap();
-        assert!(database.clean().is_err());
-        reader.batch_execute("commit").unwrap();
-        database.clean().unwrap();
-        drop((reader, database));
-        fs::remove_file(&path).unwrap();
-    }
-}
+mod tests;

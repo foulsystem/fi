@@ -34,7 +34,7 @@ use fi_runtime::{
     Extended, LeftOut, Limits, NewSession, NuError, Queue, ResumeError, StartError, Toolbox, Trust,
     User,
 };
-use fi_store::{Format, Session, Store, StoreError};
+use fi_store::{Session, Store, StoreError};
 use mimalloc::MiMalloc;
 use tokio::{
     signal::unix::{Signal, SignalKind, signal},
@@ -266,7 +266,6 @@ struct Place {
     /// The variables of commands.
     env: Vec<(String, String)>,
     extensions: Arc<Extensions>,
-    format: Format,
     skip_shown: bool,
     /// What the user trusts, when the start needed to know.
     trust: Option<Trust>,
@@ -284,7 +283,6 @@ impl Place {
             .map_err(io::Error::from)
             .map_err(FiError::Specs)?;
         let new = NewSession {
-            format: self.format,
             cwd: &self.cwd,
             user: &self.user,
             skills: &skill_places(&self.user),
@@ -354,7 +352,6 @@ async fn ask(target: Target) -> Result<ExitCode, FiError> {
         fi: env::current_exe().map_err(FiError::Exe)?,
         env,
         extensions,
-        format: config.store.format,
         skip_shown: config.read.skip_shown,
         trust,
     };
