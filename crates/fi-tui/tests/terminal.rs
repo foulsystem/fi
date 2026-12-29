@@ -69,6 +69,8 @@ impl Sandbox {
         command
             .current_dir(self.0.path())
             .env_clear()
+            // Where `just cov` wants the coverage of the program.
+            .envs(env::var_os("LLVM_PROFILE_FILE").map(|file| ("LLVM_PROFILE_FILE", file)))
             .env("PATH", path)
             .env("HOME", self.0.path())
             .env("XDG_CONFIG_HOME", self.path("config"))

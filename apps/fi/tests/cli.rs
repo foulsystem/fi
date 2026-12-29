@@ -62,6 +62,8 @@ fn fi_with(
         .arg(argument)
         .current_dir(cwd)
         .env_clear()
+        // Where `just cov` wants the coverage of the program.
+        .envs(env::var_os("LLVM_PROFILE_FILE").map(|file| ("LLVM_PROFILE_FILE", file)))
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", scratch.join("home"))
         .env("XDG_CONFIG_HOME", scratch.join("config"))
