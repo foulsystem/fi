@@ -34,7 +34,7 @@ pub struct User<'a> {
 }
 
 /// When a message that waits is sent.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum When {
     /// After the results of the calls that run, or else once the model is done.
     Now,
@@ -67,6 +67,17 @@ impl Queue {
     /// Adds a message.
     pub fn push(&self, when: When, text: String) {
         self.lists().list(when).push_back(text.into());
+    }
+
+    /// The messages that wait, without taking them, each with its [`When`]: those for now first,
+    /// each list in order.
+    pub fn waiting(&self) -> Vec<(When, String)> {
+        let lists = self.lists();
+        let now = lists.now.iter().map(|message| (When::Now, message));
+        let end = lists.end.iter().map(|message| (When::End, message));
+        now.chain(end)
+            .map(|(when, message)| (when, String::from(&**message)))
+            .collect()
     }
 
     /// Takes back every message that is not stored: those for now first, each list in order.

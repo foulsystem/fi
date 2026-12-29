@@ -15,6 +15,7 @@ fi-core.workspace = true
 fi-extension.workspace = true
 fi-runtime.workspace = true
 fi-store.workspace = true
+fi-tui.workspace = true
 metrics-util.workspace = true
 mimalloc.workspace = true
 serde.workspace = true
@@ -28,7 +29,7 @@ tracing-appender.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
-rustix = { workspace = true, features = ["pty"] }
+rustix = { workspace = true, features = ["pty", "termios"] }
 
 [lints]
 workspace = true

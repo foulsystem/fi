@@ -31,6 +31,7 @@ allow-wildcard-paths = true
 deny = [
     { crate = "anthropic", wrappers = ["fi-anthropic"] },
     { crate = "nu-command", wrappers = ["fi-nu"] },
+    { crate = "ratatui", wrappers = ["fi-tui"] },
 ]
 
 [sources]

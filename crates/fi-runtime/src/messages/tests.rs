@@ -455,6 +455,21 @@ async fn a_message_taken_back_while_it_is_changed_is_not_stored() {
 }
 
 #[test]
+fn waiting_messages_are_listed_and_not_taken() {
+    let queue = Queue::default();
+    queue.push(When::End, "last".to_owned());
+    queue.push(When::Now, "first".to_owned());
+
+    let waiting = [
+        (When::Now, "first".to_owned()),
+        (When::End, "last".to_owned()),
+    ];
+    assert_eq!(queue.waiting(), waiting);
+    assert_eq!(queue.take(), ["first", "last"]);
+    assert_eq!(queue.waiting(), []);
+}
+
+#[test]
 fn a_message_that_cannot_be_stored_keeps_its_place() {
     let queue = Queue::default();
     queue.push(When::Now, "first".to_owned());
