@@ -354,28 +354,39 @@ Web side requests stay under 100,000 tokens: above, Haiku 5.5 costs 5 times more
 
 ## Storage formats
 
-You asked on 2026-12-28 for `fi-store` not to depend on its format: SQLite by default, JSONL or NUONL as a choice. The [design](../ARCHITECTURE.md#formats) has SQLite and JSONL.
+You asked on 2026-12-28 for `fi-store` not to depend on its format, and it had two, SQLite and JSONL. You dropped JSONL on 2026-12-29: each new table would have had to be built twice, nobody used it, and `fi entries` still prints a session as JSON lines.
 
-**An enum, not a trait.** The formats are a closed set chosen at run time. A trait would add a type parameter to everything that holds a session, for the same `match` in the end.
+NUONL was not an option for storage: `native` has to keep its bytes, and it turned `12345678901234567890` into `1.2345678901234567e+19`.
 
-**Why JSONL rather than NUONL:**
+## Database
 
-| | JSONL | NUONL |
-|---|---|---|
-| `native` byte for byte | yes | only as JSON inside a string: converted, `12345678901234567890` became `1.2345678901234567e+19` and `1e3` became `1000.0` |
-| Crates `fi-store` needs | none new | `nuon`, 152 with its dependencies, against 27 for all of `fi-store` today |
-| Tokens saved | none | none: the model never reads these files |
-| From Nushell | `open --raw f \| from json --objects` | `open --raw f \| lines \| each { from nuon }` |
+You asked on 2026-12-29 for projects, commits, exact times, tokens for each message, more metrics, and pi's sessions. The [design](../ARCHITECTURE.md#storage) also took ideas from [tokenmtr](https://github.com/spnngl/tokenmtr), Claude Code and opencode.
 
-**Size and speed**, on a made-up session of 300 questions and answers, 4.5 MB, on an M-series Mac:
+**What was lost before.** Model, stop reason and tokens were already in the JSON of each reply. Durations and request ids were only in the log, which is kept for 14 days. Failed and cancelled requests, commits and prices were nowhere.
 
-| | SQLite | JSONL |
-|---|---|---|
-| Size | 4.9 MB | 4.6 MB |
-| Read the whole session | 10 ms | 11 ms |
-| Add an entry | 0.07 ms | 9 ms |
+**Tokens of a message.** Measured on 496 pi sessions, 991 MB:
 
-Adding to a JSONL file reads it again, to find a line cut by a crash, and waits for the disk. Neither matters next to a request that takes seconds.
+- The difference between two requests gave a usable size for 112,815 of 115,529 pairs. It was 0 or less for 1.6%.
+- For tool results of at least 400 bytes, one token is 2.24 bytes. That single ratio has a median error of 11%, against 44% for the usual 4 bytes. Models before Claude 4.7 use an older tokenizer: 2.94.
+- Unknown is null, not 0, which would lower every average.
+
+**Projects.** Your 213 pi directories come from about 63 remotes, and 140 no longer exist. tokenmtr knows all 140, 125 of them with a remote. You proposed a `rename` column for a project that moved. `project_location` does that for several moves, several clones and a renamed remote.
+
+**Tables shared by providers.** You proposed a table for each provider. That would mean a change of schema for each new one, and `fi-store` would have to know them. What only one provider has is in `model.details`, as JSON.
+
+**Models.** Anthropic's list works with a subscription login: 18 models in 0.3 s, with context, effort levels and retirement, but without prices. fi ships the prices. tokenmtr downloads a public list, which is more code and more network than fi needs.
+
+**Search.** 23,470 texts of pi's users and models, 16.6 MB:
+
+| FTS5 table | Size | Built in | Search |
+|---|---|---|---|
+| **without a copy of the text** | 9 MB | 0.2 s | 1.4 ms |
+| with a copy | 30 MB | 0.2 s | 0.3 ms |
+| any part of a word (trigram) | 51 MB | 1.2 s | 1.3 ms |
+
+**Git.** Commit, subject and changed files take 17 ms on fi.
+
+**Left out:** files touched by each session, which the entries already tell; a rating of sessions; embeddings; compression; quotas, budgets and currencies, which tokenmtr handles.
 
 ## Release build
 

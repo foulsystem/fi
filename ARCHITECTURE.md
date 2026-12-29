@@ -12,7 +12,7 @@ One binary, no required runtime dependency, built from a workspace of small crat
 |---|---|---|---|
 | `fi-core` | entries, the loop, the `Provider`, `Tools` and `Journal` traits | nothing | `serde`, `serde_json`, `tokio` (`sync`, `macros`) |
 | `fi-anthropic` | the Messages API, `fi login`, everything specific to Claude | `fi-core` | `anthropic` |
-| `fi-store` | sessions and entries, in SQLite or JSONL | `fi-core` | `diesel` |
+| `fi-store` | projects, sessions, entries, and what they cost, in SQLite | `fi-core` | `diesel` |
 | `fi-nu` | the embedded Nushell engine: run, cancel, NUON | nothing | `nu-*` |
 | `fi-tools` | `read`, `edit`, `write`, and which lines of a file the model has seen | nothing | `similar`, `tempfile`, `base64` |
 | `fi-extension` | the [hooks](#extensions) of an extension, and fi's own extensions, one module each; the first is `rtk` | `fi-core` | `tokio` (`process`) |
@@ -138,7 +138,7 @@ After a change of `Cargo.lock`, `just vet-exempt` records the crates that nobody
 
 ### Tests and benchmarks
 
-**Property tests** use `proptest`, for functions whose rule holds for any input: which commands rtk may see, the output limit, the storage formats, `edit`, the lines already shown. They run in `just check`.
+**Property tests** use `proptest`, for functions whose rule holds for any input: which commands rtk may see, the output limit, `edit`, the lines already shown. They run in `just check`.
 
 **Benchmarks** use `gungraun`, which counts instructions and allocations, so results do not depend on the machine's load. It needs Valgrind, which this Mac lacks, so `just gungraun` runs it in a container, as foulwaf does. It covers only what fi computes itself: the compaction view, building the context from SQLite, NUON output, and a `read` of a file already shown.
 
@@ -158,9 +158,6 @@ model = "claude-haiku-5-5"   # runs web_search and web_fetch
 method = "vcc"               # or "provider"
 limit = 200000               # tokens
 idle_limit = 100000          # tokens, once the cache has expired
-
-[store]
-format = "sqlite"            # or "jsonl", for new sessions
 
 [read]
 skip_shown = true            # leave out the lines the model has already seen
@@ -227,14 +224,14 @@ The places, in order:
 |---|---|
 | `~/.config/fi/` | `config.toml`, `trust.json`, `mcp.toml`, `SYSTEM.md`, `APPEND_SYSTEM.md`, `AGENTS.md`, `skills/`, and `extensions/<name>.toml` |
 | `~/.local/share/fi/` | `fi.db`, `auth.json`, MCP tokens |
-| `~/.local/share/fi/sessions/<id>/` | `lock`, one file per tool call with its full output, and `session.jsonl` in that format |
+| `~/.local/share/fi/sessions/<id>/` | `lock`, and one file per tool call with its full output |
 | `~/.local/state/fi/log/` | logs |
 
 The `XDG_*` variables move them. fi creates its data and state directories with mode 0700, because the database and the saved outputs hold whatever the commands printed. It warns when other users can read an `mcp.toml` that has an `env` table.
 
 **One process per session.** A prompt holds an exclusive lock on `lock` (`std::fs::File::try_lock`) from before it reads the context until its last append. A second process fails at once with `session 42 is in use`. The system releases the lock when a process dies, so `kill -9` leaves nothing to clean up. Taking the lock also sets the file's modification time, which says which session was used last. Reading with `fi entries` takes no lock, so that `recall` can run inside a prompt.
 
-**Deletion.** `fi rm <id>` takes the lock, deletes the session from the store, then its directory. In SQLite, foreign keys are off for that one transaction, and `VACUUM` then writes the database again without the deleted text, [for both reasons measured](docs/THINKING.md#deleting-a-session). If another process prevents that, `fi rm` fails and says that the text may remain until the next one. An interrupted `fi rm` is finished by running it again. Nothing else deletes outputs, since stored entries name those files.
+**Deletion.** `fi rm <id>` takes the lock, deletes the session from the [store](#storage), then its directory. Nothing else deletes outputs, since stored entries name those files.
 
 **API keys stay out of commands.** `fi` removes `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` from the environment it gives to Nushell, MCP servers and extensions. This prevents accidents, such as a command that prints its environment. It does not stop a hostile command, which runs as the user and can read `auth.json`.
 
@@ -359,54 +356,210 @@ Later steps add three kinds: `Tools` (tools added or removed during a session), 
 
 `native` is the provider's own JSON, verbatim. `parts` is the same turn in neutral form, without reasoning. The provider produces both from one response and neither changes afterwards. Storing `parts` lets `recall`, `fi-compaction` and any other provider read a turn without the crate that produced it.
 
-### Formats
+### Storage
 
-`fi-store` hides how sessions are stored. `Store`, `Session` and `StoreError` name no format, and no type of `diesel` is public. Each format is a private module, chosen by a `match` on `Format`:
+All sessions are in `fi.db`, a SQLite database. No type of `diesel` is public. The rule for what it holds: store now what would be lost otherwise, and compute the rest when it is needed.
 
-| `store.format` | Where | |
-|---|---|---|
-| `sqlite` (default) | `fi.db` | the schema below |
-| `jsonl` | `sessions/<id>/session.jsonl` | one line for the session, then one per entry |
-
-- **Same tests:** every test of `fi-store` runs on every format.
-- **Numbers:** creating the directory `sessions/<id>/` reserves the number, whatever the format, so two formats never share one.
-- **UUID:** each session also has a random one, stored with it. It is the session id the provider gets, so a session keeps it when it is resumed. People use the number.
-- **Existing sessions** keep their format. The setting only applies to new ones, and `fi -c` finds both.
-- **JSON everywhere:** an entry is the same JSON in each format, so `native` keeps its bytes. A format may only turn a line break between two JSON tokens into a space.
-- **Reading from outside:** `fi entries <id>` prints a session as JSON lines, whatever its format: the lines of a `session.jsonl`, every branch included. `recall` uses it.
-
-A JSONL file is only appended to. A line holds `id`, `parent`, `created_at` and the entry under its kind; `{"head": 12}` moves the head. Each append is synced. A last line cut by a crash is dropped at the next append.
-
-NUONL would be one more module. It is not planned, see [the reasons](docs/THINKING.md#storage-formats).
-
-### SQLite
+- **Numbers:** creating the directory `sessions/<id>/` reserves the number of a session.
+- **UUID:** each session also has a random one. It is the session id the provider gets, so a session keeps it when it is resumed. People use the number.
+- **Entries never change.** `body` is written once. Only `message_tokens` is filled in later, when the next response tells it.
+- **Times** are in milliseconds since 1970, UTC.
+- **Reading from outside:** `fi entries <id>` prints a session as JSON lines: one for the session, one per entry with every branch, then `{"head": 12}`. `recall` uses it. `body` is plain JSON, so `open fi.db | query db` works from Nushell too.
 
 ```sql
-create table session (
+create table project (
   id         integer primary key,
-  cwd        text    not null,
-  created_at integer not null,
-  system     text    not null,
-  tools      text    not null,
-  head       integer references entry(id),
-  uuid       text    not null unique
+  name       text    not null,
+  created_at integer not null
+) strict;
+
+-- Where a project is or was. A place belongs to one project.
+create table project_location (
+  kind       text    not null check (kind in ('path', 'remote')),
+  value      text    not null,
+  project    integer not null references project(id) on delete cascade,
+  first_seen integer not null,
+  last_seen  integer not null,
+  primary key (kind, value)
+) strict, without rowid;
+
+create table project_tag (
+  project integer not null references project(id) on delete cascade,
+  kind    text    not null check (kind in ('language', 'domain', 'technology')),
+  value   text    not null,
+  primary key (project, kind, value)
+) strict, without rowid;
+
+create table git_commit (
+  id      integer primary key,
+  project integer not null references project(id) on delete cascade,
+  hash    text    not null,
+  subject text    not null,
+  unique (project, hash)
+) strict;
+
+create table session (
+  id             integer primary key,
+  uuid           text    not null unique,
+  project        integer not null references project(id),
+  parent         integer references session(id) on delete set null,  -- the session it is a fork of
+  origin         text    not null default 'fi',  -- or 'pi'
+  imported_id    text,                           -- its id where it comes from
+  fi_version     text,                           -- the fi that created it, or first continued it
+  cwd            text    not null,
+  title          text,                           -- from the first message of the user
+  created_at     integer not null,
+  last_active_at integer not null,
+  system         text    not null,
+  tools          text    not null,
+  head           integer references entry(id),
+  unique (origin, imported_id)
 ) strict;
 
 create table entry (
-  id         integer primary key,
-  session    integer not null references session(id),
-  parent     integer references entry(id),
-  created_at integer not null,
-  kind       text    not null,
-  body       text    not null
+  id                       integer primary key,
+  session                  integer not null references session(id),
+  parent                   integer references entry(id),
+  created_at               integer not null,
+  kind                     text    not null,
+  body                     text    not null,
+  message_tokens           integer,  -- counted by the provider, null when it cannot be known
+  estimated_message_tokens integer,  -- from its bytes, null for an image or a PDF
+  estimator                integer,  -- which way of estimating
+  git_commit               integer references git_commit(id) on delete set null,
+  git_branch               text,
+  git_dirty                integer   -- 1 when tracked files had changes that were not committed
 ) strict;
+
+-- One row per try, so a request sent three times has three.
+create table request (
+  id                integer primary key,
+  session           integer not null references session(id),
+  entry             integer references entry(id),  -- the response, null when there is none
+  purpose           text    not null,              -- as the label of the metric
+  provider          text    not null,
+  subscription      integer not null,              -- 1 when sent with a login
+  model             text    not null,              -- the one asked for
+  answered_by       text,                          -- the one that answered
+  effort            text,
+  started_at        integer not null,
+  first_token_ms    integer,
+  duration_ms       integer,
+  stop              text,
+  error             text,                          -- a kind such as 'overloaded_error', never a text
+  request_id        text,
+  input             integer,
+  output            integer,                       -- thinking included
+  thinking          integer,
+  cache_read        integer,
+  cache_write_5m    integer,
+  cache_write_1h    integer,
+  cache_miss        text,
+  cache_miss_tokens integer,
+  reported_cost     integer                        -- millionths of a dollar, from an import
+) strict;
+
+create table tool_call (
+  id            integer primary key,
+  session       integer not null references session(id),
+  entry         integer not null references entry(id),  -- the results
+  call          text    not null,
+  tool          text    not null,
+  started_at    integer not null,
+  duration_ms   integer,
+  failed        integer not null,
+  output_bytes  integer not null,
+  lines_added   integer,  -- by `edit` and `write`
+  lines_removed integer
+) strict;
+
+create table model (
+  provider       text    not null,
+  id             text    not null,
+  name           text    not null,
+  context_window integer,
+  max_output     integer,
+  released_at    integer,
+  retires_at     integer,
+  details        text    not null,  -- the provider's own JSON
+  fetched_at     integer not null,
+  primary key (provider, id)
+) strict, without rowid;
+
+-- Millionths of a dollar for a million tokens: $4 is 4000000.
+create table model_price (
+  provider            text    not null,
+  model               text    not null,
+  valid_from          integer not null,
+  above_prompt_tokens integer not null,  -- 0, or the size above which the row applies
+  input               integer not null,
+  output              integer not null,
+  cache_read          integer not null,
+  cache_write_5m      integer not null,
+  cache_write_1h      integer not null,
+  primary key (provider, model, valid_from, above_prompt_tokens)
+) strict, without rowid;
+
+-- What the user and the model wrote, without tool output. The row is that of the entry.
+create virtual table search using fts5(
+  text, content = '', contentless_delete = 1, tokenize = 'unicode61 remove_diacritics 2'
+);
+
+create index session_project on session(project);
+create index session_cwd on session(cwd, last_active_at);
+create index session_head on session(head);
+create index session_parent on session(parent);
+create index entry_session on entry(session);
+create index entry_parent on entry(parent);
+create index entry_git_commit on entry(git_commit);
+create index request_session on request(session);
+create index request_entry on request(entry);
+create index tool_call_session on tool_call(session);
+create index tool_call_entry on tool_call(entry);
+
+-- In millionths of a dollar. Null when the price is not known, never 0.
+create view request_cost as
+select r.id as request, r.session as session, coalesce(r.reported_cost, (
+  select (coalesce(r.input, 0) * p.input + coalesce(r.output, 0) * p.output
+    + coalesce(r.cache_read, 0) * p.cache_read
+    + coalesce(r.cache_write_5m, 0) * p.cache_write_5m
+    + coalesce(r.cache_write_1h, 0) * p.cache_write_1h + 500000) / 1000000
+  from model_price p
+  where p.provider = r.provider and p.model = coalesce(r.answered_by, r.model)
+    and p.valid_from <= r.started_at
+    and (p.above_prompt_tokens = 0 or p.above_prompt_tokens < coalesce(r.input, 0)
+      + coalesce(r.cache_read, 0) + coalesce(r.cache_write_5m, 0) + coalesce(r.cache_write_1h, 0))
+  order by p.valid_from desc, p.above_prompt_tokens desc limit 1
+)) as cost
+from request r
+where r.input is not null or r.reported_cost is not null;
 ```
 
-A session is a tree. `head` is the active leaf, and branching means pointing `head` at an older entry. If that entry holds calls, they are answered as after a kill. Context is a recursive query from `head` through `parent`, stopping at the first `Compaction`. Compacted entries stay in the database.
+**Tree.** `head` is the active leaf, and branching means pointing `head` at an older entry. If that entry holds calls, they are answered as after a kill. Context is a recursive query from `head` through `parent`, stopping at the first `Compaction`. Compacted entries stay in the database.
 
-**Versions:** `user_version` holds the version of the schema, and each version has its module, `sqlite/v1.rs`, `sqlite/v2.rs`. A module changes what the one before it left, and never changes once released. An empty database goes through all of them, so old and new ones end up with the same schema. A later module may use the code of an earlier one.
+**Projects.** A project is known by its places: the main directory of its repository, which all worktrees share, and its remote `origin` as `host/owner/repo`. Without git, the place is the working directory. When a session starts:
 
-WAL mode. `body` stays plain JSON so `open fi.db | query db` works from Nushell.
+| Remote | Path | |
+|---|---|---|
+| known | any | that project; the path becomes one of its places, so a moved clone is recognised |
+| new, or none | known | that project; a new remote becomes one of its places, so a renamed one is recognised |
+| new, or none | new | a new project |
+
+What this cannot tell, such as a directory without a remote that moved, is joined by hand with `fi project merge`. A directory reused for another repository is wrongly taken for a renamed remote.
+
+**Commits.** Each entry says which commit was checked out when it was stored. The subject is kept because a rebase makes commits disappear. fi asks git before a message of the user and after each tool call, with `--no-optional-locks` and without `core.fsmonitor`, which could start a program. After one answer that takes more than 2 s, fi stops asking for that session.
+
+**Tokens of a message.** A provider counts requests, not messages. But the prompt of a request, less the prompt and the output of the one before, is the size of what was added. fi stores it when one entry was added and both requests went to the same model, with no compaction between them. The estimate is one token for 2.24 bytes, see [the measurements](docs/THINKING.md#database).
+
+**Costs** are computed from `model_price`, so correcting a price corrects every total. The provider's crate holds the prices, since its API does not give them. With a subscription, a cost is what the request would have cost with a key.
+
+**Deletion.** `fi rm` deletes all that belongs to the session, its requests included, and rewrites the files so that no text is left in them. `VACUUM` does it: overwriting the rows would miss the copies that SQLite leaves in its pages. The search is optimised first, since FTS5 keeps deleted words until then. If another process prevents that, `fi rm` fails and says that the text may remain until the next one. An interrupted `fi rm` is finished by running it again. See [the measurements](docs/THINKING.md#deleting-a-session).
+
+**Versions.** `user_version` holds the version of the schema, and each version has its module, `sqlite/v1.rs`, `sqlite/v2.rs`. A module changes what the one before it left, and never changes once released. An empty database goes through all of them, so old and new ones end up with the same schema. Before it changes a database that has sessions, fi copies it to `fi.db.v2`, named after the old version. The next `fi rm` deletes that copy, which would keep the text.
+
+WAL mode, foreign keys on.
+
+**PostgreSQL**, if it comes, can hold all of this but `search`, which would use its own full-text search.
 
 ## Provider
 
@@ -542,7 +695,7 @@ The notes of changed files that fi adds to a user message are left out: they are
 
 ### Recall
 
-`recall` is a Nushell command, not a fifth tool. It is a short script in `fi-runtime` that filters `fi entries`, so it does not depend on the storage format; `fi-nu` only runs the startup script it is given. A search ignores case, covers every branch, and leaves out compactions and earlier uses of `recall`:
+`recall` is a Nushell command, not a fifth tool. It is a short script in `fi-runtime` that filters `fi entries`, so it does not depend on the schema; `fi-nu` only runs the startup script it is given. A search ignores case, covers every branch, and leaves out compactions and earlier uses of `recall`:
 
 ```nu
 recall "auth token"    # entries of this session matching a regex, with their numbers
@@ -728,10 +881,10 @@ Only tools are supported, not MCP prompts, resources or sampling.
 
 ## pi sessions
 
-pi's JSONL is not [fi's](#formats): it cannot hold `native`. It is only read and written at the edge, as pi session version 3:
+pi's sessions are only read and written at the edge, by `fi-pi`, as pi session version 3:
 
 ```text
-fi import session.jsonl     new fi session with the same tree
+fi import <file or folder>  each session with its tree; the same again only adds what is new
 fi export 42 > out.jsonl    opens with `pi --session out.jsonl`
 ```
 
@@ -805,6 +958,9 @@ fi -c                          resume a prompt that was interrupted or reached `
 fi -s 42 "…"                   continue session 42, in its own directory
 fi -s 42 --from 1253 "…"       branch: continue it from its entry 1253
 fi entries 42                  print a session as JSON lines, with the numbers of its entries
+fi search 'rate limit'         search all sessions, imported ones too
+fi project                     list the projects; `merge`, `tag` and `untag` change them
+fi models                      list the models and their prices
 fi rm 42                       delete a session
 fi acp                         serve an editor
 ```
@@ -824,6 +980,8 @@ fi runs commands with the user's rights and does not ask. Isolation belongs to a
 `fi`, `fi -c` and `fi -s 42` without a prompt open it, when stdin and stdout are terminals. An interrupted prompt goes on at once. One provider, toolbox and session serve all its prompts, so shell variables stay.
 
 It looks and behaves like pi in fullscreen: the conversation scrolls, the prompt and the footer stay in place, with pi's keys and the colours of its dark theme. `fi-tui` only draws and reads keys. Two channels connect it to `fi`, and it knows no session, provider or file. When it ends, the conversation is printed to the normal screen.
+
+The footer shows what the session cost: `$0.42`, or `$0.42+` when the price of some requests is not known.
 
 What pi does not have:
 
@@ -845,19 +1003,21 @@ Each step is done when its check passes. API tests use the SDK's mock client. A 
 2. **Loop, `fi-store`, `fi-anthropic` with an API key, `fi-runtime`.** No real tool yet. Checks: `fi-core` tests run the loop with a fake provider, fake tools and an in-memory journal, without building Nushell, SQLite or the SDK; a mock conversation with two tool calls produces the expected entries; the loop stops at `max_turns`, and a compaction does not reset the count; the data directory has mode 0700; each request of a mock conversation starts with the whole previous one; the static Linux binaries build in CI; live, `fi "…"` answers a question, and a second turn reads the cache after a change of effort.
 3. **`fi login`.** `hyper` serves the callback; it is already in the tree. Checks: a session started with an API key continues with a login, and back; on the mock client, the headers, betas, `system` blocks and tool names equal those pi sends for the same conversation, and each beta appears once; both login methods work; live, with a subscription token, `fi "…"` answers and the cache check of step 2 passes; two fi processes started with an expired token both succeed; `auth.json` has mode 0600.
 4. **`fi-nu`.** Checks: a table holding an error, a closure and a duration still prints; a cancelled `^sh -c 'sleep 60 & sleep 60'` returns at once and leaves no process; `^sh -c 'echo out; echo err >&2; exit 3'` reports `out`, `err` and 3; a variable set in one call is readable in the next; two sessions in different directories run at once and each sees its own; every example in the guide runs; `^git log` goes through rtk, while `ls`, `find foo` and `git log | lines` do not, and all of them still work without rtk on the `PATH`; with `ANTHROPIC_API_KEY` set, `$env` and `^env` do not show it; live, the second request of a prompt reports `cache_read_input_tokens > 0`.
-5. **`config.toml`, storage formats and observability.** Checks: the tests of `fi-store` pass on both formats; a JSONL file cut in the middle of its last line still opens; a misspelled key is reported by name; after a prompt, the log holds its spans and metrics, and a marker string placed in the prompt, a command and its output appears nowhere in it, even with `FI_LOG=trace`; two processes writing at once leave only whole lines; Clippy rejects a `tracing` span guard held across an `.await`, which would put other tasks' events in the wrong span.
+5. **`config.toml` and observability.** Checks: a misspelled key is reported by name; after a prompt, the log holds its spans and metrics, and a marker string placed in the prompt, a command and its output appears nowhere in it, even with `FI_LOG=trace`; two processes writing at once leave only whole lines; Clippy rejects a `tracing` span guard held across an `.await`, which would put other tasks' events in the wrong span.
 6. **`fi-tools`, `fi-extension`, `AGENTS.md` and retries.** The [system prompt](#system-prompt) gets the instructions, and fi's own prompt a line asking for independent calls in one response. Checks: the prompt is stored once and stays the same after the file changes; `read` on a PDF lets the model quote it; `edit` rejects zero, multiple and overlapping matches and leaves the file untouched; a 1 MB output is cut and its full copy is readable; on the mock client, a call whose input is not valid JSON gets an error result and the session continues; a reply cut in the middle is asked for again and stored once.
 7. **Continue, branch, delete, then the lines already shown**, in two pull requests. Checks of the first: `kill -9` during a tool call, then `-c`, gives a request the API accepts; a second process on a busy session fails and changes nothing; `fi -c` alone continues after `max_turns`; after `cd` in one process, the first `nu` result of the next one says that the shell is new; `fi rm` leaves nothing in the store and no file; replayed requests are byte-identical up to the new entry. From here, fi is used to build fi. Checks of the second: reading a file again after a change returns only the changed lines; the state computed from the entries equals the live one, also in a continued session; a file changed between two prompts is named in the note stored with the second one; `write` on a file changed by a command is refused; with `read.skip_shown = false`, every `read` is whole.
 8. **`fi-compaction` and `recall`.** Checks: `view` runs over every local pi session, stays within its limit, and its size is recorded in THINKING.md; `just gungraun` reports the cost of `view` and of building the context; live, a session compacted between tool calls finishes its task; compacting twice gives the same text as compacting once at the later point; a prompt sent after the cache has expired compacts from `idle_limit`; `recall` finds a tool output that the view dropped.
 9. **Skills.** Their names, descriptions and paths go in the system prompt; the model opens the file with `read`. `trust.json` replaces `trust` in `config.toml`, covers all that comes from a project, and fi asks when it has no answer. Checks: pi's `trust.json` works as it is; the model opens a skill when a task matches its description.
 10. **`fi-tui`**, in six pull requests: messages while fi works and the thinking of the model; the UI; the shared shell, folded turns, cache, commands and file names; the tree and the pickers of sessions and models; review; side questions, context and tables. Checks: after the UI ends by Ctrl+D, a panic or `kill`, the terminal is as before; a session of 5,000 entries scrolls and streams at 30 frames a second; each request still starts with the whole previous one, with messages in between; live, the second prompt of a session reads the cache.
 
+    **The database**, in three pull requests between the second and the third: the [schema](#storage) with projects and commits; requests, tool calls and prices; `fi import` for pi's sessions, and search. Checks: a database of the old version opens with all its sessions; the cost of a prompt equals that of its tokens at the listed prices; all of pi's sessions import, and their tokens and costs equal those tokenmtr counts; an imported session continues.
+
 **Pause here.** Use fi for real work, then run the same ten tasks with fi and with pi, on the same model and effort. Fix what counts as a success before the first run, alternate fi and pi on the same day, and check that the instructions were followed, not only that the task succeeded. Compare success, cost, time and the rate of Nushell errors, and record them in THINKING.md. So few tasks only show large differences. If fi makes more Nushell errors than pi, extend the guide. Run fi again with effort `high`, with `compaction.limit = 100000` and with `read.skip_shown = false`, and compare the cost of a completed task, not of a request. Then decide which of the next steps are still wanted.
 
 11. **Web tools.** Checks: live, a question that needs a search is answered with its source; a long page is cut and its full copy is readable; the side request's tokens appear under `purpose = "web"`; both work with `web.model` set to Haiku 5.5 and to Sonnet 5.6.
 12. **`fi-mcp`.** Checks: the official `server-everything` lists its tools and `echo` answers; a remote server works after an OAuth login; live, Claude finds and calls a deferred tool, and the next request reads the cache; on the mock client, a turn that ends with `Pause` continues; a session resumes after a server has added and lost a tool; a server that never answers does not block the start.
 13. **`fi-acp`.** Checks: in Zed, a prompt streams text and tool calls, cancel stops a running command, and a session started on the command line loads; two sessions run at once and cancelling one leaves the other running; every line on stdout is valid JSON-RPC, even when a command prints.
-14. **`fi-pi`.** Checks: a real pi session imports and continues; an exported one opens in pi 1.12.
+14. **`fi export`.** Check: an exported session opens in pi 1.12.
 15. **`fi-piext`.** One row of its table at a time, starting with tools, then events, commands and dialogs. Checks: `git-clone` from pi-ext clones a repository, and cancelling it leaves no process; an extension that blocks a `tool_call` stops the command; the most downloaded extensions are run in a container, and the result of each is recorded in THINKING.md; without an installed extension, Bun is not started.
 16. **`compaction.method = "provider"`.** Check: the same live test as step 8. Drop this step if the view turns out to be enough.
 
