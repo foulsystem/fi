@@ -13,7 +13,7 @@ use tracing::{Instrument as _, field, info_span};
 use crate::{
     contract::{
         Cancel, Event, Events, Journal, Limits, LoopError, Outcome, Preamble, Provider, Request,
-        Stop, Tools, Turn,
+        Stop, Tools, Turn, UserSide,
     },
     entry::{Call, Content, Entry, Origin, Part, ToolResult},
 };
@@ -23,16 +23,15 @@ use crate::{
 /// # Errors
 ///
 /// When the provider or the journal fails. What was stored before stays valid.
-pub async fn run<P: Provider, T: Tools, J: Journal>(
+pub async fn run<P: Provider, T: Tools, J: Journal, W: Fn() -> bool>(
     provider: &P,
     tools: &T,
     journal: &mut J,
     preamble: Preamble<'_>,
     limits: &mut Limits,
-    events: &Events,
-    cancel: &Cancel,
+    user: &UserSide<'_, W>,
 ) -> Result<Outcome, LoopError<P::Error, J::Error>> {
-    let mut stop_signal: watch::Receiver<bool> = cancel.clone();
+    let mut stop_signal: watch::Receiver<bool> = user.cancel.clone();
     loop {
         if limits.turns == 0 {
             return Ok(Outcome::MaxTurns);
@@ -46,7 +45,7 @@ pub async fn run<P: Provider, T: Tools, J: Journal>(
         let turn = tokio::select! {
             biased;
             _ = stop_signal.wait_for(|stop| *stop) => return Ok(Outcome::Cancelled),
-            turn = ask(provider, request, events) => turn.map_err(LoopError::Provider)?,
+            turn = ask(provider, request, user.events) => turn.map_err(LoopError::Provider)?,
         };
         let calls: Vec<Call> = turn
             .parts
@@ -67,23 +66,24 @@ pub async fn run<P: Provider, T: Tools, J: Journal>(
                 usage: turn.usage,
             })
             .map_err(LoopError::Journal)?;
-        send(events, Event::Usage(turn.usage));
+        send(user.events, Event::Usage(turn.usage));
         if !calls.is_empty() {
             let mut results: Vec<ToolResult> = Vec::with_capacity(calls.len());
             for call in calls {
-                results.push(answer(tools, call, turn.stop, events, cancel).await);
+                results.push(answer(tools, call, turn.stop, user.events, user.cancel).await);
             }
             journal
                 .append(&Entry::Results(results))
                 .map_err(LoopError::Journal)?;
         }
-        if *cancel.borrow() {
+        if *user.cancel.borrow() {
             return Ok(Outcome::Cancelled);
         }
         match turn.stop {
             Stop::Done => return Ok(Outcome::Done),
             Stop::Length => return Ok(Outcome::Length),
             Stop::Refusal => return Ok(Outcome::Refusal),
+            Stop::Tools if (user.waiting)() => return Ok(Outcome::Waiting),
             Stop::Tools if limits.turns > 0 && turn.usage.context() > limits.context => {
                 return Ok(Outcome::ContextFull);
             }
@@ -172,12 +172,7 @@ async fn answer<T: Tools>(
     histogram!("fi_tool_seconds", "tool" => tool.clone()).record(start.elapsed());
     histogram!("fi_tool_output_bytes", "tool" => tool)
         .record(u32::try_from(bytes).unwrap_or(u32::MAX));
-    send(
-        events,
-        Event::Ran {
-            failed: output.failed,
-        },
-    );
+    send(events, Event::Ran(output.clone()));
     ToolResult {
         call: call.id,
         content: output.content,
@@ -203,7 +198,7 @@ fn send(events: &Events, event: Event) {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::VecDeque, convert::Infallible, future, sync::Mutex};
+    use std::{cell::Cell, collections::VecDeque, convert::Infallible, future, iter, sync::Mutex};
 
     use metrics_util::debugging::{DebugValue, DebuggingRecorder};
     use serde_json::value::RawValue;
@@ -214,7 +209,7 @@ mod tests {
     use crate::{
         Call, CallId, Cancel, Compaction, Content, Entry, Event, Events, Journal, Limits, Outcome,
         Part, Preamble, Provider, ProviderId, Request, Stop, ToolOutput, ToolSpec, Tools, Turn,
-        Usage,
+        Usage, UserSide,
     };
 
     /// Gives its turns in order, then never answers.
@@ -312,17 +307,14 @@ mod tests {
             system: "",
             tools: &[],
         };
-        run(
-            &provider,
-            &echo(cancel),
-            journal,
-            preamble,
-            limits,
-            &events,
-            &cancelled,
-        )
-        .await
-        .unwrap()
+        let user = UserSide {
+            events: &events,
+            cancel: &cancelled,
+            waiting: || false,
+        };
+        run(&provider, &echo(cancel), journal, preamble, limits, &user)
+            .await
+            .unwrap()
     }
 
     /// One line per entry: `assistant`, or the texts of the results.
@@ -417,18 +409,66 @@ mod tests {
             tools: &[],
         };
         let tools = echo(cancel);
+        let user = UserSide {
+            events: &events,
+            cancel: &cancelled,
+            waiting: || false,
+        };
         run(
             &provider,
             &tools,
             &mut Memory::default(),
             preamble,
             &mut FREE.clone(),
-            &events,
-            &cancelled,
+            &user,
         )
         .await
         .unwrap();
         assert_eq!(*tools.2.lock().unwrap(), [r#"cancel [Text("cancel")]"#]);
+    }
+
+    #[tokio::test]
+    async fn the_event_of_a_call_carries_what_the_model_reads() {
+        let (cancel, cancelled) = watch::channel(false);
+        let (events, mut shown) = mpsc::unbounded_channel::<Event>();
+        let turns = vec![turn(Stop::Tools, &["a"]), turn(Stop::Done, &[])];
+        let provider = Script(Mutex::new(turns.into()));
+        let preamble = Preamble {
+            session: Uuid::nil(),
+            system: "",
+            tools: &[],
+        };
+        let user = UserSide {
+            events: &events,
+            cancel: &cancelled,
+            waiting: || false,
+        };
+        let mut journal = Memory::default();
+        let mut limits = FREE;
+        run(
+            &provider,
+            &echo(cancel),
+            &mut journal,
+            preamble,
+            &mut limits,
+            &user,
+        )
+        .await
+        .unwrap();
+        let ran: Vec<ToolOutput> = iter::from_fn(|| shown.try_recv().ok())
+            .filter_map(|event| {
+                if let Event::Ran(output) = event {
+                    Some(output)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let read = ToolOutput {
+            content: vec![Content::Text("a".to_owned())],
+            failed: false,
+        };
+        assert_eq!(ran, [read]);
     }
 
     #[tokio::test]
@@ -456,17 +496,79 @@ mod tests {
             tools: &[],
         };
         let tools = echo(cancel);
+        let user = UserSide {
+            events: &events,
+            cancel: &cancelled,
+            waiting: || false,
+        };
         let outcome = run(
             &provider,
             &tools,
             &mut journal,
             preamble,
             &mut FREE.clone(),
-            &events,
-            &cancelled,
+            &user,
         )
         .await;
         assert_eq!((outcome.unwrap(), journal.0.len()), (Outcome::Cancelled, 0));
+    }
+
+    #[tokio::test]
+    async fn a_waiting_message_ends_the_loop_after_the_results_of_calls() {
+        // How the loop ends with a message that waits, and how often it asked for one.
+        async fn ask(turns: Vec<Turn>, limits: Limits) -> (Outcome, u32) {
+            let (cancel, cancelled) = watch::channel(false);
+            let (events, _shown) = mpsc::unbounded_channel::<Event>();
+            let asked = Cell::new(0);
+            let user = UserSide {
+                events: &events,
+                cancel: &cancelled,
+                waiting: || {
+                    asked.set(asked.get() + 1);
+                    true
+                },
+            };
+            let provider = Script(Mutex::new(turns.into()));
+            let preamble = Preamble {
+                session: Uuid::nil(),
+                system: "",
+                tools: &[],
+            };
+            let mut journal = Memory::default();
+            let mut limits = limits;
+            let tools = echo(cancel);
+            let outcome = run(
+                &provider,
+                &tools,
+                &mut journal,
+                preamble,
+                &mut limits,
+                &user,
+            )
+            .await
+            .unwrap();
+            (outcome, asked.get())
+        }
+        // Neither the last turn nor a full context comes before it.
+        let spent = Limits {
+            turns: 1,
+            context: 5,
+        };
+        let pause = || turn(Stop::Pause, &[]);
+        let calls = vec![pause(), turn(Stop::Tools, &["a"])];
+        assert_eq!(ask(calls, FREE).await, (Outcome::Waiting, 1));
+        let calls = vec![turn(Stop::Tools, &["a"])];
+        assert_eq!(ask(calls, spent).await, (Outcome::Waiting, 1));
+        // A cancel does.
+        let cancelled = vec![turn(Stop::Tools, &["cancel"])];
+        assert_eq!(ask(cancelled, FREE).await, (Outcome::Cancelled, 0));
+        for (stop, outcome) in [
+            (Stop::Done, Outcome::Done),
+            (Stop::Length, Outcome::Length),
+            (Stop::Refusal, Outcome::Refusal),
+        ] {
+            assert_eq!(ask(vec![turn(stop, &[])], FREE).await, (outcome, 0));
+        }
     }
 
     #[tokio::test]

@@ -16,7 +16,8 @@ use anthropic::{
             BetaContentBlock, BetaContentBlockParam, BetaDiagnosticsParam, BetaEffortLevel,
             BetaImageBlockParam, BetaMessage, BetaMessageParam, BetaOutputConfig,
             BetaRequestDocumentBlock, BetaSystemMessageOutputConfig, BetaSystemMessageParam,
-            BetaSystemMessageParamContentBlock, BetaTextBlockParam, BetaTool, BetaToolInputSchema,
+            BetaSystemMessageParamContentBlock, BetaTextBlockParam, BetaThinkingConfigAdaptive,
+            BetaThinkingConfigParam, BetaThinkingDisplayMode, BetaTool, BetaToolInputSchema,
             BetaToolResultBlockParam, BetaToolResultBlockParamContentItem, BetaToolUseBlockParam,
             MessageCreateParams, MessageCreateSystem,
         },
@@ -104,6 +105,10 @@ pub(crate) fn params(
         .system(system(credential, request, cache.clone()))
         .tools(tools)
         .betas(betas)
+        // Readable, so that the user can follow it.
+        .thinking(BetaThinkingConfigParam::Adaptive(
+            BetaThinkingConfigAdaptive::new().display(BetaThinkingDisplayMode::Summarized),
+        ))
         // Moves forward with the conversation.
         .cache_control(cache)
         .diagnostics(BetaDiagnosticsParam::new().previous_message_id(previous));

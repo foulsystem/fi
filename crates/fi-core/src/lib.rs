@@ -11,7 +11,7 @@ mod entry;
 pub use agent::run;
 pub use contract::{
     Cancel, Event, Events, Journal, Limits, LoopError, Outcome, Preamble, Provider, Request, Stop,
-    ToolOutput, ToolSpec, Tools, Turn,
+    ToolOutput, ToolSpec, Tools, Turn, UserSide,
 };
 
 pub use entry::{

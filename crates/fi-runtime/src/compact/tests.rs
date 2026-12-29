@@ -22,7 +22,7 @@ use serde_json::value::RawValue;
 use tokio::sync::{mpsc, watch};
 
 use super::{HEADER, Limits, view};
-use crate::{Extended, Toolbox, prompt};
+use crate::{Extended, Queue, Toolbox, User, prompt};
 
 const HOUR: Duration = Duration::from_hours(1);
 
@@ -260,7 +260,16 @@ async fn run(
     let provider = Script(Mutex::new(turns.into()));
     let message = message.map(str::to_owned);
     prompt(
-        &provider, &tools, session, message, limits, &events, &cancel,
+        &provider,
+        &tools,
+        session,
+        message,
+        limits,
+        User {
+            events: &events,
+            cancel: &cancel,
+            queue: &Queue::default(),
+        },
     )
     .await
     .unwrap()

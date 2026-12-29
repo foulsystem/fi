@@ -140,13 +140,14 @@ pub enum Event {
     Text(String),
     /// A call is about to run.
     Call(Call),
+    /// A message of the user was stored, with this text.
+    Sent(String),
     /// The last call ended.
-    Ran {
-        /// Whether it failed.
-        failed: bool,
-    },
+    Ran(ToolOutput),
+    /// A piece of the readable thinking of the model, never empty.
+    Thinking(String),
     /// A request failed and is about to be sent again. Nothing of the failed try is kept, not even
-    /// the text it showed.
+    /// the text and the thinking it showed.
     Retry {
         /// Why it failed.
         reason: String,
@@ -177,6 +178,17 @@ pub type Events = mpsc::UnboundedSender<Event>;
 /// Turns true when the user cancels, and stays so. Dropping the sender cancels too.
 pub type Cancel = watch::Receiver<bool>;
 
+/// What the loop shares with the side of the user.
+#[derive(Debug)]
+pub struct UserSide<'a, W> {
+    /// Where what happens is told.
+    pub events: &'a Events,
+    /// Turns true when the user cancels.
+    pub cancel: &'a Cancel,
+    /// Says whether a message of the user waits to be sent after the results of calls.
+    pub waiting: W,
+}
+
 /// Why the loop returned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
@@ -192,6 +204,8 @@ pub enum Outcome {
     ContextFull,
     /// No turns are left.
     MaxTurns,
+    /// A message of the user waits. Store it, then call the loop again.
+    Waiting,
 }
 
 /// Why the loop failed.

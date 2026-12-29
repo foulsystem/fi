@@ -77,7 +77,9 @@ fn told(mut shown: UnboundedReceiver<Event>) -> (Vec<String>, Vec<u64>) {
             Event::Text(text) => texts.push(text),
             Event::Retry { wait, .. } => waits.push(wait.as_secs()),
             Event::Call(_)
-            | Event::Ran { .. }
+            | Event::Sent(_)
+            | Event::Thinking(_)
+            | Event::Ran(_)
             | Event::Usage(_)
             | Event::CacheMiss { .. }
             | Event::Compacted { .. } => {}
@@ -237,14 +239,18 @@ async fn a_cancel_ends_a_wait_at_once() {
         context: u64::MAX,
     };
     let before = Instant::now();
+    let shared = UserSide {
+        events: &events,
+        cancel: &cancelled,
+        waiting: || false,
+    };
     let run = fi_core::run(
         &provider,
         &tools,
         &mut journal,
         preamble,
         &mut limits,
-        &events,
-        &cancelled,
+        &shared,
     );
     let user = async {
         assert!(matches!(shown.recv().await, Some(Event::Retry { .. })));
