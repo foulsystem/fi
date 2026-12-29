@@ -287,6 +287,8 @@ impl Sandbox {
         command
             .current_dir(&self.work)
             .env_clear()
+            // Where `just cov` wants the coverage of the program.
+            .envs(env::var_os("LLVM_PROFILE_FILE").map(|file| ("LLVM_PROFILE_FILE", file)))
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", self.root.join("home"))
             .env("XDG_CONFIG_HOME", self.root.join("config"))
