@@ -12,7 +12,7 @@
 use std::{env, fs, hint::black_box, path::Path, process};
 
 use fi_core::{Content, Entry, Journal as _, Origin, Part, ProviderId, Usage};
-use fi_store::{Session, Store};
+use fi_store::{Commit, Places, Session, Store};
 use gungraun::{
     Dhat,
     prelude::{LibraryBenchmarkConfig, library_benchmark, library_benchmark_group, main},
@@ -43,14 +43,20 @@ fn assistant(input: u64) -> Entry {
     }
 }
 
-/// A session of `turns` questions and answers.
+/// A session of `turns` questions and answers, in a repository.
 fn session(turns: usize) -> Session {
     let directory = env::temp_dir().join(format!("fi-bench-{}", process::id()));
     drop(fs::remove_dir_all(&directory));
     let mut session = Store::open(&directory)
         .unwrap()
-        .create(Path::new("/"), "system", &[])
+        .create(Path::new("/"), "system", &[], &Places::default())
         .unwrap();
+    session.checkout().set(Some(Commit {
+        hash: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+        subject: "feat(store): keep the commit of each entry".to_owned(),
+        branch: Some("main".to_owned()),
+        dirty: true,
+    }));
     for _ in 0..turns {
         session.append(&user()).unwrap();
         session.append(&assistant(1000)).unwrap();

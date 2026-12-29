@@ -6,7 +6,7 @@
 
 use std::{
     collections::BTreeMap,
-    fs,
+    fs::{self, File},
     io::ErrorKind,
     os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
@@ -22,7 +22,7 @@ use fi_core::{
 };
 use serde_json::value::RawValue;
 
-use super::super::{Database, copy, remove_copies, unless_gone, v1, v2};
+use super::super::{Database, UpgradeError, copy, remove_copies, unless_gone, upgrade, v1, v2};
 use crate::{
     StoreError,
     tests::{Scratch, raw, text},
@@ -104,7 +104,7 @@ fn answered(provider: &str, native: &str, parts: Vec<Part>) -> Entry {
 /// Fills `database` with three sessions: one with a branch, a compaction and a response of each
 /// provider, one of the same directory without an entry, and one of the root.
 fn fill(database: &mut SqliteConnection) {
-    let native = r#"{"model":"answering","usage":{"input_tokens":10,"output_tokens":20,
+    let native = r#"{"model":"answering","stop_reason":"tool_use","usage":{"input_tokens":10,"output_tokens":20,
         "output_tokens_details":{"thinking_tokens":5},"cache_read_input_tokens":30,
         "cache_creation":{"ephemeral_5m_input_tokens":1,"ephemeral_1h_input_tokens":2}}}"#;
     session(database, 1, "/work/app", 100);
@@ -231,7 +231,7 @@ fn a_database_of_version_2_keeps_what_it_holds() {
              from request order by id"
         ),
         [
-            "1 2 turn anthropic 0 asked answering 101000 10 20 5 30 1 2 - - -",
+            "1 2 turn anthropic 0 asked answering 101000 10 20 5 30 1 2 - tools -",
             "1 5 turn anthropic 1 asked - 105000 100 200 - 300 0 400 - - -",
         ]
     );
@@ -243,6 +243,124 @@ fn a_database_of_version_2_keeps_what_it_holds() {
     let dangling = "select \"table\" as value from pragma_foreign_key_check";
     assert_eq!(rows(&mut read, dangling), [""; 0]);
     assert_eq!(database.latest("/work/app").unwrap(), Some(1));
+}
+
+#[test]
+fn a_stop_reason_of_an_old_response_becomes_the_word_of_the_schema() {
+    let (_scratch, path) = version_2("stops");
+    let mut database = connect(&path);
+    session(&mut database, 1, "/", 0);
+    let reasons = [
+        (r#""end_turn""#, "done"),
+        (r#""stop_sequence""#, "done"),
+        (r#""tool_use""#, "tools"),
+        (r#""pause_turn""#, "pause"),
+        (r#""max_tokens""#, "length"),
+        (r#""model_context_window_exceeded""#, "length"),
+        (r#""server_timeout""#, "length"),
+        (r#""refusal""#, "refusal"),
+        (r#""something_new""#, "-"),
+        ("null", "-"),
+    ];
+    for (reason, _) in reasons {
+        let native = format!(r#"{{"stop_reason":{reason}}}"#);
+        let response = answered("anthropic", &native, Vec::new());
+        entry(&mut database, 1, None, 0, &response);
+    }
+
+    drop(Database::open(path.clone()).unwrap());
+
+    let stops = "select coalesce(stop, '-') as value from request order by id";
+    assert_eq!(
+        rows(&mut connect(&path), stops),
+        reasons.map(|(_, stop)| stop)
+    );
+}
+
+/// The lock of session `id` of `scratch`, held until dropped, as a running fi holds it.
+fn locked(scratch: &Scratch, id: i64) -> File {
+    let directory = scratch.path.join(format!("sessions/{id}"));
+    fs::create_dir_all(&directory).unwrap();
+    let lock = File::create(directory.join("lock")).unwrap();
+    lock.lock().unwrap();
+    lock
+}
+
+const VERSION_OF: &str = "select cast(user_version as text) as value from pragma_user_version";
+
+#[test]
+fn a_database_that_an_older_fi_uses_is_not_upgraded() {
+    let (scratch, path) = version_2("older");
+    fill(&mut connect(&path));
+    // One that is free, one without a lock, and no session of this number.
+    drop(locked(&scratch, 1));
+    fs::create_dir_all(scratch.path.join("sessions/2")).unwrap();
+    fs::create_dir_all(scratch.path.join("sessions/other")).unwrap();
+    let held = locked(&scratch, 4);
+
+    let refused = Database::open(path.clone()).unwrap_err();
+
+    let said = format!(
+        "session 4 is open in an older fi: close it, so that {} can be upgraded",
+        path.display()
+    );
+    assert_eq!(refused.to_string(), said);
+    assert_eq!(rows(&mut connect(&path), VERSION_OF), ["2"]);
+    assert_eq!(copies(&scratch), [""; 0]);
+    assert!(!scratch.path.join("sessions/2/lock").exists());
+
+    drop(held);
+    drop(Database::open(path.clone()).unwrap());
+    assert_eq!(rows(&mut connect(&path), VERSION_OF), ["3"]);
+    // No lock is kept.
+    File::open(scratch.path.join("sessions/1/lock"))
+        .unwrap()
+        .try_lock()
+        .unwrap();
+}
+
+#[test]
+fn the_upgrade_itself_looks_for_an_older_fi_before_it_changes_anything() {
+    let (scratch, path) = version_2("older-late");
+    let mut database = connect(&path);
+    let _held = locked(&scratch, 1);
+
+    let refused = upgrade(&mut database, &path);
+
+    assert!(
+        matches!(
+            refused,
+            Err(UpgradeError::Refused(StoreError::Older { session: 1, .. }))
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(rows(&mut database, VERSION_OF), ["2"]);
+}
+
+#[test]
+fn a_new_database_is_made_whatever_is_locked() {
+    let new = Scratch::new("older-new");
+    let _held = locked(&new, 1);
+    let path = new.path.join("fi.db");
+    drop(Database::open(path.clone()).unwrap());
+    // And one that is up to date is opened.
+    drop(Database::open(path).unwrap());
+}
+
+#[test]
+fn a_lock_that_cannot_be_looked_at_refuses_the_upgrade() {
+    let (scratch, path) = version_2("older-unreadable");
+    let lock = scratch.path.join("sessions/1/lock");
+    drop(locked(&scratch, 1));
+    fs::set_permissions(&lock, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let refused = Database::open(path.clone());
+
+    assert!(
+        matches!(refused, Err(StoreError::Lock { path: ref found, .. }) if *found == lock),
+        "{refused:?}"
+    );
+    assert_eq!(rows(&mut connect(&path), VERSION_OF), ["2"]);
 }
 
 #[test]

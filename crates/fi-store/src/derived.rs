@@ -47,18 +47,20 @@ pub(crate) fn store(
     Ok(())
 }
 
-/// The title a session gets when `entry` is its first message of the user.
+/// The title a session gets from `entry`, when it is a message of the user and none before it had
+/// one: its first line that is not blank.
 fn title(entry: &Entry) -> Option<String> {
     let Entry::User(ref content) = *entry else {
         return None;
     };
-    let line = first_text(content)?.lines().next().unwrap_or_default();
-    Some(
-        line.chars()
+    first_text(content)?.lines().find_map(|line| {
+        let printable: String = line
+            .chars()
             .filter(|character| !character.is_control())
-            .take(TITLE)
-            .collect(),
-    )
+            .collect();
+        let title: String = printable.trim().chars().take(TITLE).collect();
+        (!title.is_empty()).then(|| title.trim_end().to_owned())
+    })
 }
 
 /// What the search finds `entry` by: what the user or the model wrote.

@@ -572,7 +572,7 @@ mod tests {
         let store = Store::open(&scratch.join("data")).unwrap();
         let user = scratch.join("user");
         let new = NewSession {
-            cwd: scratch,
+            workspace: &crate::Workspace::new(scratch, []),
             user: &user,
             skills: &[scratch.join("user/skills")],
             trust,

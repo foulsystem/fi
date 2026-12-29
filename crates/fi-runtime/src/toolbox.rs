@@ -21,12 +21,13 @@ use std::{
 use fi_core::{Call, Cancel, Content, Entry, Part, ToolOutput, ToolSpec, Tools};
 use fi_extension::Extensions;
 use fi_nu::{Ended, Nu, NuError};
-use fi_store::Session;
+use fi_store::{Checkout, Session};
 use fi_tools::{Contents, EditError, Looks, ReadError, Shown, WriteError};
 use serde_json::{Value, json, value::to_raw_value};
 use tokio::{sync::Mutex, time};
 
 use crate::{
+    git::Workspace,
     input::{EDIT, Input, InputError, NU, READ, TIMEOUT, WRITE},
     output::limited,
 };
@@ -180,14 +181,16 @@ pub struct Toolbox {
     extensions: Arc<Extensions>,
     /// Where the full output of each call is saved.
     directory: PathBuf,
-    /// Where a relative path starts.
-    cwd: PathBuf,
+    /// Its directory is where a relative path starts.
+    workspace: Workspace,
+    /// What the entries of the session say is checked out.
+    checkout: Checkout,
     /// Whether the next command that runs has to say that the shell is new.
     new_shell: AtomicBool,
 }
 
 impl Toolbox {
-    /// Starts a Nushell in `cwd`, an absolute path, with the variables of `env` and no other, and
+    /// Starts a Nushell in the directory of `workspace`, with its variables and no other, and
     /// `recall`, which reads `session` through the binary at `fi`. The full output of each call is
     /// saved in the directory of the session. The external commands go through `extensions`. In a
     /// `resumed` session, the first command that runs says that what earlier ones left in the shell
@@ -199,13 +202,13 @@ impl Toolbox {
     pub fn new(
         session: &Session,
         fi: &Path,
-        cwd: &Path,
-        env: impl IntoIterator<Item = (String, String)>,
+        workspace: Workspace,
         extensions: Arc<Extensions>,
         resumed: bool,
         skip_shown: bool,
     ) -> Result<Self, NuError> {
-        let shell = Nu::new(cwd, env, &recall(fi, session.id()))?;
+        let recall = recall(fi, session.id());
+        let shell = Nu::new(workspace.directory(), workspace.env(), &recall)?;
         Ok(Self {
             specs: specs().map_err(io::Error::from)?,
             shell: Mutex::new(shell),
@@ -213,9 +216,15 @@ impl Toolbox {
             skip_shown,
             extensions,
             directory: session.directory().to_owned(),
-            cwd: cwd.to_owned(),
+            workspace,
+            checkout: session.checkout(),
             new_shell: AtomicBool::new(resumed),
         })
+    }
+
+    /// Asks git what is checked out, which the entries stored from now on say.
+    pub(crate) async fn look(&self) {
+        self.checkout.set(self.workspace.commit().await);
     }
 
     fn files(&self) -> MutexGuard<'_, Files> {
@@ -255,7 +264,8 @@ impl Toolbox {
     /// The notes of the files that are no longer as the model saw them.
     pub(crate) fn notes(&self) -> Vec<Content> {
         let files = &mut *self.files();
-        fi_tools::notes(&files.shown, &mut files.looks, &self.cwd, self.skip_shown)
+        let cwd = self.workspace.directory();
+        fi_tools::notes(&files.shown, &mut files.looks, cwd, self.skip_shown)
             .into_iter()
             .map(Content::Text)
             .collect()
@@ -271,7 +281,7 @@ impl Toolbox {
                 Content::Media { .. } => None,
             })
             .collect();
-        self.files().shown.noted(&self.cwd, &texts);
+        self.files().shown.noted(self.workspace.directory(), &texts);
     }
 
     /// Takes what is stored for a call, live or from the entries.
@@ -290,7 +300,7 @@ impl Toolbox {
                 offset,
                 limit,
             } => {
-                let path = self.cwd.join(path);
+                let path = self.workspace.directory().join(path);
                 let mut files = self.files();
                 match *content {
                     [Content::Text(ref status), Content::Text(ref text)] => {
@@ -302,10 +312,12 @@ impl Toolbox {
                 }
             }
             Input::Edit { path, edits } => {
-                self.files().shown.edited(&self.cwd.join(path), &edits);
+                let path = self.workspace.directory().join(path);
+                self.files().shown.edited(&path, &edits);
             }
             Input::Write { path, content } => {
-                self.files().shown.wrote(&self.cwd.join(path), &content);
+                let path = self.workspace.directory().join(path);
+                self.files().shown.wrote(&path, &content);
             }
         }
     }
@@ -321,7 +333,7 @@ impl Toolbox {
             } => {
                 let files = self.files();
                 let shown = self.skip_shown.then_some(&files.shown);
-                let path = self.cwd.join(path);
+                let path = self.workspace.directory().join(path);
                 let content = match fi_tools::read(&path, offset, limit, shown)? {
                     Contents::Text { status, text } => {
                         vec![Content::Text(status), Content::Text(text)]
@@ -337,13 +349,13 @@ impl Toolbox {
                 })
             }
             Input::Edit { path, edits } => {
-                let said = fi_tools::edit(&self.cwd.join(path), &edits)?;
+                let said = fi_tools::edit(&self.workspace.directory().join(path), &edits)?;
                 Ok(reply(said, false))
             }
             Input::Write { path, content } => {
-                let path = self.cwd.join(path);
-                let unseen =
-                    fi_tools::unseen(&self.files().shown, &self.cwd, &path, self.skip_shown);
+                let cwd = self.workspace.directory();
+                let path = cwd.join(path);
+                let unseen = fi_tools::unseen(&self.files().shown, cwd, &path, self.skip_shown);
                 if let Some(note) = unseen {
                     return Ok(unwritten(note));
                 }
@@ -375,7 +387,7 @@ impl Toolbox {
         let ended = nu.run(&source, log, stop).await.map_err(ToolError::Run)?;
         let mut text = limited(&path).map_err(|source| ToolError::Output { path, source })?;
         if self.new_shell.swap(false, Ordering::Relaxed) {
-            let cwd = self.cwd.display();
+            let cwd = self.workspace.directory().display();
             text = format!(
                 "new shell in {cwd}: earlier variables, definitions and cd are gone\n{text}"
             );
@@ -422,9 +434,15 @@ impl Tools for Toolbox {
     }
 
     async fn run(&self, call: &Call, cancel: &Cancel) -> ToolOutput {
-        self.call(call, cancel)
+        let output = self
+            .call(call, cancel)
             .await
-            .unwrap_or_else(|error| reply(explain(&error), true))
+            .unwrap_or_else(|error| reply(explain(&error), true));
+        // `read` changes nothing.
+        if matches!(call.name.as_str(), NU | EDIT | WRITE) {
+            self.look().await;
+        }
+        output
     }
 
     fn seen(&self, call: &Call, output: &ToolOutput) {

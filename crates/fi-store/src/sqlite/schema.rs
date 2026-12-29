@@ -23,6 +23,14 @@ diesel::table! {
 }
 
 diesel::table! {
+    project_tag (project, kind, value) {
+        project -> BigInt,
+        kind -> Text,
+        value -> Text,
+    }
+}
+
+diesel::table! {
     session (id) {
         id -> BigInt,
         uuid -> Text,
@@ -47,6 +55,9 @@ diesel::table! {
         kind -> Text,
         body -> Text,
         message_tokens -> Nullable<BigInt>,
+        git_commit -> Nullable<BigInt>,
+        git_branch -> Nullable<Text>,
+        git_dirty -> Nullable<Bool>,
     }
 }
 

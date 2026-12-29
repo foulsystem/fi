@@ -3,7 +3,8 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! `fi "<prompt>"`: one prompt, answered in a new session, or with `-c` or `-s` in a stored one.
-//! `fi` without a prompt: a UI, in a terminal. `fi entries`, `fi rm`, `fi login` and `fi logout`.
+//! `fi` without a prompt: a UI, in a terminal. `fi entries`, `fi rm`, `fi project`, `fi login` and
+//! `fi logout`.
 
 mod config;
 mod interactive;
@@ -25,16 +26,18 @@ use std::{
     task::Poll,
 };
 
-use clap::{CommandFactory as _, Parser, Subcommand, error::ErrorKind};
+use clap::{
+    CommandFactory as _, Parser, Subcommand, builder::NonEmptyStringValueParser, error::ErrorKind,
+};
 use fi::log::{self, Level, Log, LogError};
 use fi_anthropic::{Anthropic, AnthropicError, Login, LoginError, Method};
 use fi_core::{Effort, Event, Journal as _, LoopError, Outcome};
 use fi_extension::{Extensions, rtk};
 use fi_runtime::{
     Extended, LeftOut, Limits, NewSession, NuError, Queue, ResumeError, StartError, Toolbox, Trust,
-    User,
+    User, Workspace,
 };
-use fi_store::{Session, Store, StoreError};
+use fi_store::{Project, Session, Store, StoreError, TagKind};
 use mimalloc::MiMalloc;
 use tokio::{
     signal::unix::{Signal, SignalKind, signal},
@@ -98,6 +101,31 @@ enum Command {
     Entries { id: i64 },
     /// Delete a session.
     Rm { id: i64 },
+    /// List the projects, or change them.
+    Project {
+        #[command(subcommand)]
+        change: Option<ProjectChange>,
+    },
+}
+
+/// What `fi project` changes.
+#[derive(Debug, Subcommand)]
+enum ProjectChange {
+    /// Move all of a project into another.
+    Merge { from: i64, into: i64 },
+    /// Add a tag to a project.
+    Tag(TagArgs),
+    /// Remove a tag from a project.
+    Untag(TagArgs),
+}
+
+#[derive(Debug, clap::Args)]
+struct TagArgs {
+    project: i64,
+    /// language, domain or technology.
+    kind: TagKind,
+    #[arg(value_parser = NonEmptyStringValueParser::new())]
+    value: String,
 }
 
 /// The session a prompt goes to. A stored one can go on without a prompt, and a new one is
@@ -208,6 +236,7 @@ async fn run(args: Args) -> Result<ExitCode, FiError> {
             Store::open(&data_dir()?)?.remove(id)?;
             eprintln!("deleted session {id}");
         }
+        Some(Command::Project { change }) => project(change)?,
         None => {
             let target = match (args.session, args.latest, args.prompt) {
                 (Some(id), _, prompt) => Target::Numbered {
@@ -234,6 +263,53 @@ fn entries(id: i64) -> Result<(), FiError> {
         Err(StoreError::Write(ref source)) if source.kind() == io::ErrorKind::BrokenPipe => Ok(()),
         exported => Ok(exported?),
     }
+}
+
+/// Lists the projects, or changes them.
+fn project(change: Option<ProjectChange>) -> Result<(), FiError> {
+    let store = Store::open(&data_dir()?)?;
+    match change {
+        None => return list(&store.projects()?),
+        Some(ProjectChange::Merge { from, into }) => {
+            store.merge_projects(from, into)?;
+            eprintln!("merged project {from} into {into}");
+        }
+        Some(ProjectChange::Tag(tag)) => store.tag(tag.project, tag.kind, &tag.value)?,
+        Some(ProjectChange::Untag(tag)) => store.untag(tag.project, tag.kind, &tag.value)?,
+    }
+    Ok(())
+}
+
+/// Prints the projects, each with its places and tags. A reader that stops early is not a failure.
+fn list(projects: &[Project]) -> Result<(), FiError> {
+    let lines: String = projects.iter().map(listed).collect();
+    let mut out = io::stdout().lock();
+    match out.write_all(lines.as_bytes()).and_then(|()| out.flush()) {
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        written => written.map_err(FiError::Write),
+    }
+}
+
+/// The lines of one project.
+fn listed(project: &Project) -> String {
+    let head = format!(
+        "{}  {}  sessions: {}  last used: {}\n",
+        project.id, project.name, project.sessions, project.last_used
+    );
+    let paths = project.paths.iter().map(|path| format!("  path {path}\n"));
+    let remotes = project
+        .remotes
+        .iter()
+        .map(|remote| format!("  remote {remote}\n"));
+    let tags = project
+        .tags
+        .iter()
+        .map(|&(kind, ref value)| format!("  {kind} {value}\n"));
+    iter::once(head)
+        .chain(paths)
+        .chain(remotes)
+        .chain(tags)
+        .collect()
 }
 
 /// The provider of the stored login, else of the key in the environment, and what the session
@@ -272,10 +348,16 @@ struct Place {
 }
 
 impl Place {
+    /// Where git and commands work, one for each session: git that is slow is not asked again in it.
+    fn workspace(&self) -> Workspace {
+        Workspace::new(&self.cwd, self.env.clone())
+    }
+
     /// A new session, and what was left out of its prompt.
     async fn start(
         &self,
         store: Store,
+        workspace: &Workspace,
         trust: &Trust,
         effort: Effort,
     ) -> Result<(Session, Vec<LeftOut>), FiError> {
@@ -283,7 +365,7 @@ impl Place {
             .map_err(io::Error::from)
             .map_err(FiError::Specs)?;
         let new = NewSession {
-            cwd: &self.cwd,
+            workspace,
             user: &self.user,
             skills: &skill_places(&self.user),
             trust,
@@ -293,12 +375,16 @@ impl Place {
         Ok(fi_runtime::start(store, new, &self.extensions).await?)
     }
 
-    fn toolbox(&self, session: &Session, resumed: bool) -> Result<Toolbox, FiError> {
+    fn toolbox(
+        &self,
+        session: &Session,
+        workspace: Workspace,
+        resumed: bool,
+    ) -> Result<Toolbox, FiError> {
         Ok(Toolbox::new(
             session,
             &self.fi,
-            &self.cwd,
-            self.env.clone(),
+            workspace,
             Arc::clone(&self.extensions),
             resumed,
             self.skip_shown,
@@ -355,12 +441,15 @@ async fn ask(target: Target) -> Result<ExitCode, FiError> {
         skip_shown: config.read.skip_shown,
         trust,
     };
+    let workspace = place.workspace();
     let (mut session, left) = match opened {
         Opened::New(store) => {
             let mut trust: Trust = place.trust.take().unwrap_or_default();
             // Before the session, so that Ctrl-C at the question leaves none.
             decide(&place.cwd, &place.user, &mut trust)?;
-            let started = place.start(store, &trust, config.effort).await?;
+            let started = place
+                .start(store, &workspace, &trust, config.effort)
+                .await?;
             place.trust = Some(trust);
             started
         }
@@ -375,7 +464,7 @@ async fn ask(target: Target) -> Result<ExitCode, FiError> {
     for left_out_of_prompt in left {
         eprintln!("{}", left_out(left_out_of_prompt));
     }
-    let toolbox = place.toolbox(&session, resumed)?;
+    let toolbox = place.toolbox(&session, workspace, resumed)?;
     let ui = prompt.is_none() && terminals();
     // Whether a resumed session has something to go on with.
     let mut go_on = false;

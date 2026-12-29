@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-use std::{env, fs, process};
+use std::{env, fs, path::Path, process};
 
 use diesel::{
     Connection as _, ExpressionMethods as _, JoinOnDsl as _, NullableExpressionMethods as _,
@@ -42,7 +42,8 @@ fn version_1_gets_uuids_and_keeps_its_sessions() {
         )
         .unwrap();
 
-    assert_eq!(upgrade(&mut database).unwrap(), VERSION);
+    let memory = Path::new(":memory:");
+    assert_eq!(upgrade(&mut database, memory).unwrap(), VERSION);
     let given = uuids(&mut database);
     assert_eq!(given.len(), 2);
     assert_ne!(given[0], given[1]);
@@ -53,7 +54,7 @@ fn version_1_gets_uuids_and_keeps_its_sessions() {
         .unwrap();
     assert_eq!(head, ("/a".to_owned(), 1));
     // Only once.
-    assert_eq!(upgrade(&mut database).unwrap(), VERSION);
+    assert_eq!(upgrade(&mut database, memory).unwrap(), VERSION);
     assert_eq!(uuids(&mut database), given);
 }
 

@@ -2,7 +2,7 @@
 
 A minimal coding agent: a loop, four tools, Nushell built in as the shell, SQLite as the default memory, Claude as the first provider.
 
-Status: steps 1 to 9 of the build order are in place, and the first two of the six parts of step 10: messages while fi works with the thinking of the model, and the UI. The live checks of steps 2 and 3 passed on 2026-12-27, those of steps 4 to 8 on 2026-12-28. Read [docs/THINKING.md](docs/THINKING.md) before reversing a decision here: it holds the measurements and the options already rejected.
+Status: steps 1 to 9 of the build order are in place, and the first two of the six parts of step 10: messages while fi works with the thinking of the model, and the UI. Of [Storage](#storage), the schema, projects, commits and titles are in place; fi does not yet record requests or tool calls, set prices, import or search. The live checks of steps 2 and 3 passed on 2026-12-27, those of steps 4 to 8 on 2026-12-28. Read [docs/THINKING.md](docs/THINKING.md) before reversing a decision here: it holds the measurements and the options already rejected.
 
 ## Shape
 
@@ -547,7 +547,7 @@ where r.input is not null or r.reported_cost is not null;
 
 What this cannot tell, such as a directory without a remote that moved, is joined by hand with `fi project merge`. A directory reused for another repository is wrongly taken for a renamed remote.
 
-**Commits.** Each entry says which commit was checked out when it was stored. The subject is kept because a rebase makes commits disappear. fi asks git before a message of the user and after each tool call, with `--no-optional-locks` and without `core.fsmonitor`, which could start a program. After one answer that takes more than 2 s, fi stops asking for that session.
+**Commits.** Each entry says which commit was checked out when it was stored. The subject is kept because a rebase makes commits disappear. fi asks git before a message of the user and after each call of `nu`, `edit` or `write`, with `--no-optional-locks` and without `core.fsmonitor`, which could start a program. After one answer that takes more than 2 s, fi stops asking for that session.
 
 **Tokens of a message.** A provider counts requests, not messages. But the prompt of a request, less the prompt and the output of the one before, is the size of what was added. fi stores it when one entry was added and both requests went to the same model, with no compaction between them. The estimate is one token for 2.24 bytes, see [the measurements](docs/THINKING.md#database).
 

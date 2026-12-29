@@ -17,12 +17,12 @@ use fi_core::{
     Provider, ProviderId, Request, Stop, ToolResult, Turn, Usage,
 };
 use fi_extension::Extensions;
-use fi_store::{Record, Session, Store};
+use fi_store::{Places, Record, Session, Store};
 use serde_json::value::RawValue;
 use tokio::sync::{mpsc, watch};
 
 use super::{HEADER, Limits, view};
-use crate::{Extended, Queue, Toolbox, User, prompt};
+use crate::{Extended, Queue, Toolbox, User, Workspace, prompt};
 
 const HOUR: Duration = Duration::from_hours(1);
 
@@ -237,9 +237,11 @@ fn scratch(name: &str) -> (Session, Toolbox, PathBuf) {
     let store = Store::open(&dir).unwrap();
     // Enough lines that `read` leaves them out once they are shown.
     fs::write(dir.join("a.txt"), LINES).unwrap();
-    let session = store.create(&dir, "system", &[]).unwrap();
+    let places = Places::default();
+    let session = store.create(&dir, "system", &[], &places).unwrap();
     let extensions = Arc::new(Extensions::default());
-    let tools = Toolbox::new(&session, Path::new("fi"), &dir, [], extensions, false, true).unwrap();
+    let (fi, workspace) = (Path::new("fi"), Workspace::new(&dir, []));
+    let tools = Toolbox::new(&session, fi, workspace, extensions, false, true).unwrap();
     (session, tools, dir)
 }
 

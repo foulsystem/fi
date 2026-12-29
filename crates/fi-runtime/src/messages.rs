@@ -145,6 +145,7 @@ pub(crate) async fn send(
         && let Some(message) = user.queue.first(when)
     {
         let text = input(tools.extensions, &message, user.cancel).await;
+        tools.tools.look().await;
         let stored = user.queue.remove_stored(when, &message, |last| {
             store(session, tools.tools, user.events, text, last)
         })?;

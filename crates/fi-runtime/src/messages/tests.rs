@@ -19,12 +19,12 @@ use fi_core::{
     Request, Stop, Turn, Usage,
 };
 use fi_extension::{Extension, Extensions, hook};
-use fi_store::{Session, Store};
+use fi_store::{Places, Session, Store};
 use serde_json::value::RawValue;
 use tokio::sync::{mpsc, watch};
 
 use super::{Queue, User, When};
-use crate::{Extended, Limits, Toolbox, prompt};
+use crate::{Extended, Limits, Toolbox, Workspace, prompt};
 
 /// Nine turns, and nothing compacted.
 const LIMITS: Limits = Limits {
@@ -144,9 +144,11 @@ fn scratch(name: &str) -> (Session, Toolbox, PathBuf) {
     drop(fs::remove_dir_all(&dir));
     let store = Store::open(&dir).unwrap();
     fs::write(dir.join("a.txt"), "one\n").unwrap();
-    let session = store.create(&dir, "system", &[]).unwrap();
+    let places = Places::default();
+    let session = store.create(&dir, "system", &[], &places).unwrap();
     let extensions = Arc::new(Extensions::default());
-    let tools = Toolbox::new(&session, Path::new("fi"), &dir, [], extensions, false, true).unwrap();
+    let (fi, workspace) = (Path::new("fi"), Workspace::new(&dir, []));
+    let tools = Toolbox::new(&session, fi, workspace, extensions, false, true).unwrap();
     (session, tools, dir)
 }
 

@@ -567,27 +567,27 @@ fn a_session_is_printed_and_deleted_without_configuration_or_credential() {
         command
     };
 
-    // A reader that stops early.
-    let (reader, writer) = io::pipe().unwrap();
-    drop(reader);
-    let child = bare(&["entries", "1"]).stdout(writer).spawn().unwrap();
-    let (code, _, said) = finish(child);
-    assert_eq!((code, said.as_str()), (Some(0_i32), ""));
+    let printed: [(&[&str], &str); 2] = [
+        (&["entries", "1"], "error: cannot write the session\n"),
+        (&["project"], "error: cannot write the answer\n"),
+    ];
+    for (args, failure) in printed {
+        // A reader that stops early.
+        let (reader, writer) = io::pipe().unwrap();
+        drop(reader);
+        let child = bare(args).stdout(writer).spawn().unwrap();
+        let (code, _, said) = finish(child);
+        assert_eq!((code, said.as_str()), (Some(0_i32), ""));
 
-    // Any other failure to write is one: here, a full socket that does not wait.
-    let (_reader, mut writer) = UnixStream::pair().unwrap();
-    writer.set_nonblocking(true).unwrap();
-    while writer.write(&[0_u8]).is_ok() {}
-    let child = bare(&["entries", "1"])
-        .stdout(OwnedFd::from(writer))
-        .spawn()
-        .unwrap();
-    let (code, _, said) = finish(child);
-    assert_eq!(code, Some(1_i32), "{said}");
-    assert!(
-        said.starts_with("error: cannot write the session\n"),
-        "{said}"
-    );
+        // Any other failure to write is one: here, a full socket that does not wait.
+        let (_reader, mut writer) = UnixStream::pair().unwrap();
+        writer.set_nonblocking(true).unwrap();
+        while writer.write(&[0_u8]).is_ok() {}
+        let child = bare(args).stdout(OwnedFd::from(writer)).spawn().unwrap();
+        let (code, _, said) = finish(child);
+        assert_eq!(code, Some(1_i32), "{said}");
+        assert!(said.starts_with(failure), "{said}");
+    }
 
     let (code, _, said) = finish(bare(&["rm", "1"]).spawn().unwrap());
     assert_eq!((code, said.as_str()), (Some(0_i32), "deleted session 1\n"));
@@ -597,6 +597,88 @@ fn a_session_is_printed_and_deleted_without_configuration_or_credential() {
         (Some(1_i32), "", "error: no session 1\n")
     );
     assert!(!sandbox.root.join("data/fi/sessions/1").exists());
+    sandbox.remove();
+}
+
+#[test]
+fn projects_are_listed_tagged_and_merged() {
+    let sandbox = Sandbox::new("projects");
+    sandbox.session();
+    let other = sandbox.root.join("other");
+    fs::create_dir(&other).unwrap();
+    let mut there = sandbox.fi(&["go"]);
+    there.current_dir(&other);
+    let (code, said, _) = sandbox.answered(&mut there, &[done()]);
+    assert_eq!(code, Some(0_i32), "{said}");
+
+    // What it prints, without the time of the last use.
+    let projects = || {
+        let (code, lines, said) = sandbox.ended(&["project"]);
+        assert_eq!((code, said.as_str()), (Some(0_i32), ""));
+        let lines: Vec<String> = lines
+            .lines()
+            .map(|line| {
+                let head = line.split_once("  last used: ");
+                head.map_or(line, |(head, _)| head).to_owned()
+            })
+            .collect();
+        lines
+    };
+    let changed = |args: &[&str]| {
+        let (code, lines, said) = sandbox.ended(args);
+        assert_eq!((code, lines.as_str()), (Some(0_i32), ""), "{said}");
+        said
+    };
+    let work = format!("  path {}", sandbox.work.display());
+    let there = format!("  path {}", other.display());
+    assert_eq!(
+        projects(),
+        [
+            "1  work  sessions: 1",
+            &work,
+            "2  other  sessions: 1",
+            &there
+        ]
+    );
+
+    let tag = ["project", "tag", "2", "domain", "security"];
+    assert_eq!(changed(&tag), "");
+    assert_eq!(changed(&tag), "");
+    changed(&["project", "tag", "2", "technology", "tokio"]);
+    changed(&["project", "untag", "2", "technology", "tokio"]);
+    assert_eq!(
+        changed(&["project", "merge", "2", "1"]),
+        "merged project 2 into 1\n"
+    );
+    assert_eq!(
+        projects(),
+        ["1  work  sessions: 2", &there, &work, "  domain security"]
+    );
+
+    let refused: [(&[&str], &str); 2] = [
+        (
+            &["project", "merge", "1", "1"],
+            "error: cannot merge project 1 with itself\n",
+        ),
+        (
+            &["project", "untag", "2", "domain", "security"],
+            "error: no project 2\n",
+        ),
+    ];
+    for (args, error) in refused {
+        let (code, lines, said) = sandbox.ended(args);
+        assert_eq!(
+            (code, lines.as_str(), said.as_str()),
+            (Some(1_i32), "", error)
+        );
+    }
+    for args in [
+        ["project", "tag", "1", "colour", "red"],
+        ["project", "tag", "1", "domain", ""],
+    ] {
+        let (code, _, said) = sandbox.ended(&args);
+        assert_eq!(code, Some(2_i32), "{said}");
+    }
     sandbox.remove();
 }
 
