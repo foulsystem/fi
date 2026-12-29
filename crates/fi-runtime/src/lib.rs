@@ -7,6 +7,7 @@
 mod compact;
 mod extended;
 mod input;
+mod messages;
 mod output;
 #[cfg(test)]
 mod properties;
@@ -20,8 +21,8 @@ mod trust;
 use std::path::{Path, PathBuf};
 
 use fi_core::{
-    Cancel, Content, Effort, Entry, Events, Journal, LoopError, Outcome, Part, Preamble, Provider,
-    ToolResult, ToolSpec,
+    Content, Effort, Entry, Journal, LoopError, Outcome, Part, Preamble, Provider, ToolResult,
+    ToolSpec, UserSide,
 };
 use fi_extension::Extensions;
 use fi_store::{Format, Record, Session, Store, StoreError};
@@ -30,6 +31,7 @@ use tracing::{Instrument as _, field, info_span};
 pub use compact::Limits;
 pub use extended::Extended;
 pub use fi_nu::NuError;
+pub use messages::{Queue, User, When};
 pub use skills::SkillError;
 pub use system::{LeftOut, SystemError};
 pub use toolbox::{Toolbox, specs};
@@ -163,8 +165,10 @@ fn interrupted(part: &Part) -> Option<ToolResult> {
 }
 
 /// Appends the user's message, if there is one, with the notes of the files that changed since the
-/// model saw them, and runs the loop. The session is compacted before that if its context passed
-/// a limit of `limits`, and each time the loop finds it full.
+/// model saw them, and runs the loop. The messages of `user.queue` are sent while it runs, at the
+/// [`When`] of each: one entry each, and the turns of `limits` start again. The session is
+/// compacted before a message if its context passed a limit of `limits`, and each time the loop
+/// finds it full.
 ///
 /// # Errors
 ///
@@ -175,27 +179,17 @@ pub async fn prompt<P: Provider>(
     session: &mut Session,
     text: Option<String>,
     limits: Limits,
-    events: &Events,
-    cancel: &Cancel,
+    user: User<'_>,
 ) -> Result<Outcome, LoopError<P::Error, StoreError>> {
     let span = info_span!("prompt", session = session.id(), outcome = field::Empty);
     let answer = async {
         // Before the message, which is then no part of the view.
-        compact::when_passed(session, tools.tools, limits, events).map_err(LoopError::Journal)?;
+        compact::when_passed(session, tools.tools, limits, user.events)
+            .map_err(LoopError::Journal)?;
         if let Some(text) = text {
-            let text = tokio::select! {
-                biased;
-                // The loop stops at once.
-                () = toolbox::cancelled(cancel) => text.clone(),
-                changed = tools.extensions.input(text.clone()) => changed,
-            };
-            let mut content = vec![Content::Text(text)];
-            content.extend(tools.tools.notes());
-            session
-                .append(&Entry::User(content.clone()))
+            let text = messages::input(tools.extensions, &text, user.cancel).await;
+            messages::store(session, tools.tools, user.events, text, true)
                 .map_err(LoopError::Journal)?;
-            // Once they are stored: the state holds nothing that is not.
-            tools.tools.noted(&content);
         }
         // The loop writes to the session while it reads the preamble.
         let system: String = session.preamble().system.to_owned();
@@ -209,15 +203,40 @@ pub async fn prompt<P: Provider>(
             turns: limits.turns,
             context: limits.limit,
         };
+        let side = UserSide {
+            events: user.events,
+            cancel: user.cancel,
+            waiting: || user.queue.first(When::Now).is_some(),
+        };
         loop {
-            let outcome = fi_core::run(
-                provider, tools, session, preamble, &mut left, events, cancel,
-            )
-            .await?;
-            if outcome != Outcome::ContextFull {
+            let outcome =
+                fi_core::run(provider, tools, session, preamble, &mut left, &side).await?;
+            let sent = match outcome {
+                Outcome::ContextFull => {
+                    compact::now(session, tools.tools, limits.limit, user.events)
+                        .map_err(LoopError::Journal)?;
+                    continue;
+                }
+                Outcome::Waiting => messages::send(session, tools, limits, user, When::Now)
+                    .await
+                    .map_err(LoopError::Journal)?,
+                Outcome::Done => {
+                    messages::send(session, tools, limits, user, When::Now)
+                        .await
+                        .map_err(LoopError::Journal)?
+                        || messages::send(session, tools, limits, user, When::End)
+                            .await
+                            .map_err(LoopError::Journal)?
+                }
+                Outcome::Length | Outcome::Refusal | Outcome::Cancelled | Outcome::MaxTurns => {
+                    return Ok(outcome);
+                }
+            };
+            if sent {
+                left.turns = limits.turns;
+            } else if outcome == Outcome::Done {
                 return Ok(outcome);
             }
-            compact::now(session, tools.tools, limits.limit, events).map_err(LoopError::Journal)?;
         }
     };
     let ended = answer.instrument(span.clone()).await;
@@ -250,7 +269,10 @@ mod tests {
     use serde_json::value::RawValue;
     use tokio::sync::{mpsc, watch};
 
-    use super::{Extended, Limits, NewSession, ResumeError, Toolbox, Trust, prompt, resume, start};
+    use super::{
+        Extended, Limits, NewSession, Queue, ResumeError, Toolbox, Trust, User, prompt, resume,
+        start,
+    };
 
     /// Nine turns, and nothing compacted.
     const LIMITS: Limits = Limits {
@@ -338,8 +360,11 @@ mod tests {
             &mut session,
             Some("hi".to_owned()),
             LIMITS,
-            &events,
-            &cancelled,
+            User {
+                events: &events,
+                cancel: &cancelled,
+                queue: &Queue::default(),
+            },
         )
         .await
         .unwrap();
@@ -571,8 +596,11 @@ mod tests {
             &mut session,
             None,
             LIMITS,
-            &events,
-            &cancelled,
+            User {
+                events: &events,
+                cancel: &cancelled,
+                queue: &Queue::default(),
+            },
         )
         .await
         .unwrap();

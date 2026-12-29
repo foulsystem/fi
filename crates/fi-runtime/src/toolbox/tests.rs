@@ -28,7 +28,7 @@ use tokio::{
 };
 
 use super::{Toolbox, overflows};
-use crate::{Extended, Limits, NewSession};
+use crate::{Extended, Limits, NewSession, Queue, User};
 
 mod shown;
 
@@ -139,6 +139,10 @@ fn turn(stop: Stop, parts: Vec<Part>) -> Turn {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one session, from its start to its entries"
+)]
 async fn a_prompt_runs_nu_and_keeps_its_variables() {
     let scratch = Scratch::new("prompt");
     let cwd = scratch.0.join("cwd");
@@ -205,8 +209,11 @@ async fn a_prompt_runs_nu_and_keeps_its_variables() {
         &mut session,
         Some("hi".to_owned()),
         limits,
-        &events,
-        &cancel,
+        User {
+            events: &events,
+            cancel: &cancel,
+            queue: &Queue::default(),
+        },
     )
     .await
     .unwrap();

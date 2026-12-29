@@ -21,7 +21,7 @@ use tokio::{
 };
 
 use super::{PATH, Scratch, Script, call, turn};
-use crate::{Extended, Limits, NewSession, toolbox::Toolbox};
+use crate::{Extended, Limits, NewSession, Queue, User, toolbox::Toolbox};
 
 /// What the model has seen, as `tools` hold it.
 fn shown(tools: &Toolbox) -> Shown {
@@ -270,8 +270,11 @@ async fn prompt(session: &mut Session, tools: &Extended<'_, Toolbox>, calls: Vec
         session,
         Some("go".to_owned()),
         limits,
-        &events,
-        &cancel,
+        User {
+            events: &events,
+            cancel: &cancel,
+            queue: &Queue::default(),
+        },
     )
     .await
     .unwrap();

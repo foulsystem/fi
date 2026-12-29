@@ -307,6 +307,9 @@ impl Anthropic {
                 // Nobody listening is not a reason to stop.
                 drop(events.send(Event::Text(text.to_owned())));
             }
+            if let Some(piece) = thinking(&event) {
+                drop(events.send(Event::Thinking(piece.to_owned())));
+            }
         }
         stream.final_message().await.map_err(broken)
     }
@@ -350,6 +353,18 @@ fn spelled(wait: Duration) -> String {
         (0, minutes) => format!("{minutes} min"),
         (hours, 0) => format!("{hours} h"),
         (hours, minutes) => format!("{hours} h {minutes} min"),
+    }
+}
+
+/// The piece of readable thinking the event brings, if it brings one.
+fn thinking(event: &BetaMessageStreamEvent) -> Option<&str> {
+    if let BetaMessageStreamEvent::ContentBlockDelta(ref event) = *event
+        && let BetaContentBlockDelta::Thinking(ref delta) = event.delta
+        && !delta.thinking.is_empty()
+    {
+        Some(&delta.thinking)
+    } else {
+        None
     }
 }
 

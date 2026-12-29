@@ -119,6 +119,86 @@ async fn a_login_request_is_that_of_claude_code() {
 }
 
 #[tokio::test]
+async fn messages_between_turns_keep_each_request_a_prefix_of_the_next() {
+    let scratch = logged_in("between");
+    for login in [false, true] {
+        let mock = MockHttpClient::new();
+        let provider = if login {
+            with_login(&mock, &scratch)
+        } else {
+            Anthropic::new(mock.client(), DEFAULT_MODEL)
+        };
+        let thought = json!({"type": "thinking", "thinking": "I see.", "signature": "signed"});
+        let call = json!([thought, {"type": "tool_use", "id": "t1", "name": "echo", "input": {}}]);
+        let answer = json!([thought, {"type": "text", "text": "done"}]);
+        mock.push_message_stream(reply("msg_1", &call, "tool_use"));
+        mock.push_message_stream(reply("msg_2", &answer, "end_turn"));
+        mock.push_message_stream(text("msg_3"));
+        let tools = echo();
+        let preamble = Preamble {
+            session: SESSION,
+            system: "Be brief.",
+            tools: tools.specs(),
+        };
+        let (events, _shown) = mpsc::unbounded_channel::<Event>();
+        let (_cancel, cancelled) = watch::channel(false);
+        let mut limits = Limits {
+            turns: 9,
+            context: u64::MAX,
+        };
+        let mut journal = session();
+        let message = |text: &str| Entry::User(vec![Content::Text(text.to_owned())]);
+        journal.append(&message("go")).unwrap();
+        // A message waits after the call, two are sent, and one after the answer.
+        for (waits, ends) in [(true, Outcome::Waiting), (false, Outcome::Done)] {
+            let user = UserSide {
+                events: &events,
+                cancel: &cancelled,
+                waiting: || waits,
+            };
+            let outcome = fi_core::run(
+                &provider,
+                &tools,
+                &mut journal,
+                preamble,
+                &mut limits,
+                &user,
+            )
+            .await
+            .unwrap();
+            assert_eq!(outcome, ends);
+            if waits {
+                journal.append(&message("one")).unwrap();
+                journal.append(&message("two")).unwrap();
+            }
+        }
+        converse(&provider, "Be brief.", &tools, &mut journal, "three").await;
+
+        let requests = bodies(&mock);
+        assert_eq!(requests.len(), 3);
+        for body in &requests {
+            assert_eq!(
+                body["thinking"],
+                json!({"type": "adaptive", "display": "summarized"})
+            );
+        }
+        for pair in requests.windows(2) {
+            let (mut before, mut after) = (pair[0].clone(), pair[1].clone());
+            let (old, new) = (before["messages"].take(), after["messages"].take());
+            let old = old.as_array().unwrap();
+            assert_eq!(new.as_array().unwrap()[..old.len()], old[..]);
+            before["diagnostics"].take();
+            after["diagnostics"].take();
+            assert_eq!(before.to_string(), after.to_string());
+        }
+        let sent = requests[2]["messages"].to_string();
+        for said in ["I see.", "one", "two", "three"] {
+            assert!(sent.contains(said), "{said}: {sent}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_key_request_has_nothing_of_it() {
     let mock = MockHttpClient::new();
     mock.push_message_stream(text("msg_1"));

@@ -31,7 +31,7 @@ impl Screen {
                 self.end_line()?;
                 eprintln!("{} {}", call.name, call.input.get());
             }
-            Event::Ran { .. } => {}
+            Event::Sent(_) | Event::Thinking(_) | Event::Ran(_) => {}
             Event::Retry { reason, wait } => {
                 self.end_line()?;
                 let seconds = wait.as_millis().div_ceil(1000);

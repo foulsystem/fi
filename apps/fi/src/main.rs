@@ -30,7 +30,8 @@ use fi_anthropic::{Anthropic, AnthropicError, Login, LoginError, Method};
 use fi_core::{Event, Journal as _, LoopError, Outcome};
 use fi_extension::{Extensions, rtk};
 use fi_runtime::{
-    Extended, LeftOut, Limits, NewSession, NuError, ResumeError, StartError, Toolbox, Trust,
+    Extended, LeftOut, Limits, NewSession, NuError, Queue, ResumeError, StartError, Toolbox, Trust,
+    User,
 };
 use fi_store::{Session, Store, StoreError};
 use mimalloc::MiMalloc;
@@ -391,10 +392,12 @@ async fn run_loop(
     let (events, mut shown) = mpsc::unbounded_channel::<Event>();
     let mut screen = Screen::default();
     let answer = async {
-        let outcome = fi_runtime::prompt(
-            provider, tools, session, prompt, limits, &events, &cancelled,
-        )
-        .await;
+        let user = User {
+            events: &events,
+            cancel: &cancelled,
+            queue: &Queue::default(),
+        };
+        let outcome = fi_runtime::prompt(provider, tools, session, prompt, limits, user).await;
         // Ends the display.
         drop(events);
         outcome
@@ -488,7 +491,8 @@ fn xdg_dir(variable: &'static str, fallback: &str) -> Result<PathBuf, FiError> {
 /// Says why the loop stopped, when the model was not done.
 fn report(outcome: Outcome) -> ExitCode {
     let (code, why): (u8, &str) = match outcome {
-        Outcome::Done => return ExitCode::SUCCESS,
+        // `prompt` sends what waits rather than return `Waiting`.
+        Outcome::Done | Outcome::Waiting => return ExitCode::SUCCESS,
         Outcome::Cancelled => (CANCELLED, "cancelled"),
         Outcome::Length => (STOPPED, "stopped: the response reached the output limit"),
         Outcome::Refusal => (STOPPED, "stopped: the model declined"),

@@ -15,7 +15,7 @@ use anthropic::{
 use fi_core::{
     Call, CallId, Cancel, Compaction, Content, Effort, Entry, Event, Journal, Limits, Origin,
     Outcome, Part, Preamble, Provider, ProviderId, Request, Stop, ToolOutput, ToolResult, ToolSpec,
-    Tools, Turn, Usage,
+    Tools, Turn, Usage, UserSide,
 };
 use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 use serde_json::{Value, json, value::RawValue};
@@ -117,17 +117,14 @@ async fn converse(
     journal
         .append(&Entry::User(vec![Content::Text(message.to_owned())]))
         .unwrap();
-    let outcome = fi_core::run(
-        provider,
-        tools,
-        journal,
-        preamble,
-        &mut limits,
-        &events,
-        &cancelled,
-    )
-    .await
-    .unwrap();
+    let user = UserSide {
+        events: &events,
+        cancel: &cancelled,
+        waiting: || false,
+    };
+    let outcome = fi_core::run(provider, tools, journal, preamble, &mut limits, &user)
+        .await
+        .unwrap();
     assert_eq!(outcome, Outcome::Done);
     iter::from_fn(|| shown.try_recv().ok()).collect()
 }
@@ -277,7 +274,8 @@ async fn every_request_starts_with_the_one_before() {
         json!([{"type": "text", "text": "Be brief.", "cache_control": cached}])
     );
     assert_eq!(body["output_config"], json!({"effort": "high"}));
-    assert_eq!(body.get("thinking"), None);
+    let thinking = json!({"type": "adaptive", "display": "summarized"});
+    assert_eq!(body["thinking"], thinking);
     assert_eq!(
         body["messages"][4],
         json!({"role": "system", "content": [], "output_config": {"effort": "low"}})
@@ -389,6 +387,80 @@ async fn a_response_is_replayed_as_it_came() {
             r#"{"type":"tool_use","id":"t1","input":{"z":1.0,"a":100.0},"name":"echo"}]}"#,
         )
     );
+}
+
+#[tokio::test]
+async fn thinking_is_shown_as_it_comes_and_no_empty_piece_is() {
+    let mock = MockHttpClient::new();
+    let start = |index: u8, block: Value| {
+        (
+            "content_block_start",
+            json!({"type": "content_block_start", "index": index, "content_block": block}),
+        )
+    };
+    let delta = |index: u8, delta: Value| {
+        (
+            "content_block_delta",
+            json!({"type": "content_block_delta", "index": index, "delta": delta}),
+        )
+    };
+    let piece = |text: &str| delta(0, json!({"type": "thinking_delta", "thinking": text}));
+    let stop = |index: u8| {
+        (
+            "content_block_stop",
+            json!({"type": "content_block_stop", "index": index}),
+        )
+    };
+    mock.push_events([
+        (
+            "message_start",
+            json!({"type": "message_start", "message": {
+                "id": "msg_1", "type": "message", "role": "assistant", "model": DEFAULT_MODEL,
+                "content": [], "stop_reason": null, "stop_sequence": null,
+                "usage": {"input_tokens": 10_i32, "output_tokens": 1_i32},
+            }}),
+        ),
+        start(
+            0,
+            json!({"type": "thinking", "thinking": "", "signature": ""}),
+        ),
+        piece(""),
+        piece("Let me "),
+        piece(""),
+        piece("see."),
+        delta(0, json!({"type": "signature_delta", "signature": "signed"})),
+        stop(0),
+        start(1, json!({"type": "text", "text": ""})),
+        delta(1, json!({"type": "text_delta", "text": "done"})),
+        stop(1),
+        (
+            "message_delta",
+            json!({"type": "message_delta",
+                "delta": {"stop_reason": "end_turn", "stop_sequence": null},
+                "usage": {"output_tokens": 5_i32}}),
+        ),
+        ("message_stop", json!({"type": "message_stop"})),
+    ]);
+    let mut journal = session();
+    let shown: Vec<String> = say(&mock, &echo(), &mut journal, "go")
+        .await
+        .into_iter()
+        .filter_map(|event| match event {
+            Event::Thinking(piece) => Some(format!("thinking {piece}")),
+            Event::Text(text) => Some(format!("text {text}")),
+            Event::Call(_)
+            | Event::Sent(_)
+            | Event::Ran(_)
+            | Event::Retry { .. }
+            | Event::Usage(_)
+            | Event::Compacted { .. }
+            | Event::CacheMiss { .. } => None,
+        })
+        .collect();
+    assert_eq!(shown, ["thinking Let me ", "thinking see.", "text done"]);
+    // It is no part of the answer.
+    let answer: Value = serde_json::from_str(&journal.0[2]).unwrap();
+    assert_eq!(answer["assistant"]["parts"], json!([{"text": "done"}]));
 }
 
 #[tokio::test]
