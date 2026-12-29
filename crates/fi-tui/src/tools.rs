@@ -1,0 +1,340 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! A call and its output.
+
+use std::time::{Duration, Instant};
+
+use fi_core::{CallId, Content};
+use ratatui::{
+    style::{Modifier, Style},
+    text::Span,
+};
+use serde::Deserialize;
+
+use crate::{
+    diff,
+    text::{self, Frame, Line, Row},
+    theme,
+};
+
+/// The rows of the output of a command that are shown without `Ctrl+O`.
+const OUTPUT_ROWS: usize = 5;
+
+/// The lines of a written file that are shown without `Ctrl+O`.
+const WRITTEN_LINES: usize = 10;
+
+/// What a call asks for, as far as it is drawn differently.
+#[derive(Debug, Clone)]
+pub(crate) enum Tool {
+    Nu(Nu),
+    Read(Read),
+    Edit(Edit),
+    Write(Write),
+    /// Any other tool, and an input that could not be read.
+    Other {
+        name: String,
+        input: String,
+    },
+}
+
+/// A command of the `nu` tool.
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct Nu {
+    command: String,
+    timeout_secs: Option<u64>,
+}
+
+/// A file to read.
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct Read {
+    path: String,
+    offset: Option<u64>,
+    limit: Option<u64>,
+}
+
+/// The replacements to make in a file.
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct Edit {
+    path: String,
+    edits: Vec<Replacement>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct Replacement {
+    old: String,
+    new: String,
+}
+
+/// A file to write.
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct Write {
+    path: String,
+    content: String,
+}
+
+impl Tool {
+    /// Reads the input of a call of `name`.
+    pub(crate) fn parse(name: &str, input: &str) -> Self {
+        let tool = match name {
+            "nu" => serde_json::from_str(input).map(Self::Nu),
+            "read" => serde_json::from_str(input).map(Self::Read),
+            "edit" => serde_json::from_str(input).map(Self::Edit),
+            "write" => serde_json::from_str(input).map(Self::Write),
+            _ => return Self::other(name, input),
+        };
+        tool.unwrap_or_else(|_| Self::other(name, input))
+    }
+
+    fn other(name: &str, input: &str) -> Self {
+        Self::Other {
+            name: name.to_owned(),
+            input: input.to_owned(),
+        }
+    }
+}
+
+/// How far a call is.
+#[derive(Debug, Clone)]
+pub(crate) enum State {
+    /// It has no result yet. The time is unknown for a stored call.
+    Running(Option<Instant>),
+    Done {
+        output: String,
+        failed: bool,
+        /// Not stored, so unknown for a resumed session.
+        took: Option<Duration>,
+    },
+}
+
+/// A call, from the moment the model made it.
+#[derive(Debug, Clone)]
+pub(crate) struct Invocation {
+    pub(crate) id: CallId,
+    pub(crate) tool: Tool,
+    pub(crate) state: State,
+}
+
+/// What a result says, as text.
+pub(crate) fn output(content: &[Content]) -> String {
+    let parts: Vec<String> = content
+        .iter()
+        .map(|content| match *content {
+            Content::Text(ref text) => text.clone(),
+            Content::Media { ref mime, .. } => format!("[{mime}]"),
+        })
+        .collect();
+    parts.join("\n")
+}
+
+/// Adds the rows of `call`, on the colour of its state.
+pub(crate) fn render(
+    call: &Invocation,
+    width: usize,
+    expanded: bool,
+    now: Instant,
+    rows: &mut Vec<Row>,
+) {
+    let bg = match call.state {
+        State::Running(_) => theme::TOOL_PENDING_BG,
+        State::Done { failed: false, .. } => theme::TOOL_SUCCESS_BG,
+        State::Done { failed: true, .. } => theme::TOOL_ERROR_BG,
+    };
+    let mut block = Block {
+        frame: Frame {
+            width,
+            bg: Some(bg),
+        },
+        expanded,
+        rows,
+    };
+    block.blank();
+    let (output, failed) = match call.state {
+        State::Running(_) => ("", false),
+        State::Done {
+            ref output, failed, ..
+        } => (output.trim_end(), failed),
+    };
+    match call.tool {
+        Tool::Nu(ref nu) => {
+            let mut spans = vec![bold(format!("$ {}", nu.command))];
+            if let Some(timeout) = nu.timeout_secs {
+                spans.push(muted(format!(" (timeout {timeout}s)")));
+            }
+            block.title(spans);
+            block.tail(output);
+            block.time(&call.state, now);
+        }
+        Tool::Read(ref read) => {
+            let mut spans = vec![bold("read ".to_owned()), path(&read.path)];
+            if read.offset.is_some() || read.limit.is_some() {
+                let first = read.offset.unwrap_or(1);
+                let range = match read.limit {
+                    Some(limit) => {
+                        format!(":{first}-{}", first.saturating_add(limit).saturating_sub(1))
+                    }
+                    None => format!(":{first}"),
+                };
+                spans.push(Span::styled(range, Style::new().fg(theme::WARNING)));
+            }
+            block.title(spans);
+            if failed || expanded {
+                block.output(output, failed);
+            }
+        }
+        Tool::Edit(ref edit) => {
+            block.title(vec![bold("edit ".to_owned()), path(&edit.path)]);
+            for replacement in &edit.edits {
+                block.blank();
+                for line in diff::lines(&replacement.old, &replacement.new) {
+                    block.line(&line);
+                }
+            }
+            if failed {
+                block.output(output, failed);
+            }
+        }
+        Tool::Write(ref write) => {
+            block.title(vec![bold("write ".to_owned()), path(&write.path)]);
+            block.head(&write.content);
+            if failed {
+                block.output(output, failed);
+            }
+        }
+        Tool::Other {
+            ref name,
+            ref input,
+        } => {
+            block.title(vec![bold(name.clone())]);
+            block.blank();
+            for line in text::lines(input, Style::new().fg(theme::TOOL_OUTPUT)) {
+                block.line(&line);
+            }
+            block.tail(output);
+        }
+    }
+    block.blank();
+}
+
+fn bold(text: String) -> Span<'static> {
+    let style = Style::new()
+        .fg(theme::TOOL_TITLE)
+        .add_modifier(Modifier::BOLD);
+    Span::styled(text, style)
+}
+
+fn muted(text: String) -> Span<'static> {
+    Span::styled(text, Style::new().fg(theme::MUTED))
+}
+
+fn path(path: &str) -> Span<'static> {
+    Span::styled(path.to_owned(), Style::new().fg(theme::ACCENT))
+}
+
+/// The rows of one call while they are built.
+struct Block<'a> {
+    frame: Frame,
+    expanded: bool,
+    rows: &'a mut Vec<Row>,
+}
+
+impl Block<'_> {
+    fn blank(&mut self) {
+        self.rows.push(Row::blank(self.frame.bg));
+    }
+
+    fn line(&mut self, line: &Line) {
+        self.frame.wrap(line, &mut *self.rows);
+    }
+
+    /// The first line, which may hold a command of several.
+    fn title(&mut self, spans: Vec<Span<'static>>) {
+        let mut line = Line::default();
+        for span in spans {
+            let mut parts = span.content.split('\n');
+            if let Some(part) = parts.next() {
+                line.spans.push(Span::styled(part.to_owned(), span.style));
+            }
+            for part in parts {
+                self.line(&line);
+                line = Line::styled(part, span.style);
+            }
+        }
+        self.line(&line);
+    }
+
+    /// A note about what is not shown.
+    fn note(&mut self, note: String) {
+        self.line(&Line::styled(note, Style::new().fg(theme::MUTED)));
+    }
+
+    /// The whole of `output`, red if the call failed.
+    fn output(&mut self, output: &str, failed: bool) {
+        if output.is_empty() {
+            return;
+        }
+        let color = if failed {
+            theme::ERROR
+        } else {
+            theme::TOOL_OUTPUT
+        };
+        self.blank();
+        for line in text::lines(output, Style::new().fg(color)) {
+            self.line(&line);
+        }
+    }
+
+    /// The end of `output`: its last rows as they are shown.
+    fn tail(&mut self, output: &str) {
+        if output.is_empty() {
+            return;
+        }
+        self.blank();
+        let style = Style::new().fg(theme::TOOL_OUTPUT);
+        let mut rows = Vec::new();
+        for line in text::lines(output, style) {
+            self.frame.wrap(&line, &mut rows);
+        }
+        if !self.expanded && rows.len() > OUTPUT_ROWS {
+            let hidden = rows.len() - OUTPUT_ROWS;
+            self.note(format!("... ({hidden} earlier lines, ctrl+o to expand)"));
+            rows.drain(..hidden);
+        }
+        self.rows.append(&mut rows);
+    }
+
+    /// The start of a written file.
+    fn head(&mut self, content: &str) {
+        self.blank();
+        let style = Style::new().fg(theme::TOOL_OUTPUT);
+        let content = content.strip_suffix('\n').unwrap_or(content);
+        let total = content.split('\n').count();
+        let shown = if self.expanded { total } else { WRITTEN_LINES };
+        for line in text::lines(content, style).take(shown) {
+            self.line(&line);
+        }
+        if total > shown {
+            let hidden = total - shown;
+            self.note(format!(
+                "... ({hidden} more lines, {total} total, ctrl+o to expand)"
+            ));
+        }
+    }
+
+    /// How long a command runs, or ran.
+    fn time(&mut self, state: &State, now: Instant) {
+        let time = match *state {
+            State::Running(Some(since)) => {
+                let secs = now.saturating_duration_since(since).as_secs();
+                format!("Elapsed {secs}s")
+            }
+            State::Done {
+                took: Some(took), ..
+            } => format!("Took {:.1}s", took.as_secs_f64()),
+            State::Running(None) | State::Done { took: None, .. } => return,
+        };
+        self.blank();
+        self.note(time);
+    }
+}

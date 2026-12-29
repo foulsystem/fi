@@ -2,7 +2,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! The binary continuing, branching and deleting sessions, against an API of the test.
+//! The binary continuing, branching and deleting sessions, and its UI, against an API of the
+//! test.
 #![expect(
     clippy::unwrap_used,
     reason = "the helpers of a test fail by a panic, as its body does"
@@ -22,6 +23,8 @@ use std::{
 };
 
 use serde_json::{Value, json, value::RawValue};
+
+mod ui;
 
 /// How long a condition is waited for.
 const LIMIT: Duration = Duration::from_secs(60);

@@ -3,9 +3,10 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! `fi "<prompt>"`: one prompt, answered in a new session, or with `-c` or `-s` in a stored one.
-//! `fi entries`, `fi rm`, `fi login` and `fi logout`.
+//! `fi` without a prompt: a UI, in a terminal. `fi entries`, `fi rm`, `fi login` and `fi logout`.
 
 mod config;
+mod interactive;
 mod login;
 mod screen;
 mod trust;
@@ -15,7 +16,7 @@ use std::{
     error::Error,
     ffi::OsString,
     future,
-    io::{self, IsTerminal as _},
+    io::{self, IsTerminal as _, Write as _},
     iter,
     path::{Path, PathBuf},
     process,
@@ -27,13 +28,13 @@ use std::{
 use clap::{CommandFactory as _, Parser, Subcommand, error::ErrorKind};
 use fi::log::{self, Level, Log, LogError};
 use fi_anthropic::{Anthropic, AnthropicError, Login, LoginError, Method};
-use fi_core::{Event, Journal as _, LoopError, Outcome};
+use fi_core::{Effort, Event, Journal as _, LoopError, Outcome};
 use fi_extension::{Extensions, rtk};
 use fi_runtime::{
     Extended, LeftOut, Limits, NewSession, NuError, Queue, ResumeError, StartError, Toolbox, Trust,
     User,
 };
-use fi_store::{Session, Store, StoreError};
+use fi_store::{Format, Session, Store, StoreError};
 use mimalloc::MiMalloc;
 use tokio::{
     signal::unix::{Signal, SignalKind, signal},
@@ -42,6 +43,7 @@ use tokio::{
 
 use crate::{
     config::{Config, ConfigError},
+    interactive::Interactive,
     screen::Screen,
     trust::TrustFileError,
 };
@@ -78,7 +80,7 @@ struct Args {
         conflicts_with = "latest"
     )]
     from: Option<i64>,
-    /// What to ask.
+    /// What to ask. Without it, in a terminal, fi asks in its UI.
     prompt: Option<String>,
 }
 
@@ -98,9 +100,10 @@ enum Command {
     Rm { id: i64 },
 }
 
-/// The session a prompt goes to. A stored one can go on without a prompt.
+/// The session a prompt goes to. A stored one can go on without a prompt, and a new one is
+/// without it only in the UI.
 enum Target {
-    New(String),
+    New(Option<String>),
     Latest(Option<String>),
     Numbered {
         id: i64,
@@ -160,6 +163,10 @@ enum FiError {
     Nu(#[from] NuError),
     #[error("cannot write the answer")]
     Write(#[source] io::Error),
+    #[error(transparent)]
+    Tui(#[from] fi_tui::Error),
+    #[error("the UI crashed")]
+    Crashed(#[source] tokio::task::JoinError),
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -175,10 +182,17 @@ async fn main() -> ExitCode {
 
 /// Says what went wrong, and what caused it.
 fn explain(severity: &str, error: &dyn Error) {
-    eprintln!("{severity}: {error}");
-    for cause in iter::successors(error.source(), |cause| (*cause).source()) {
-        eprintln!("caused by: {cause}");
-    }
+    // The terminal may be gone, after the UI.
+    drop(writeln!(io::stderr(), "{severity}: {}", described(error)));
+}
+
+/// An error and, on a line each, what caused it.
+fn described(error: &dyn Error) -> String {
+    let causes = iter::successors(error.source(), |cause| (*cause).source());
+    iter::once(error.to_string())
+        .chain(causes.map(|cause| format!("caused by: {cause}")))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Does what the arguments ask for.
@@ -202,12 +216,12 @@ async fn run(args: Args) -> Result<ExitCode, FiError> {
                     prompt,
                 },
                 (None, true, prompt) => Target::Latest(prompt),
-                (None, false, Some(prompt)) => Target::New(prompt),
-                (None, false, None) => Args::command()
+                (None, false, prompt) if prompt.is_some() || terminals() => Target::New(prompt),
+                (None, false, _) => Args::command()
                     .error(ErrorKind::MissingRequiredArgument, "a prompt is required")
                     .exit(),
             };
-            return ask(target).await.map(report);
+            return ask(target).await;
         }
     }
     Ok(ExitCode::SUCCESS)
@@ -236,21 +250,83 @@ fn provider(login: Login, model: String) -> Result<(Anthropic, &'static str), Fi
     }
 }
 
-/// Answers a prompt, or goes on without one, in the session of `target`.
-async fn ask(target: Target) -> Result<Outcome, FiError> {
+/// Whether there is a terminal for the UI: keys to read and a screen to draw.
+fn terminals() -> bool {
+    io::stdin().is_terminal() && io::stdout().is_terminal()
+}
+
+/// Where sessions run, and what they run with.
+struct Place {
+    data: PathBuf,
+    /// The directory of the user's own files.
+    user: PathBuf,
+    cwd: PathBuf,
+    /// The program of fi, which commands run to read entries.
+    fi: PathBuf,
+    /// The variables of commands.
+    env: Vec<(String, String)>,
+    extensions: Arc<Extensions>,
+    format: Format,
+    skip_shown: bool,
+    /// What the user trusts, when the start needed to know.
+    trust: Option<Trust>,
+}
+
+impl Place {
+    /// A new session, and what was left out of its prompt.
+    async fn start(
+        &self,
+        store: Store,
+        trust: &Trust,
+        effort: Effort,
+    ) -> Result<(Session, Vec<LeftOut>), FiError> {
+        let specs = fi_runtime::specs()
+            .map_err(io::Error::from)
+            .map_err(FiError::Specs)?;
+        let new = NewSession {
+            format: self.format,
+            cwd: &self.cwd,
+            user: &self.user,
+            skills: &skill_places(&self.user),
+            trust,
+            specs: &specs,
+            effort,
+        };
+        Ok(fi_runtime::start(store, new, &self.extensions).await?)
+    }
+
+    fn toolbox(&self, session: &Session, resumed: bool) -> Result<Toolbox, FiError> {
+        Ok(Toolbox::new(
+            session,
+            &self.fi,
+            &self.cwd,
+            self.env.clone(),
+            Arc::clone(&self.extensions),
+            resumed,
+            self.skip_shown,
+        )?)
+    }
+}
+
+/// Answers a prompt, or goes on without one, in the session of `target`. Without a prompt and
+/// with a terminal, the UI asks.
+async fn ask(target: Target) -> Result<ExitCode, FiError> {
     // First, so that a broken file leaves no session and sends no request.
     let user = xdg_dir("XDG_CONFIG_HOME", ".config")?;
     let config: Config = config::read(&user.join("config.toml"))?;
     let rtk: config::Extension = config::read(&user.join("extensions/rtk.toml"))?;
     let level = log_level(env::var_os("FI_LOG"), config.log.level)?;
     // A stored session has its system prompt already.
-    let mut trust: Trust = match target {
-        Target::New(_) => trust::load(&user.join(trust::FILE), config::home().as_deref())?,
-        Target::Latest(_) | Target::Numbered { .. } => Trust::default(),
+    let trust: Option<Trust> = match target {
+        Target::New(_) => {
+            let path = user.join(trust::FILE);
+            Some(trust::load(&path, config::home().as_deref())?)
+        }
+        Target::Latest(_) | Target::Numbered { .. } => None,
     };
     let data = data_dir()?;
     // Before the store, so that a missing credential leaves no empty session.
-    let (provider, credential) = provider(Login::at(&data), config.model)?;
+    let (provider, credential) = provider(Login::at(&data), config.model.clone())?;
     let provider = provider.with_cache(config.anthropic.cache);
     // A prompt is worth answering without its log.
     let log: Option<Log> = start_log(level)
@@ -258,15 +334,7 @@ async fn ask(target: Target) -> Result<Outcome, FiError> {
         .ok();
     let store = Store::open(&data)?;
     let here: PathBuf = env::current_dir().map_err(FiError::Cwd)?;
-    let (opened, from, prompt) = match target {
-        Target::New(prompt) => (Opened::New(store), None, Some(prompt)),
-        Target::Latest(prompt) => {
-            let latest: Option<i64> = store.latest(&here)?;
-            let id = latest.ok_or_else(|| FiError::NoSessionHere(here.clone()))?;
-            (Opened::Stored(store.resume(id)?), None, prompt)
-        }
-        Target::Numbered { id, from, prompt } => (Opened::Stored(store.resume(id)?), from, prompt),
-    };
+    let (opened, from, prompt) = open(store, target, &here)?;
     let cwd: PathBuf = match opened {
         Opened::New(_) => here.clone(),
         Opened::Stored(ref session) if session.cwd().is_dir() => session.cwd().to_owned(),
@@ -279,62 +347,126 @@ async fn ask(target: Target) -> Result<Outcome, FiError> {
     }
     let extensions = Arc::new(extensions);
     let resumed = matches!(opened, Opened::Stored(_));
+    let mut place = Place {
+        data,
+        user,
+        cwd,
+        fi: env::current_exe().map_err(FiError::Exe)?,
+        env,
+        extensions,
+        format: config.store.format,
+        skip_shown: config.read.skip_shown,
+        trust,
+    };
     let (mut session, left) = match opened {
         Opened::New(store) => {
-            let specs = fi_runtime::specs()
-                .map_err(io::Error::from)
-                .map_err(FiError::Specs)?;
+            let mut trust: Trust = place.trust.take().unwrap_or_default();
             // Before the session, so that Ctrl-C at the question leaves none.
-            let skills = skill_places(&user);
-            decide(&cwd, &user, &skills, &mut trust)?;
-            let new = NewSession {
-                format: config.store.format,
-                cwd: &cwd,
-                user: &user,
-                skills: &skills,
-                trust: &trust,
-                specs: &specs,
-                effort: config.effort,
-            };
-            fi_runtime::start(store, new, &extensions).await?
+            decide(&place.cwd, &place.user, &mut trust)?;
+            let started = place.start(store, &trust, config.effort).await?;
+            place.trust = Some(trust);
+            started
         }
         Opened::Stored(session) => (session, Vec::new()),
     };
-    let elsewhere: String = if cwd == here {
+    let elsewhere: String = if place.cwd == here {
         String::new()
     } else {
-        format!(" in {}", cwd.display())
+        format!(" in {}", place.cwd.display())
     };
     eprintln!("session {}, {credential}{elsewhere}", session.id());
-    for left_out in left {
-        tell(left_out);
+    for left_out_of_prompt in left {
+        eprintln!("{}", left_out(left_out_of_prompt));
     }
-    let shared = Arc::clone(&extensions);
-    let skip_shown = config.read.skip_shown;
-    let fi = env::current_exe().map_err(FiError::Exe)?;
-    let toolbox = Toolbox::new(&session, &fi, &cwd, env, shared, resumed, skip_shown)?;
+    let toolbox = place.toolbox(&session, resumed)?;
+    let ui = prompt.is_none() && terminals();
+    // Whether a resumed session has something to go on with.
+    let mut go_on = false;
     // Last of what can fail before the loop, since it is the first to write in the session.
     if resumed {
         let effort = prompt.is_some().then_some(config.effort);
-        fi_runtime::resume(&mut session, from, effort)?;
+        go_on = resume(&mut session, from, effort, ui)?;
         // After the branch: the model sees what is before it, and no more.
         toolbox.restore(&session.context()?);
     }
-    let tools = Extended {
-        tools: &toolbox,
-        extensions: &extensions,
+    let limits = limits(&config);
+    let ended = if ui {
+        let start = Interactive {
+            place,
+            provider: &provider,
+            model: config.model,
+            session,
+            toolbox,
+            limits,
+            effort: config.effort,
+            go_on,
+        };
+        // On the heap: with the loop in it, it is large.
+        Box::pin(interactive::run(start)).await
+    } else {
+        let tools = Extended {
+            tools: &toolbox,
+            extensions: &place.extensions,
+        };
+        run_loop(&provider, &tools, &mut session, prompt, limits)
+            .await
+            .map(report)
     };
-    let limits = Limits {
+    if let Some(log) = log {
+        log.write_metrics();
+    }
+    ended
+}
+
+/// The limits of a prompt, as `config` says them.
+fn limits(config: &Config) -> Limits {
+    Limits {
         turns: config.max_turns.get(),
         limit: config.compaction.limit.0,
         idle_limit: config.compaction.idle_limit.0,
         cache_lifetime: config.anthropic.cache.duration(),
-    };
-    let outcome = run_loop(&provider, &tools, &mut session, prompt, limits).await;
-    if let Some(log) = log {
-        log.write_metrics();
     }
-    outcome
+}
+
+/// The session of `target`, as far as it is stored, with what else `target` asks of it. `here` is
+/// the working directory.
+fn open(
+    store: Store,
+    target: Target,
+    here: &Path,
+) -> Result<(Opened, Option<i64>, Option<String>), FiError> {
+    Ok(match target {
+        Target::New(prompt) => (Opened::New(store), None, prompt),
+        Target::Latest(prompt) => {
+            let latest: Option<i64> = store.latest(here)?;
+            let id = latest.ok_or_else(|| FiError::NoSessionHere(here.to_owned()))?;
+            (Opened::Stored(store.resume(id)?), None, prompt)
+        }
+        Target::Numbered { id, from, prompt } => (Opened::Stored(store.resume(id)?), from, prompt),
+    })
+}
+
+/// Makes a stored session ready to go on, and returns whether it has something to go on with.
+/// Only the `ui` can do without.
+fn resume(
+    session: &mut Session,
+    from: Option<i64>,
+    effort: Option<Effort>,
+    ui: bool,
+) -> Result<bool, FiError> {
+    match fi_runtime::resume(session, from, effort) {
+        // The UI waits for what to ask.
+        Err(ResumeError::Nothing) if ui => {
+            if let Some(entry) = from {
+                session.branch(entry)?;
+            }
+            Ok(false)
+        }
+        resumed => {
+            resumed?;
+            Ok(true)
+        }
+    }
 }
 
 /// The user's places of skills, the one that wins first. `user` is fi's directory.
@@ -345,8 +477,8 @@ fn skill_places(user: &Path) -> Vec<PathBuf> {
 
 /// Asks whether to trust the project of `cwd`, when there is no decision about it and it would
 /// give something. Without a terminal, says what it does not give.
-fn decide(cwd: &Path, user: &Path, skills: &[PathBuf], trust: &mut Trust) -> Result<(), FiError> {
-    let Some(undecided) = fi_runtime::undecided(cwd, skills, trust) else {
+fn decide(cwd: &Path, user: &Path, trust: &mut Trust) -> Result<(), FiError> {
+    let Some(undecided) = fi_runtime::undecided(cwd, &skill_places(user), trust) else {
         return Ok(());
     };
     let terminal = io::stdin().is_terminal() && io::stderr().is_terminal();
@@ -365,16 +497,16 @@ fn decide(cwd: &Path, user: &Path, skills: &[PathBuf], trust: &mut Trust) -> Res
     Ok(())
 }
 
-/// Says what a new session left out of its prompt.
-fn tell(left: LeftOut) {
+/// What to say of what a new session left out of its prompt.
+fn left_out(left: LeftOut) -> String {
     match left {
-        LeftOut::Link { file, real } => eprintln!(
+        LeftOut::Link { file, real } => format!(
             "not used: {}: it links to {}, which is not trusted",
             file.display(),
             real.display(),
         ),
         LeftOut::Skill { path, reason } => {
-            eprintln!("skill not used: {}: {reason}", path.display());
+            format!("skill not used: {}: {reason}", path.display())
         }
     }
 }
@@ -388,7 +520,10 @@ async fn run_loop(
     limits: Limits,
 ) -> Result<Outcome, FiError> {
     let (cancel, cancelled) = watch::channel(false);
-    tokio::spawn(interrupt(stops().map_err(FiError::Signals)?, cancel));
+    // `nohup` ignores the end of the terminal and points stderr elsewhere: listening would undo
+    // it.
+    let signals = stops(io::stderr().is_terminal()).map_err(FiError::Signals)?;
+    tokio::spawn(interrupt(signals, cancel));
     let (events, mut shown) = mpsc::unbounded_channel::<Event>();
     let mut screen = Screen::default();
     let answer = async {
@@ -436,12 +571,11 @@ fn tool_env(vars: impl IntoIterator<Item = (OsString, OsString)>) -> Vec<(String
         .collect()
 }
 
-/// The signals that ask fi to stop: Ctrl-C, `kill`, and the end of its terminal. Commands have
-/// their own process groups, so they would outlive a fi that just ends.
-fn stops() -> io::Result<Vec<Signal>> {
+/// The signals that ask fi to stop: Ctrl-C, `kill`, and with `hangup` the end of its terminal.
+/// Commands have their own process groups, so they would outlive a fi that just ends.
+fn stops(hangup: bool) -> io::Result<Vec<Signal>> {
     let mut kinds = vec![SignalKind::interrupt(), SignalKind::terminate()];
-    // `nohup` ignores this one and points stderr elsewhere: listening would undo it.
-    if io::stderr().is_terminal() {
+    if hangup {
         kinds.push(SignalKind::hangup());
     }
     kinds.into_iter().map(signal).collect()
@@ -465,6 +599,8 @@ async fn interrupt(mut signals: Vec<Signal>, cancel: watch::Sender<bool>) {
     asked().await;
     cancel.send_replace(true);
     asked().await;
+    // It does nothing without the UI.
+    fi_tui::restore();
     process::exit(i32::from(CANCELLED));
 }
 
@@ -490,9 +626,18 @@ fn xdg_dir(variable: &'static str, fallback: &str) -> Result<PathBuf, FiError> {
 
 /// Says why the loop stopped, when the model was not done.
 fn report(outcome: Outcome) -> ExitCode {
-    let (code, why): (u8, &str) = match outcome {
+    let Some((code, why)) = why(outcome) else {
+        return ExitCode::SUCCESS;
+    };
+    eprintln!("{why}");
+    ExitCode::from(code)
+}
+
+/// The exit code of a prompt that stopped before the model was done, and why it did.
+fn why(outcome: Outcome) -> Option<(u8, &'static str)> {
+    Some(match outcome {
         // `prompt` sends what waits rather than return `Waiting`.
-        Outcome::Done | Outcome::Waiting => return ExitCode::SUCCESS,
+        Outcome::Done | Outcome::Waiting => return None,
         Outcome::Cancelled => (CANCELLED, "cancelled"),
         Outcome::Length => (STOPPED, "stopped: the response reached the output limit"),
         Outcome::Refusal => (STOPPED, "stopped: the model declined"),
@@ -501,9 +646,7 @@ fn report(outcome: Outcome) -> ExitCode {
             STOPPED,
             "stopped: no turns are left; -c or -s without a prompt continues",
         ),
-    };
-    eprintln!("{why}");
-    ExitCode::from(code)
+    })
 }
 
 #[cfg(test)]

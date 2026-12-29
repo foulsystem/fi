@@ -13,7 +13,7 @@ nightly := "nightly-2026-11-17"
 rapx_nightly := "nightly-2026-10-26"
 rapx_rev := "8d9d0a2f0389f48891b9e8bd3321a70a932e2e90"
 
-# The digest of `rust:<toolchain>-slim-trixie`, which `just gungraun` runs in.
+# The digest of `rust:<toolchain>-slim-trixie`, which `just gungraun` and `just tui` run in.
 trixie_digest := "sha256:bdf548b9314415469f081d13981d641e7720fb716ca288af2006993cdf8fd819"
 
 # List the recipes.
@@ -195,6 +195,21 @@ valgrind:
     test="$(cargo test --locked -p fi-store --lib --no-run --message-format=json \
         | jq -r 'select(.profile.test == true and .executable != null) | .executable')"
     valgrind --leak-check=full --show-leak-kinds=definite --errors-for-leak-kinds=definite --error-exitcode=1 "$test"
+
+# Test the UI in a terminal: tmux drives an example program, in a container.
+tui:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    docker build --quiet --tag fi-tui --build-arg RUST="{{ toolchain }}-slim-trixie@{{ trixie_digest }}" - >/dev/null <<'EOF'
+    ARG RUST
+    FROM rust:${RUST}
+    RUN apt-get update && apt-get install -y --no-install-recommends python3 tmux && rm -rf /var/lib/apt/lists/*
+    EOF
+    mkdir -p target/tui
+    docker run --rm -v "$(pwd):/src:ro" -w /src -v fi-registry:/usr/local/cargo/registry \
+        -v "$(pwd)/target/tui:/target" -e CARGO_TARGET_DIR=/target -e RUSTUP_TOOLCHAIN="{{ toolchain }}" \
+        fi-tui sh -c 'cargo build --locked -p fi-tui --example scripted \
+            && python3 crates/fi-tui/tests/drive.py /target/debug/examples/scripted'
 
 # Count the instructions and allocations of the benchmarks, in a container.
 gungraun: (_gungraun "." "head")

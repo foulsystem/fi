@@ -89,6 +89,28 @@ pub(crate) fn when_passed(
     Ok(())
 }
 
+/// Compacts `session` now, whatever `limits`, which only bound the size of the view. Returns
+/// whether there was something to compact: a context without a response has nothing.
+///
+/// # Errors
+///
+/// When the session cannot be read or written.
+pub fn compact(
+    session: &mut Session,
+    toolbox: &Toolbox,
+    limits: Limits,
+    events: &Events,
+) -> Result<bool, StoreError> {
+    let context: Vec<Entry> = session.context()?;
+    let answered = context
+        .iter()
+        .any(|entry| matches!(*entry, Entry::Assistant { .. }));
+    if answered {
+        now(session, toolbox, limits.limit, events)?;
+    }
+    Ok(answered)
+}
+
 /// Compacts `session`, whatever the size of its context.
 pub(crate) fn now(
     session: &mut Session,

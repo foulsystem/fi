@@ -299,6 +299,31 @@ fn a_view_fills_160_kib_when_the_limit_is_above() {
     fs::remove_dir_all(&dir).unwrap();
 }
 
+#[test]
+fn a_compaction_on_demand_needs_a_response_in_the_context() {
+    let (mut session, tools, dir) = scratch("demand");
+    let limits = Limits {
+        turns: 9,
+        limit: u64::MAX,
+        idle_limit: u64::MAX,
+        cache_lifetime: HOUR,
+    };
+    let (events, _shown) = mpsc::unbounded_channel();
+    session.append(&Entry::User(vec![text("go")])).unwrap();
+    let compact = |session: &mut Session| super::compact(session, &tools, limits, &events);
+
+    assert!(!compact(&mut session).unwrap());
+    assert_eq!(session.context().unwrap().len(), 1);
+
+    session.append(&assistant(vec![call("a")], 10)).unwrap();
+    assert!(compact(&mut session).unwrap());
+    view_of(&session.context().unwrap()[0]);
+
+    // The view holds no response.
+    assert!(!compact(&mut session).unwrap());
+    fs::remove_dir_all(&dir).unwrap();
+}
+
 #[tokio::test]
 async fn a_prompt_compacts_first_when_a_limit_is_passed() {
     for (limit, idle_limit, cache_lifetime, compacts) in [

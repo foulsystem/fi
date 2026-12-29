@@ -42,6 +42,10 @@ criteria = "safe-to-deploy"
 version = "0.3.0"
 criteria = "safe-to-deploy"
 
+[[exemptions.allocator-api2]]
+version = "0.2.22"
+criteria = "safe-to-deploy"
+
 [[exemptions.alphanumeric-sort]]
 version = "1.5.8"
 criteria = "safe-to-deploy"
@@ -182,6 +186,10 @@ criteria = "safe-to-deploy"
 version = "1.14.0"
 criteria = "safe-to-deploy"
 
+[[exemptions.by_address]]
+version = "1.2.1"
+criteria = "safe-to-deploy"
+
 [[exemptions.bytecheck]]
 version = "0.8.3"
 criteria = "safe-to-deploy"
@@ -268,6 +276,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.colorchoice]]
 version = "1.0.6"
+criteria = "safe-to-deploy"
+
+[[exemptions.compact_str]]
+version = "0.9.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.compression-codecs]]
@@ -742,12 +754,20 @@ criteria = "safe-to-deploy"
 version = "0.18.6"
 criteria = "safe-to-deploy"
 
+[[exemptions.indoc]]
+version = "2.0.9"
+criteria = "safe-to-deploy"
+
 [[exemptions.inotify]]
 version = "0.11.5"
 criteria = "safe-to-deploy"
 
 [[exemptions.inotify-sys]]
 version = "0.1.8"
+criteria = "safe-to-deploy"
+
+[[exemptions.instability]]
+version = "0.3.14"
 criteria = "safe-to-deploy"
 
 [[exemptions.inventory]]
@@ -842,6 +862,10 @@ criteria = "safe-to-deploy"
 version = "0.3.108"
 criteria = "safe-to-deploy"
 
+[[exemptions.kasuari]]
+version = "0.4.16"
+criteria = "safe-to-deploy"
+
 [[exemptions.kdl]]
 version = "4.7.1"
 criteria = "safe-to-deploy"
@@ -908,6 +932,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.libz-sys]]
 version = "1.1.33"
+criteria = "safe-to-deploy"
+
+[[exemptions.line-clipping]]
+version = "0.3.9"
 criteria = "safe-to-deploy"
 
 [[exemptions.litemap]]
@@ -1166,6 +1194,10 @@ criteria = "safe-to-deploy"
 version = "1.17.0"
 criteria = "safe-to-deploy"
 
+[[exemptions.num_threads]]
+version = "0.1.8"
+criteria = "safe-to-deploy"
+
 [[exemptions.nuon]]
 version = "0.118.0"
 criteria = "safe-to-deploy"
@@ -1228,6 +1260,18 @@ criteria = "safe-to-deploy"
 
 [[exemptions.page_size]]
 version = "0.6.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.palette]]
+version = "0.7.7"
+criteria = "safe-to-deploy"
+
+[[exemptions.palette_derive]]
+version = "0.7.7"
+criteria = "safe-to-deploy"
+
+[[exemptions.palette_math]]
+version = "0.7.7"
 criteria = "safe-to-deploy"
 
 [[exemptions.papergrid]]
@@ -1330,6 +1374,10 @@ criteria = "safe-to-deploy"
 version = "0.3.2"
 criteria = "safe-to-deploy"
 
+[[exemptions.pulldown-cmark]]
+version = "0.13.6"
+criteria = "safe-to-deploy"
+
 [[exemptions.pure-rust-locales]]
 version = "0.8.2"
 criteria = "safe-to-deploy"
@@ -1380,6 +1428,26 @@ criteria = "safe-to-deploy"
 
 [[exemptions.rapidhash]]
 version = "4.5.1"
+criteria = "safe-to-deploy"
+
+[[exemptions.ratatui]]
+version = "0.30.2"
+criteria = "safe-to-deploy"
+
+[[exemptions.ratatui-core]]
+version = "0.1.2"
+criteria = "safe-to-deploy"
+
+[[exemptions.ratatui-crossterm]]
+version = "0.1.2"
+criteria = "safe-to-deploy"
+
+[[exemptions.ratatui-textarea]]
+version = "0.9.5"
+criteria = "safe-to-deploy"
+
+[[exemptions.ratatui-widgets]]
+version = "0.3.2"
 criteria = "safe-to-deploy"
 
 [[exemptions.rawpointer]]
@@ -1860,6 +1928,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.unicode-ident]]
 version = "1.0.27"
+criteria = "safe-to-deploy"
+
+[[exemptions.unicode-truncate]]
+version = "2.0.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.unicode-width]]

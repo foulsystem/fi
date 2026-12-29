@@ -1,0 +1,33 @@
+[package]
+name = "fi-tui"
+description = "The terminal UI: it draws a conversation and reads keys."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64.workspace = true
+crossterm.workspace = true
+fi-core.workspace = true
+futures-core.workspace = true
+pulldown-cmark.workspace = true
+ratatui.workspace = true
+ratatui-textarea.workspace = true
+rustix = { workspace = true, features = ["stdio", "termios"] }
+serde.workspace = true
+serde_json.workspace = true
+similar = { workspace = true, features = ["text"] }
+tempfile.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "process", "rt", "sync", "time"] }
+unicode-segmentation.workspace = true
+unicode-width.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["signal"] }
+
+[lints]
+workspace = true

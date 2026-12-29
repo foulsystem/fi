@@ -1,0 +1,196 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! The two lines below the prompt: the directory, then the tokens and the model.
+
+use fi_core::{Effort, Usage};
+use ratatui::{
+    style::Style,
+    text::{Line, Span},
+};
+use unicode_width::UnicodeWidthStr as _;
+
+use crate::{
+    text::{clean, truncate},
+    theme,
+};
+
+/// What the footer shows beside what the UI counts itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Footer {
+    /// The working directory, as the user writes it.
+    pub directory: String,
+    /// The git branch, if there is one.
+    pub branch: Option<String>,
+    /// The name of the model.
+    pub model: String,
+    /// The effort of the next prompt.
+    pub effort: Effort,
+    /// The size of the context at which it is compacted.
+    pub limit: u64,
+}
+
+impl Default for Footer {
+    fn default() -> Self {
+        Self {
+            directory: String::new(),
+            branch: None,
+            model: String::new(),
+            effort: Effort::High,
+            limit: 0,
+        }
+    }
+}
+
+/// The tokens of the responses of the conversation.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Totals {
+    sum: Usage,
+    /// The size of the context, unknown after a compaction.
+    context: Option<u64>,
+    /// The share of the last prompt that was read from the cache, in thousandths.
+    hit: Option<u64>,
+}
+
+impl Default for Totals {
+    fn default() -> Self {
+        Self {
+            sum: Usage::default(),
+            context: Some(0),
+            hit: None,
+        }
+    }
+}
+
+impl Totals {
+    pub(crate) fn add(&mut self, usage: Usage) {
+        let sum = &mut self.sum;
+        sum.input = sum.input.saturating_add(usage.input);
+        sum.output = sum.output.saturating_add(usage.output);
+        sum.cache_read = sum.cache_read.saturating_add(usage.cache_read);
+        sum.cache_write = sum.cache_write.saturating_add(usage.cache_write);
+        self.context = Some(usage.context());
+        let prompt = usage
+            .input
+            .saturating_add(usage.cache_read)
+            .saturating_add(usage.cache_write);
+        self.hit = usage.cache_read.saturating_mul(1000).checked_div(prompt);
+    }
+
+    pub(crate) fn compacted(&mut self) {
+        self.context = None;
+    }
+}
+
+/// `tokens` in few characters.
+fn short(tokens: u64) -> String {
+    let tenths = |unit: u64| {
+        let tenths = tokens.saturating_add(unit / 20) / (unit / 10);
+        format!("{}.{}", tenths / 10, tenths % 10)
+    };
+    let whole = |unit: u64| tokens.saturating_add(unit / 2) / unit;
+    match tokens {
+        0..1000 => tokens.to_string(),
+        1000..10_000 => format!("{}k", tenths(1000)),
+        10_000..1_000_000 => format!("{}k", whole(1000)),
+        1_000_000..10_000_000 => format!("{}M", tenths(1_000_000)),
+        _ => format!("{}M", whole(1_000_000)),
+    }
+}
+
+/// The lines of the footer in a window of `width`.
+pub(crate) fn lines(footer: &Footer, totals: &Totals, width: usize) -> [Line<'static>; 2] {
+    let dim = Style::new().fg(theme::DIM);
+    let mut place = clean(&footer.directory);
+    if let Some(ref branch) = footer.branch {
+        place = format!("{place} ({})", clean(branch));
+    }
+    let place = truncate(&place.replace('\n', " "), width);
+
+    let mut parts = Vec::new();
+    for (sign, tokens) in [
+        ("↑", totals.sum.input),
+        ("↓", totals.sum.output),
+        ("R", totals.sum.cache_read),
+        ("W", totals.sum.cache_write),
+    ] {
+        if tokens > 0 {
+            parts.push(format!("{sign}{}", short(tokens)));
+        }
+    }
+    if let Some(hit) = totals.hit
+        && (totals.sum.cache_read > 0 || totals.sum.cache_write > 0)
+    {
+        parts.push(format!("CH{}.{}%", hit / 10, hit % 10));
+    }
+    let mut left = parts.join(" ");
+    if !left.is_empty() {
+        left.push(' ');
+    }
+
+    let share = totals
+        .context
+        .and_then(|context| context.saturating_mul(1000).checked_div(footer.limit));
+    let percent = match share {
+        Some(share) => format!("{}.{}%", share / 10, share % 10),
+        None => "?".to_owned(),
+    };
+    let context = format!("{percent}/{} (auto)", short(footer.limit));
+    let color = match share {
+        Some(901..) => theme::ERROR,
+        Some(701..) => theme::WARNING,
+        Some(_) | None => theme::DIM,
+    };
+
+    let right = format!("{} • {}", clean(&footer.model), effort(footer.effort));
+    // The right side gives way to the left one, which is cut only when it does not fit alone.
+    if left.width() + context.width() > width {
+        left = truncate(&format!("{left}{context}"), width);
+        return [
+            Line::styled(place, dim),
+            Line::styled(left, dim.patch(Style::new().fg(color))),
+        ];
+    }
+    let used = left.width() + context.width();
+    let right = truncate(&right.replace('\n', " "), width.saturating_sub(used + 2));
+    let space = width.saturating_sub(used + right.width());
+    let line = Line::from(vec![
+        Span::styled(left, dim),
+        Span::styled(context, Style::new().fg(color)),
+        Span::styled(format!("{}{right}", " ".repeat(space)), dim),
+    ]);
+    [Line::styled(place, dim), line]
+}
+
+/// The name of `effort`, as the settings write it.
+pub(crate) fn effort(effort: Effort) -> &'static str {
+    match effort {
+        Effort::Low => "low",
+        Effort::Medium => "medium",
+        Effort::High => "high",
+        Effort::Xhigh => "xhigh",
+        Effort::Max => "max",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::short;
+
+    #[test]
+    fn tokens_are_short() {
+        for (tokens, text) in [
+            (0, "0"),
+            (999, "999"),
+            (1200, "1.2k"),
+            (9999, "10.0k"),
+            (46_400, "46k"),
+            (200_000, "200k"),
+            (1_250_000, "1.3M"),
+            (41_000_000, "41M"),
+        ] {
+            assert_eq!(short(tokens), text);
+        }
+    }
+}

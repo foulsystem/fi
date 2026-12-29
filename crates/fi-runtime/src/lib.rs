@@ -28,7 +28,7 @@ use fi_extension::Extensions;
 use fi_store::{Format, Record, Session, Store, StoreError};
 use tracing::{Instrument as _, field, info_span};
 
-pub use compact::Limits;
+pub use compact::{Limits, compact};
 pub use extended::Extended;
 pub use fi_nu::NuError;
 pub use messages::{Queue, User, When};
