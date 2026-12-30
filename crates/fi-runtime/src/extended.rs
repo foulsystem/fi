@@ -91,11 +91,11 @@ mod tests {
         let cancels = async {
             time::sleep(Duration::from_millis(50)).await;
             sender.send_replace(true);
-            future::pending::<()>().await;
+            future::pending().await
         };
         let output = tokio::select! {
             output = tools.run(&call, &cancel) => output,
-            () = cancels => unreachable!("it never ends"),
+            output = cancels => output,
         };
         let [Content::Text(ref text)] = output.content[..] else {
             panic!("not one text: {:?}", output.content);
