@@ -16,7 +16,7 @@ use std::{
 };
 
 use fi_core::{
-    Call, CallId, Cancel, Content, Effort, Entry, Events, Journal, Outcome, Part, Provider,
+    Call, CallId, Cancel, Content, Effect, Effort, Entry, Events, Journal, Outcome, Part, Provider,
     ProviderId, Request, Stop, ToolResult, Tools, Turn, Usage,
 };
 use fi_extension::{Extension, Extensions, hook};
@@ -257,6 +257,10 @@ async fn a_resumed_session_says_once_that_its_shell_is_new() {
     let (_sender, cancel) = watch::channel(true);
     let cancelled = answer(&tools, &call("c", "nu", r#"{"command":"1"}"#), &cancel).await;
     assert_eq!(cancelled, (true, "cancelled by user".to_owned()));
+    let refused = tools
+        .run(&call("c", "nu", r#"{"command":"1"}"#), &cancel)
+        .await;
+    assert_eq!(refused.effect, Effect::Refused);
     let (failed, text) = nu(&tools, "^false").await;
     assert!(failed);
     let line = format!(

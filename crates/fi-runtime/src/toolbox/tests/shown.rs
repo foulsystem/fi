@@ -7,8 +7,8 @@
 use std::{fs, future, path::Path, sync::Arc, time::Duration};
 
 use fi_core::{
-    Call, CallId, Compaction, Content, Effort, Entry, Journal as _, Part, Stop, ToolOutput,
-    ToolResult, Tools,
+    Call, CallId, Compaction, Content, Effect, Effort, Entry, Journal as _, Lines, Part, Stop,
+    ToolOutput, ToolResult, Tools,
 };
 use fi_extension::{Extension, Extensions, hook};
 use fi_store::{Session, Store};
@@ -82,6 +82,23 @@ async fn a_command_says_once_which_files_it_changed() {
     assert_eq!(texts(&long.content), ["(no output)", "a changed"]);
     let write = json!({"path": "a", "content": "mine\n"});
     assert!(run(&tools, "write", write).await.failed);
+}
+
+#[tokio::test]
+async fn an_edit_and_a_write_say_the_lines_they_changed() {
+    let scratch = Scratch::new("lines");
+    let tools = scratch.tools();
+    let changed = |added, removed| Effect::Changed(Lines { added, removed });
+    let write = json!({"path": "a", "content": "one\ntwo\n"});
+    assert_eq!(run(&tools, "write", write).await.effect, changed(2, 0));
+    let edits = json!([{"old": "two", "new": "2\n3"}]);
+    let edit = json!({"path": "a", "edits": edits});
+    assert_eq!(run(&tools, "edit", edit).await.effect, changed(2, 1));
+    let read = run(&tools, "read", json!({"path": "a"})).await;
+    assert_eq!(read.effect, Effect::Ran);
+    // A tool that failed ran all the same.
+    let missing = run(&tools, "read", json!({"path": "b"})).await;
+    assert_eq!((missing.failed, missing.effect), (true, Effect::Ran));
 }
 
 #[tokio::test]

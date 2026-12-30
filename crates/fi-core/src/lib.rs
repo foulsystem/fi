@@ -5,15 +5,19 @@
 //! What a session is made of.
 
 mod agent;
+mod catalog;
 mod contract;
 mod entry;
+mod record;
 
 pub use agent::run;
+pub use catalog::{Catalog, Cost, Model, Money, Price};
 pub use contract::{
-    Cancel, Event, Events, Journal, Limits, LoopError, Outcome, Preamble, Provider, Request, Stop,
-    ToolOutput, ToolSpec, Tools, Turn, UserSide,
+    Cancel, Effect, Event, Events, Journal, Limits, LoopError, Outcome, Preamble, Provider,
+    Request, Stop, ToolOutput, ToolSpec, Tools, Turn, UserSide,
 };
 
 pub use entry::{
     Call, CallId, Compaction, Content, Effort, Entry, Origin, Part, ProviderId, ToolResult, Usage,
 };
+pub use record::{CacheMiss, ErrorName, Failure, Lines, Running, Tokens, ToolRun, Tries, Try};

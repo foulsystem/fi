@@ -4,8 +4,10 @@
 
 //! Claude, through the Messages API.
 
+mod catalog;
 mod claude_code;
 mod login;
+mod prices;
 mod request;
 mod response;
 #[cfg(test)]
@@ -20,10 +22,11 @@ use std::{
 use anthropic::{
     CallError, StreamError,
     types::beta::messages::{
-        BetaContentBlockDelta, BetaMessage, BetaMessageStreamEvent, MessageCreateParams,
+        BetaContentBlockDelta, BetaMessage, BetaMessageStreamEvent, BetaStopReason,
+        MessageCreateParams,
     },
 };
-use fi_core::{Event, Events, Provider, ProviderId, Request, ToolSpec, Turn};
+use fi_core::{Entry, Event, Events, Failure, Provider, ProviderId, Request, ToolSpec, Try, Turn};
 use metrics::histogram;
 use serde::Deserialize;
 use tokio::time::sleep;
@@ -165,6 +168,11 @@ impl Anthropic {
     /// When there is no key, or a setting is invalid.
     pub fn from_env(model: impl Into<String>) -> Result<Self, AnthropicError> {
         let client = anthropic::Client::from_env().map_err(AnthropicError::Client)?;
+        Self::keyed(client, model)
+    }
+
+    /// A model reached with `client`, which must have a key or a token.
+    fn keyed(client: anthropic::Client, model: impl Into<String>) -> Result<Self, AnthropicError> {
         // The SDK would report it only with the first request, after the session is stored.
         if client.api_key().is_none() && client.auth_token().is_none() {
             return Err(AnthropicError::MissingKey);
@@ -187,6 +195,12 @@ impl Anthropic {
     pub fn with_cache(mut self, lifetime: CacheLifetime) -> Self {
         self.cache = lifetime;
         self
+    }
+
+    /// Whether its requests are paid by a subscription.
+    #[must_use]
+    pub fn subscription(&self) -> bool {
+        matches!(self.credential, Credential::Login)
     }
 
     /// Uses a subscription login. Nothing is read from the environment.
@@ -232,10 +246,36 @@ impl Provider for Anthropic {
             Credential::Key => &[],
             Credential::Login => request.preamble.tools,
         };
+        let tries = request.tries;
+        // The one in force, which the request says where it changed.
+        let effort = request.entries.iter().rev().find_map(|entry| {
+            if let Entry::Effort(level) = *entry {
+                Some(level)
+            } else {
+                None
+            }
+        });
         let params = request::params(self.credential, &self.model, self.cache, request)?;
         let mut retried: u32 = 0;
         let message = loop {
-            let error = match self.message(params.clone(), session, events).await {
+            let sent = {
+                // Both credentials are one provider, told apart by `subscription`.
+                let subscription = self.subscription();
+                let mut running =
+                    tries.start(ProviderId::new(ID), subscription, &self.model, effort);
+                let sent = self
+                    .message(params.clone(), session, events, &mut running.record)
+                    .await;
+                running.record.ended = match sent {
+                    Ok(ref message) => {
+                        response::stop(message.stop_reason.as_ref().map(BetaStopReason::as_str))
+                            .or(Err(Failure::Broken))
+                    }
+                    Err(ref error) => Err(response::failure(error)),
+                };
+                sent
+            };
+            let error = match sent {
                 Ok(message) => break message,
                 Err(error) => error,
             };
@@ -263,12 +303,14 @@ impl Provider for Anthropic {
 }
 
 impl Anthropic {
-    /// One try: sends the request and reads the whole response.
+    /// One try: sends the request and reads the whole response. Puts in `record` what it learns
+    /// on the way.
     async fn message(
         &self,
         params: MessageCreateParams,
         session: Uuid,
         events: &Events,
+        record: &mut Try,
     ) -> Result<BetaMessage, AnthropicError> {
         // fi retries the whole turn itself: the SDK does not retry a response that broke off.
         let mut call = self
@@ -287,10 +329,12 @@ impl Anthropic {
             let status: Option<u16> = error.status().map(|status| status.as_u16());
             // Never the text of an error: the API may quote the request in it.
             warn!(request_id = error.request_id(), status, "request failed");
+            record.request_id = error.request_id().map(str::to_owned);
             AnthropicError::Request(error)
         })?;
         info!(request_id = stream.request_id(), "response");
         let request_id: Option<String> = stream.request_id().map(str::to_owned);
+        record.request_id.clone_from(&request_id);
         let status: Option<u16> = Some(stream.status().as_u16());
         let broken = |error: StreamError| {
             warn!(request_id = request_id.as_deref(), status, "request failed");
@@ -300,8 +344,18 @@ impl Anthropic {
             if (event.text_delta().is_some() || is_tool_input(&event))
                 && let Some(start) = start.take()
             {
+                let first_token = start.elapsed();
                 histogram!("fi_first_token_seconds", "model" => self.model.clone())
-                    .record(start.elapsed());
+                    .record(first_token);
+                record.first_token = Some(first_token);
+            }
+            // The events that bring the tokens, so that a response that breaks off has them.
+            if matches!(
+                event,
+                BetaMessageStreamEvent::MessageStart(_) | BetaMessageStreamEvent::MessageDelta(_)
+            ) && let Some(message) = stream.message_so_far()
+            {
+                response::announced(record, message, self.cache);
             }
             if let Some(text) = event.text_delta() {
                 // Nobody listening is not a reason to stop.
@@ -311,7 +365,9 @@ impl Anthropic {
                 drop(events.send(Event::Thinking(piece.to_owned())));
             }
         }
-        stream.final_message().await.map_err(broken)
+        let message = stream.final_message().await.map_err(broken)?;
+        response::announced(record, &message, self.cache);
+        Ok(message)
     }
 }
 

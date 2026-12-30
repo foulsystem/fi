@@ -2,20 +2,22 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+mod catalog;
 mod claude_code;
 mod retries;
+mod tries;
 
 use std::{env, error::Error, future, iter, path::Path};
 
 use anthropic::{
-    ErrorType,
+    Client, ClientBuilder, ErrorType,
     transport::mock::{MockHttpClient, RecordedRequest},
     types::beta::messages::BetaMessage,
 };
 use fi_core::{
-    Call, CallId, Cancel, Compaction, Content, Effort, Entry, Event, Journal, Limits, Origin,
-    Outcome, Part, Preamble, Provider, ProviderId, Request, Stop, ToolOutput, ToolResult, ToolSpec,
-    Tools, Turn, Usage, UserSide,
+    Call, CallId, Cancel, Compaction, Content, Effect, Effort, Entry, Event, Journal, Limits,
+    Origin, Outcome, Part, Preamble, Provider, ProviderId, Request, Stop, ToolOutput, ToolResult,
+    ToolSpec, Tools, Tries, Turn, Usage, UserSide,
 };
 use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 use serde_json::{Value, json, value::RawValue};
@@ -61,6 +63,7 @@ impl Tools for Echo {
         future::ready(ToolOutput {
             content: vec![Content::Text(call.input.get().to_owned())],
             failed: false,
+            effect: Effect::Ran,
         })
     }
 }
@@ -173,7 +176,11 @@ fn messages(entries: &[Entry]) -> Result<Value, AnthropicError> {
         Credential::Key,
         DEFAULT_MODEL,
         CacheLifetime::OneHour,
-        Request { preamble, entries },
+        Request {
+            preamble,
+            entries,
+            tries: &Tries::default(),
+        },
     )?;
     Ok(serde_json::to_value(params).unwrap()["messages"].take())
 }
@@ -696,6 +703,7 @@ async fn an_api_error_shows_the_message_of_the_api() {
             Request {
                 preamble,
                 entries: &entries,
+                tries: &Tries::default(),
             },
             &events,
         )
@@ -756,4 +764,12 @@ async fn a_compacted_session_sends_its_view_then_the_prompt() {
         ])
     );
     assert_eq!(body["output_config"], json!({"effort": "low"}));
+}
+
+#[test]
+fn a_client_needs_a_key_or_a_token() {
+    let keyed = |builder: ClientBuilder| Anthropic::keyed(builder.build().unwrap(), "m").is_ok();
+    assert!(keyed(Client::builder().api_key("k")));
+    assert!(keyed(Client::builder().auth_token("t")));
+    assert!(!keyed(Client::builder()));
 }

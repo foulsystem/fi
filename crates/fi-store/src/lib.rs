@@ -4,6 +4,7 @@
 
 //! Sessions and their entries, in `SQLite`, and the directory of each session.
 
+mod catalog;
 mod derived;
 mod entries;
 mod project;
@@ -19,11 +20,12 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use fi_core::{Entry, Journal, Preamble, ToolSpec};
+use fi_core::{Entry, Journal, Preamble, ToolRun, ToolSpec, Try};
 use serde_json::value::RawValue;
 use tracing::info;
 use uuid::Uuid;
 
+pub use catalog::ListedModel;
 pub use project::{Checkout, Commit, Places, Project, TagKind, UnknownTagKind};
 
 /// Where the sessions have their directories, beside `fi.db`.
@@ -162,6 +164,12 @@ pub enum StoreError {
     /// A project could not be read or changed.
     #[error("cannot read or change the projects")]
     Project(#[source] Box<dyn Error + Send + Sync>),
+    /// The models or their prices could not be read or stored.
+    #[error("cannot read or store the models and their prices")]
+    Models(#[source] Box<dyn Error + Send + Sync>),
+    /// The cost of a session could not be read.
+    #[error("cannot read the cost of session {0}")]
+    Cost(i64, #[source] Box<dyn Error + Send + Sync>),
     /// A stored entry is not one this fi knows.
     #[error("cannot decode a stored {kind} entry")]
     Decode {
@@ -551,6 +559,14 @@ impl Journal for Session {
         }
         Ok(())
     }
+
+    fn tries(&mut self, tries: &[Try], replied: bool) -> Result<(), StoreError> {
+        self.journal.tries(tries, replied)
+    }
+
+    fn calls(&mut self, calls: &[ToolRun]) -> Result<(), StoreError> {
+        self.journal.calls(calls)
+    }
 }
 
 #[cfg(test)]
@@ -558,8 +574,10 @@ mod properties;
 
 #[cfg(test)]
 mod tests {
+    mod catalog;
     mod derived;
     mod projects;
+    mod records;
     mod tokens;
 
     use std::{

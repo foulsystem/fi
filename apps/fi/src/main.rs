@@ -3,12 +3,13 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! `fi "<prompt>"`: one prompt, answered in a new session, or with `-c` or `-s` in a stored one.
-//! `fi` without a prompt: a UI, in a terminal. `fi entries`, `fi rm`, `fi project`, `fi login` and
-//! `fi logout`.
+//! `fi` without a prompt: a UI, in a terminal. `fi entries`, `fi rm`, `fi project`, `fi models`,
+//! `fi login` and `fi logout`.
 
 mod config;
 mod interactive;
 mod login;
+mod models;
 mod screen;
 mod trust;
 
@@ -31,7 +32,7 @@ use clap::{
 };
 use fi::log::{self, Level, Log, LogError};
 use fi_anthropic::{Anthropic, AnthropicError, Login, LoginError, Method};
-use fi_core::{Effort, Event, Journal as _, LoopError, Outcome};
+use fi_core::{Catalog as _, Effort, Event, Journal as _, LoopError, Outcome};
 use fi_extension::{Extensions, rtk};
 use fi_runtime::{
     Extended, LeftOut, Limits, NewSession, NuError, Queue, ResumeError, StartError, Toolbox, Trust,
@@ -106,6 +107,8 @@ enum Command {
         #[command(subcommand)]
         change: Option<ProjectChange>,
     },
+    /// List the models and their prices.
+    Models,
 }
 
 /// What `fi project` changes.
@@ -233,10 +236,17 @@ async fn run(args: Args) -> Result<ExitCode, FiError> {
         Some(Command::Logout) => login::sign_out(&Login::at(&data_dir()?))?,
         Some(Command::Entries { id }) => entries(id)?,
         Some(Command::Rm { id }) => {
-            Store::open(&data_dir()?)?.remove(id)?;
+            open_store(&data_dir()?)?.remove(id)?;
             eprintln!("deleted session {id}");
         }
         Some(Command::Project { change }) => project(change)?,
+        Some(Command::Models) => {
+            let data = data_dir()?;
+            let model = fi_anthropic::DEFAULT_MODEL.to_owned();
+            // Before the store, so that a missing credential makes none.
+            let (provider, _) = provider(Login::at(&data), model)?;
+            models::list(&open_store(&data)?, &provider).await?;
+        }
         None => {
             let target = match (args.session, args.latest, args.prompt) {
                 (Some(id), _, prompt) => Target::Numbered {
@@ -256,9 +266,16 @@ async fn run(args: Args) -> Result<ExitCode, FiError> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// The store in `data`, with the prices that this fi knows.
+fn open_store(data: &Path) -> Result<Store, FiError> {
+    let store = Store::open(data)?;
+    store.set_prices(Anthropic::NAME, Anthropic::PRICES)?;
+    Ok(store)
+}
+
 /// Prints session `id`. A reader that stops early, such as `head`, is not a failure.
 fn entries(id: i64) -> Result<(), FiError> {
-    let store = Store::open(&data_dir()?)?;
+    let store = open_store(&data_dir()?)?;
     match store.export(id, &mut io::stdout().lock()) {
         Err(StoreError::Write(ref source)) if source.kind() == io::ErrorKind::BrokenPipe => Ok(()),
         exported => Ok(exported?),
@@ -267,9 +284,9 @@ fn entries(id: i64) -> Result<(), FiError> {
 
 /// Lists the projects, or changes them.
 fn project(change: Option<ProjectChange>) -> Result<(), FiError> {
-    let store = Store::open(&data_dir()?)?;
+    let store = open_store(&data_dir()?)?;
     match change {
-        None => return list(&store.projects()?),
+        None => return print_answer(&store.projects()?.iter().map(listed).collect::<String>()),
         Some(ProjectChange::Merge { from, into }) => {
             store.merge_projects(from, into)?;
             eprintln!("merged project {from} into {into}");
@@ -280,11 +297,10 @@ fn project(change: Option<ProjectChange>) -> Result<(), FiError> {
     Ok(())
 }
 
-/// Prints the projects, each with its places and tags. A reader that stops early is not a failure.
-fn list(projects: &[Project]) -> Result<(), FiError> {
-    let lines: String = projects.iter().map(listed).collect();
+/// Writes `text` to the standard output. A reader that stops early is not a failure.
+fn print_answer(text: &str) -> Result<(), FiError> {
     let mut out = io::stdout().lock();
-    match out.write_all(lines.as_bytes()).and_then(|()| out.flush()) {
+    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
         Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
         written => written.map_err(FiError::Write),
     }
@@ -416,7 +432,7 @@ async fn ask(target: Target) -> Result<ExitCode, FiError> {
     let log: Option<Log> = start_log(level)
         .inspect_err(|error| explain("warning", error))
         .ok();
-    let store = Store::open(&data)?;
+    let store = open_store(&data)?;
     let here: PathBuf = env::current_dir().map_err(FiError::Cwd)?;
     let (opened, from, prompt) = open(store, target, &here)?;
     let cwd: PathBuf = match opened {
@@ -494,7 +510,7 @@ async fn ask(target: Target) -> Result<ExitCode, FiError> {
             tools: &toolbox,
             extensions: &place.extensions,
         };
-        run_loop(&provider, &tools, &mut session, prompt, limits)
+        run_loop(&provider, &tools, &mut session, prompt, limits, &place.data)
             .await
             .map(report)
     };
@@ -604,7 +620,12 @@ async fn run_loop(
     session: &mut Session,
     prompt: Option<String>,
     limits: Limits,
+    data: &Path,
 ) -> Result<Outcome, FiError> {
+    // A connection that the session does not have, to read what it costs.
+    let costs = Store::open(data)?;
+    let id: i64 = session.id();
+    let before = costs.cost(id)?;
     let (cancel, cancelled) = watch::channel(false);
     // `nohup` ignores the end of the terminal and points stderr elsewhere: listening would undo
     // it.
@@ -630,7 +651,12 @@ async fn run_loop(
         Ok(())
     };
     let (outcome, displayed): (_, io::Result<()>) = tokio::join!(answer, display);
-    let ended = screen.end();
+    // The answer is worth more than its cost.
+    let after = costs
+        .cost(id)
+        .inspect_err(|error| explain("warning", error))
+        .unwrap_or(before);
+    let ended = screen.end(after.since(before), provider.subscription());
     displayed.and(ended).map_err(FiError::Write)?;
     Ok(outcome?)
 }

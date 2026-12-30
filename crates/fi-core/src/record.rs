@@ -1,0 +1,216 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! What is recorded of the requests to a provider, and of the tool calls that ran.
+
+use std::{
+    sync::{Mutex, PoisonError},
+    time::{Duration, Instant, SystemTime},
+};
+
+use crate::{
+    contract::Stop,
+    entry::{CallId, Effort, ProviderId},
+};
+
+/// One request to a provider, whether it gave a response or not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Try {
+    /// Who was asked.
+    pub provider: ProviderId,
+    /// Whether it was sent with a subscription rather than a key.
+    pub subscription: bool,
+    /// The model asked for.
+    pub model: String,
+    /// The effort asked for, when one was.
+    pub effort: Option<Effort>,
+    /// When it was sent.
+    pub started_at: SystemTime,
+    /// How long until the first text or tool input.
+    pub first_token: Option<Duration>,
+    /// How long it took.
+    pub duration: Duration,
+    /// Why the response ended, or why there is none.
+    pub ended: Result<Stop, Failure>,
+    /// The model that answered.
+    pub answered_by: Option<String>,
+    /// What the provider calls the request.
+    pub request_id: Option<String>,
+    /// What it used, as far as the provider announced it.
+    pub tokens: Option<Tokens>,
+    /// Why the provider's cache was not read in full.
+    pub cache_miss: Option<CacheMiss>,
+}
+
+/// Why a request gave no response. It never holds the text of an error, which may quote the
+/// request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Failure {
+    /// The type of error the API names.
+    Named(ErrorName),
+    /// The HTTP status of an error without a type.
+    Status(u16),
+    /// The API was not reached.
+    Connection,
+    /// The response broke off, or could not be read.
+    Broken,
+    /// It took too long.
+    Timeout,
+    /// The user cancelled it.
+    Cancelled,
+}
+
+/// The type of an error of an API, such as `overloaded_error`: a word, never a sentence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ErrorName(String);
+
+/// The longest type of error taken for one.
+const LONGEST_NAME: usize = 64;
+
+impl ErrorName {
+    /// `name`, if it is a word of lowercase letters, digits and `_`.
+    #[must_use]
+    pub fn parse(name: &str) -> Option<Self> {
+        let word = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_';
+        ((1..=LONGEST_NAME).contains(&name.len()) && name.bytes().all(word))
+            .then(|| Self(name.to_owned()))
+    }
+
+    /// The word.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// The tokens of one request.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Tokens {
+    /// Read without the cache.
+    pub input: u64,
+    /// Written by the model.
+    pub output: u64,
+    /// Those of the output that were reasoning, when the provider says.
+    pub thinking: Option<u64>,
+    /// Read from the cache.
+    pub cache_read: u64,
+    /// Written to the cache for five minutes.
+    pub cache_write_5m: u64,
+    /// Written to the cache for an hour.
+    pub cache_write_1h: u64,
+}
+
+/// Why a provider did not read its cache in full.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CacheMiss {
+    /// In the provider's words.
+    pub reason: String,
+    /// About how many tokens were sent again, when the provider says.
+    pub tokens: Option<u64>,
+}
+
+/// Where a provider puts each request it sent.
+#[derive(Debug, Default)]
+pub struct Tries(Mutex<Vec<Try>>);
+
+impl Tries {
+    /// Starts a try, which is kept when what this returns is dropped. Until it is told how it
+    /// ended, it ends as cancelled.
+    pub fn start(
+        &self,
+        provider: ProviderId,
+        subscription: bool,
+        model: &str,
+        effort: Option<Effort>,
+    ) -> Running<'_> {
+        Running {
+            tries: self,
+            started: Instant::now(),
+            record: Try {
+                provider,
+                subscription,
+                model: model.to_owned(),
+                effort,
+                started_at: SystemTime::now(),
+                first_token: None,
+                duration: Duration::ZERO,
+                ended: Err(Failure::Cancelled),
+                answered_by: None,
+                request_id: None,
+                tokens: None,
+                cache_miss: None,
+            },
+        }
+    }
+
+    /// The tries that ended, in the order they did.
+    #[must_use]
+    pub fn into_vec(self) -> Vec<Try> {
+        self.0.into_inner().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// A try under way.
+#[derive(Debug)]
+pub struct Running<'a> {
+    tries: &'a Tries,
+    started: Instant,
+    /// What is known of it. `duration` is set when it ends.
+    pub record: Try,
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        self.record.duration = self.started.elapsed();
+        let record = self.record.clone();
+        let mut tries = self.tries.0.lock().unwrap_or_else(PoisonError::into_inner);
+        tries.push(record);
+    }
+}
+
+/// One call that ran.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolRun {
+    /// The call.
+    pub call: CallId,
+    /// The name the call gave.
+    pub tool: String,
+    /// When it started.
+    pub started_at: SystemTime,
+    /// How long it ran.
+    pub duration: Duration,
+    /// Whether the tool failed.
+    pub failed: bool,
+    /// The bytes of what the model reads from it.
+    pub output_bytes: u64,
+    /// What it changed in a file, when it knows.
+    pub lines: Option<Lines>,
+}
+
+/// The lines a change added and removed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Lines {
+    /// Those only the new file has.
+    pub added: u64,
+    /// Those only the old file had.
+    pub removed: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ErrorName;
+
+    #[test]
+    fn the_name_of_an_error_is_a_word() {
+        let longest = "a".repeat(64);
+        for word in ["a", "overloaded_error", "e2", &longest] {
+            let name = ErrorName::parse(word).unwrap();
+            assert_eq!(name.as_str(), word);
+        }
+        let too_long = "a".repeat(65);
+        for text in ["", "Overloaded", "a b", "a-b", &too_long] {
+            assert_eq!(ErrorName::parse(text), None, "{text}");
+        }
+    }
+}

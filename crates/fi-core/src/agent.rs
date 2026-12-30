@@ -4,7 +4,7 @@
 
 //! The loop.
 
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use metrics::{counter, histogram};
 use tokio::sync::watch;
@@ -12,10 +12,11 @@ use tracing::{Instrument as _, field, info_span};
 
 use crate::{
     contract::{
-        Cancel, Event, Events, Journal, Limits, LoopError, Outcome, Preamble, Provider, Request,
-        Stop, Tools, Turn, UserSide,
+        Cancel, Effect, Event, Events, Journal, Limits, LoopError, Outcome, Preamble, Provider,
+        Request, Stop, Tools, Turn, UserSide,
     },
     entry::{Call, Content, Entry, Origin, Part, ToolResult},
+    record::{ToolRun, Tries},
 };
 
 /// Runs turns until the model is done or something stops it.
@@ -38,14 +39,29 @@ pub async fn run<P: Provider, T: Tools, J: Journal, W: Fn() -> bool>(
         }
         limits.turns = limits.turns.saturating_sub(1);
         let entries = journal.context().map_err(LoopError::Journal)?;
+        let tries = Tries::default();
         let request = Request {
             preamble,
             entries: &entries,
+            tries: &tries,
         };
-        let turn = tokio::select! {
+        // The turn is dropped with this statement, which ends a try still under way.
+        let answered = tokio::select! {
             biased;
-            _ = stop_signal.wait_for(|stop| *stop) => return Ok(Outcome::Cancelled),
-            turn = ask(provider, request, user.events) => turn.map_err(LoopError::Provider)?,
+            _ = stop_signal.wait_for(|stop| *stop) => None,
+            turn = ask(provider, request, user.events) => Some(turn),
+        };
+        let turn = match answered {
+            Some(Ok(turn)) => turn,
+            unanswered => {
+                journal
+                    .tries(&tries.into_vec(), false)
+                    .map_err(LoopError::Journal)?;
+                return match unanswered {
+                    Some(Err(error)) => Err(LoopError::Provider(error)),
+                    Some(Ok(_)) | None => Ok(Outcome::Cancelled),
+                };
+            }
         };
         let calls: Vec<Call> = turn
             .parts
@@ -66,15 +82,22 @@ pub async fn run<P: Provider, T: Tools, J: Journal, W: Fn() -> bool>(
                 usage: turn.usage,
             })
             .map_err(LoopError::Journal)?;
+        journal
+            .tries(&tries.into_vec(), true)
+            .map_err(LoopError::Journal)?;
         send(user.events, Event::Usage(turn.usage));
         if !calls.is_empty() {
             let mut results: Vec<ToolResult> = Vec::with_capacity(calls.len());
+            let mut ran: Vec<ToolRun> = Vec::new();
             for call in calls {
-                results.push(answer(tools, call, turn.stop, user.events, user.cancel).await);
+                let (result, run) = answer(tools, call, turn.stop, user.events, user.cancel).await;
+                results.push(result);
+                ran.extend(run);
             }
             journal
                 .append(&Entry::Results(results))
                 .map_err(LoopError::Journal)?;
+            journal.calls(&ran).map_err(LoopError::Journal)?;
         }
         if *user.cancel.borrow() {
             return Ok(Outcome::Cancelled);
@@ -136,18 +159,22 @@ async fn ask<P: Provider>(
     answered
 }
 
-/// Runs a call, or says why it did not run. Every stored call needs an answer.
+/// Runs a call, or says why it did not run. Every stored call needs an answer. What is recorded
+/// comes with it when a tool ran.
 async fn answer<T: Tools>(
     tools: &T,
     call: Call,
     stop: Stop,
     events: &Events,
     cancel: &Cancel,
-) -> ToolResult {
-    let refused = |text: &str| ToolResult {
-        call: call.id.clone(),
-        content: vec![Content::Text(text.to_owned())],
-        failed: true,
+) -> (ToolResult, Option<ToolRun>) {
+    let refused = |text: &str| {
+        let result = ToolResult {
+            call: call.id.clone(),
+            content: vec![Content::Text(text.to_owned())],
+            failed: true,
+        };
+        (result, None)
     };
     if stop != Stop::Tools {
         return refused("not run: the response was cut off");
@@ -160,8 +187,10 @@ async fn answer<T: Tools>(
     let known = tools.specs().iter().any(|spec| spec.name == call.name);
     let tool: &str = if known { &call.name } else { "unknown" };
     let span = info_span!("tool", tool, failed = field::Empty, bytes = field::Empty);
+    let started_at = SystemTime::now();
     let start = Instant::now();
     let output = tools.run(&call, cancel).instrument(span.clone()).await;
+    let duration = start.elapsed();
     tools.seen(&call, &output);
     let bytes: usize = size(&output.content);
     span.record("failed", output.failed);
@@ -169,15 +198,29 @@ async fn answer<T: Tools>(
     let tool: String = tool.to_owned();
     let failed: &str = if output.failed { "true" } else { "false" };
     counter!("fi_tool_calls_total", "tool" => tool.clone(), "failed" => failed).increment(1);
-    histogram!("fi_tool_seconds", "tool" => tool.clone()).record(start.elapsed());
+    histogram!("fi_tool_seconds", "tool" => tool.clone()).record(duration);
     histogram!("fi_tool_output_bytes", "tool" => tool)
         .record(u32::try_from(bytes).unwrap_or(u32::MAX));
     send(events, Event::Ran(output.clone()));
-    ToolResult {
+    let run = (output.effect != Effect::Refused).then(|| ToolRun {
+        call: call.id.clone(),
+        tool: call.name,
+        started_at,
+        duration,
+        failed: output.failed,
+        output_bytes: u64::try_from(bytes).unwrap_or(u64::MAX),
+        lines: if let Effect::Changed(lines) = output.effect {
+            Some(lines)
+        } else {
+            None
+        },
+    });
+    let result = ToolResult {
         call: call.id,
         content: output.content,
         failed: output.failed,
-    }
+    };
+    (result, run)
 }
 
 /// The bytes of what the model reads from a call.
@@ -207,9 +250,9 @@ mod tests {
 
     use super::run;
     use crate::{
-        Call, CallId, Cancel, Compaction, Content, Entry, Event, Events, Journal, Limits, Outcome,
-        Part, Preamble, Provider, ProviderId, Request, Stop, ToolOutput, ToolSpec, Tools, Turn,
-        Usage, UserSide,
+        Call, CallId, Cancel, Compaction, Content, Effect, Entry, Event, Events, Failure, Journal,
+        Limits, Lines, LoopError, Outcome, Part, Preamble, Provider, ProviderId, Request, Stop,
+        ToolOutput, ToolRun, ToolSpec, Tools, Try, Turn, Usage, UserSide,
     };
 
     /// Gives its turns in order, then never answers.
@@ -223,17 +266,21 @@ mod tests {
         fn model(&self) -> &'static str {
             "m"
         }
-        async fn turn(&self, _: Request<'_>, _: &Events) -> Result<Turn, Infallible> {
+        async fn turn(&self, request: Request<'_>, _: &Events) -> Result<Turn, Infallible> {
+            let mut running = request.tries.start(self.id(), false, self.model(), None);
             let next: Option<Turn> = self.0.lock().unwrap().pop_front();
             match next {
-                Some(turn) => Ok(turn),
+                Some(turn) => {
+                    running.record.ended = Ok(turn.stop);
+                    Ok(turn)
+                }
                 None => future::pending().await,
             }
         }
     }
 
-    /// Echoes the name of the call. `cancel` cancels, as a user would while it runs. Keeps what it
-    /// is told it ran.
+    /// Echoes the name of the call. `cancel` cancels, as a user would while it runs, `change`
+    /// changes a file, and `refuse` does not run. Keeps what it is told it ran.
     struct Echo(watch::Sender<bool>, [ToolSpec; 1], Mutex<Vec<String>>);
 
     /// Knows only the tool `a`, and runs any.
@@ -254,9 +301,18 @@ mod tests {
             if call.name == "cancel" {
                 self.0.send_replace(true);
             }
+            let effect = match call.name.as_str() {
+                "change" => Effect::Changed(Lines {
+                    added: 2,
+                    removed: 1,
+                }),
+                "refuse" => Effect::Refused,
+                _ => Effect::Ran,
+            };
             future::ready(ToolOutput {
                 content: vec![Content::Text(call.name.clone())],
-                failed: false,
+                failed: call.name == "fail",
+                effect,
             })
         }
         fn seen(&self, call: &Call, output: &ToolOutput) {
@@ -265,8 +321,9 @@ mod tests {
         }
     }
 
+    /// The entries, and a line per record, with the entries stored before it.
     #[derive(Default)]
-    struct Memory(Vec<Entry>);
+    struct Memory(Vec<Entry>, Vec<String>);
 
     impl Journal for Memory {
         type Error = Infallible;
@@ -275,6 +332,31 @@ mod tests {
         }
         fn append(&mut self, entry: &Entry) -> Result<(), Infallible> {
             self.0.push(entry.clone());
+            Ok(())
+        }
+        fn tries(&mut self, tries: &[Try], replied: bool) -> Result<(), Infallible> {
+            let ended: Vec<_> = tries.iter().map(|made| &made.ended).collect();
+            let line = format!("{}: tries {replied} {ended:?}", self.0.len());
+            self.1.push(line);
+            Ok(())
+        }
+        fn calls(&mut self, calls: &[ToolRun]) -> Result<(), Infallible> {
+            let ran = |run: &ToolRun| {
+                assert_eq!(run.call.as_str(), run.tool);
+                assert!(run.started_at.elapsed().unwrap() >= run.duration);
+                let ToolRun {
+                    ref tool,
+                    failed,
+                    output_bytes,
+                    lines,
+                    ..
+                } = *run;
+                let lines = lines.map(|lines| (lines.added, lines.removed));
+                format!("{tool} {failed} {output_bytes} {lines:?}")
+            };
+            let ran: Vec<String> = calls.iter().map(ran).collect();
+            let line = format!("{}: calls {ran:?}", self.0.len());
+            self.1.push(line);
             Ok(())
         }
     }
@@ -382,6 +464,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_context_at_its_limit_is_not_full() {
+        let mut limits = Limits {
+            turns: 2,
+            context: 10,
+        };
+        let turns = vec![turn(Stop::Tools, &["a"]), turn(Stop::Done, &[])];
+        let outcome = play(turns, &mut limits, &mut Memory::default()).await;
+        assert_eq!(outcome, Outcome::Done);
+    }
+
+    #[tokio::test]
     async fn turns_are_not_given_back_after_a_compaction() {
         let mut journal = Memory::default();
         let mut limits = Limits {
@@ -467,6 +560,7 @@ mod tests {
         let read = ToolOutput {
             content: vec![Content::Text("a".to_owned())],
             failed: false,
+            effect: Effect::Ran,
         };
         assert_eq!(ran, [read]);
     }
@@ -511,6 +605,106 @@ mod tests {
         )
         .await;
         assert_eq!((outcome.unwrap(), journal.0.len()), (Outcome::Cancelled, 0));
+    }
+
+    #[tokio::test]
+    async fn tries_follow_their_reply_and_calls_their_results() {
+        let mut journal = Memory::default();
+        let turns = vec![
+            turn(Stop::Tools, &["a", "change", "refuse", "fail"]),
+            turn(Stop::Done, &[]),
+        ];
+        play(turns, &mut FREE.clone(), &mut journal).await;
+        assert_eq!(
+            journal.1,
+            [
+                "1: tries true [Ok(Tools)]",
+                r#"2: calls ["a false 1 None", "change false 6 Some((2, 1))", "fail true 4 None"]"#,
+                "3: tries true [Ok(Done)]",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_call_that_did_not_run_is_not_recorded() {
+        for stop in [Stop::Length, Stop::Tools] {
+            let mut journal = Memory::default();
+            let names: &[&str] = if stop == Stop::Tools {
+                &["cancel", "b"]
+            } else {
+                &["a"]
+            };
+            play(vec![turn(stop, names)], &mut FREE.clone(), &mut journal).await;
+            let ran = if stop == Stop::Tools {
+                r#"2: calls ["cancel false 6 None"]"#
+            } else {
+                "2: calls []"
+            };
+            assert_eq!(journal.1.last().unwrap(), ran);
+        }
+    }
+
+    /// Fails each request, or cancels while it waits for it, as a user would.
+    struct Silent(Option<watch::Sender<bool>>);
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("refused")]
+    struct Refused;
+
+    impl Provider for Silent {
+        type Error = Refused;
+        fn id(&self) -> ProviderId {
+            ProviderId::new("silent")
+        }
+        fn model(&self) -> &'static str {
+            "m"
+        }
+        async fn turn(&self, request: Request<'_>, _: &Events) -> Result<Turn, Refused> {
+            let mut running = request.tries.start(self.id(), false, self.model(), None);
+            if let Some(ref cancel) = self.0 {
+                cancel.send_replace(true);
+                future::pending::<()>().await;
+            }
+            running.record.ended = Err(Failure::Connection);
+            Err(Refused)
+        }
+    }
+
+    #[tokio::test]
+    async fn the_tries_of_a_turn_without_a_reply_are_recorded() {
+        for cancels in [false, true] {
+            let (cancel, cancelled) = watch::channel(false);
+            let (events, _shown) = mpsc::unbounded_channel::<Event>();
+            let provider = Silent(cancels.then(|| cancel.clone()));
+            let mut journal = Memory::default();
+            let preamble = Preamble {
+                session: Uuid::nil(),
+                system: "",
+                tools: &[],
+            };
+            let user = UserSide {
+                events: &events,
+                cancel: &cancelled,
+                waiting: || false,
+            };
+            let outcome = run(
+                &provider,
+                &echo(cancel),
+                &mut journal,
+                preamble,
+                &mut FREE.clone(),
+                &user,
+            )
+            .await;
+            let (ended, record) = if cancels {
+                (matches!(outcome, Ok(Outcome::Cancelled)), "Err(Cancelled)")
+            } else {
+                let failed = matches!(outcome, Err(LoopError::Provider(Refused)));
+                (failed, "Err(Connection)")
+            };
+            assert!(ended);
+            assert_eq!(journal.1, [format!("0: tries false [{record}]")]);
+        }
     }
 
     #[tokio::test]

@@ -11,7 +11,10 @@ use serde_json::value::RawValue;
 use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 
-use crate::entry::{Call, Content, Entry, Part, ProviderId, Usage};
+use crate::{
+    entry::{Call, Content, Entry, Part, ProviderId, Usage},
+    record::{Lines, ToolRun, Tries, Try},
+};
 
 /// A model behind an API.
 pub trait Provider {
@@ -63,6 +66,26 @@ pub trait Journal {
     ///
     /// When it cannot be stored.
     fn append(&mut self, entry: &Entry) -> Result<(), Self::Error>;
+
+    /// Stores the requests of one turn. `replied` says that its reply is the last stored entry,
+    /// which the last try without a failure is linked to. Does nothing by default.
+    ///
+    /// # Errors
+    ///
+    /// When they cannot be stored.
+    fn tries(&mut self, _tries: &[Try], _replied: bool) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    /// Stores the calls that ran, whose results are the last stored entry. Does nothing by
+    /// default.
+    ///
+    /// # Errors
+    ///
+    /// When they cannot be stored.
+    fn calls(&mut self, _calls: &[ToolRun]) -> Result<(), Self::Error> {
+        Ok(())
+    }
 }
 
 /// What starts every request of a session, unchanged from the first to the last.
@@ -83,6 +106,8 @@ pub struct Request<'a> {
     pub preamble: Preamble<'a>,
     /// The conversation. Every call in it has its result.
     pub entries: &'a [Entry],
+    /// Where the provider puts each request it sends for the response, the failed ones too.
+    pub tries: &'a Tries,
 }
 
 /// What the model knows about a tool.
@@ -103,6 +128,19 @@ pub struct ToolOutput {
     pub content: Vec<Content>,
     /// Whether the tool failed.
     pub failed: bool,
+    /// What the call did.
+    pub effect: Effect,
+}
+
+/// What a call did, beyond what the model reads of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Effect {
+    /// Nothing ran: the call was refused before it reached its tool.
+    Refused,
+    /// The tool ran.
+    Ran,
+    /// The tool ran and changed the lines of a file.
+    Changed(Lines),
 }
 
 /// One response.

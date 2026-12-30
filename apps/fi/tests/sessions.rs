@@ -840,3 +840,36 @@ fn recall_finds_what_the_session_holds() {
     assert_eq!(rows(last, "many").len(), 52);
     sandbox.remove();
 }
+
+#[test]
+fn an_answer_on_stdout_ends_with_a_line_break() {
+    let sandbox = Sandbox::new("answer");
+    let child = sandbox.fi(&["go"]).spawn().unwrap();
+    sandbox.api.request();
+    sandbox.api.reply(done());
+    let (code, answer, said) = finish(child);
+    assert_eq!((code, answer.as_str()), (Some(0_i32), "ok\n"), "{said}");
+    sandbox.remove();
+}
+
+#[test]
+fn the_totals_end_with_the_cost_of_the_prompt() {
+    let sandbox = Sandbox::new("cost");
+    // A response of `model` that read a million tokens.
+    let million = |model: &str| {
+        done()
+            .replace(r#""model":"m""#, &format!(r#""model":"{model}""#))
+            .replace(r#""input_tokens":10"#, r#""input_tokens":1000000"#)
+    };
+    let cost = |args: &[&str], model: &str| {
+        let (code, said, _) = sandbox.answered(&mut sandbox.fi(args), &[million(model)]);
+        assert_eq!(code, Some(0_i32), "{said}");
+        said.rsplit_once(" out").unwrap().1.to_owned()
+    };
+    let opus = "claude-opus-5-6";
+    assert_eq!(cost(&["go"], opus), ", $4.00\n");
+    // Of this prompt, not of the session.
+    assert_eq!(cost(&["-c", "again"], opus), ", $4.00\n");
+    assert_eq!(cost(&["-c", "again"], "m"), ", $?\n");
+    sandbox.remove();
+}

@@ -1,0 +1,60 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! The models of the API.
+
+use std::time::Duration;
+
+use anthropic::{
+    Timestamp,
+    types::models::{ModelInfo, ModelListParams},
+};
+use fi_core::{Catalog, Model, Price};
+use serde_json::value::to_raw_value;
+
+use crate::{Anthropic, AnthropicError, Credential, ID, claude_code, prices::PRICES};
+
+/// How long one try to list the models waits: without a network, the stored list is printed.
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+impl Catalog for Anthropic {
+    type Error = AnthropicError;
+
+    const NAME: &'static str = ID;
+
+    const PRICES: &'static [Price] = PRICES;
+
+    async fn models(&self) -> Result<Vec<Model>, AnthropicError> {
+        let mut call = self
+            .client
+            .models()
+            .list(ModelListParams::new().limit(1000))
+            .timeout(TIMEOUT);
+        if let Credential::Login = self.credential {
+            call = call
+                .header("user-agent", claude_code::user_agent())
+                .header("anthropic-beta", claude_code::LOGIN_BETA);
+        }
+        let listed: Vec<ModelInfo> = call
+            .auto_pager()
+            .try_collect()
+            .await
+            .map_err(AnthropicError::Request)?;
+        listed.iter().map(model).collect()
+    }
+}
+
+/// A model of the API, in neutral words.
+fn model(info: &ModelInfo) -> Result<Model, AnthropicError> {
+    let tokens = |tokens: Option<i64>| tokens.and_then(|tokens| u64::try_from(tokens).ok());
+    Ok(Model {
+        id: info.id.clone(),
+        name: info.display_name.clone(),
+        context_window: tokens(info.max_input_tokens),
+        max_output: tokens(info.max_tokens),
+        released_at: info.created_at.to_system_time(),
+        retires_at: info.retires_at.and_then(Timestamp::to_system_time),
+        details: to_raw_value(info).map_err(AnthropicError::Encode)?,
+    })
+}

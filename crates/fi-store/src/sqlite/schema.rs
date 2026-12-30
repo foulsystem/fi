@@ -61,4 +61,62 @@ diesel::table! {
     }
 }
 
+diesel::table! {
+    request (id) {
+        id -> BigInt,
+        session -> BigInt,
+        entry -> Nullable<BigInt>,
+        purpose -> Text,
+        provider -> Text,
+        subscription -> Bool,
+        model -> Text,
+        answered_by -> Nullable<Text>,
+        effort -> Nullable<Text>,
+        started_at -> BigInt,
+        first_token_ms -> Nullable<BigInt>,
+        duration_ms -> Nullable<BigInt>,
+        stop -> Nullable<Text>,
+        error -> Nullable<Text>,
+        request_id -> Nullable<Text>,
+        input -> Nullable<BigInt>,
+        output -> Nullable<BigInt>,
+        thinking -> Nullable<BigInt>,
+        cache_read -> Nullable<BigInt>,
+        cache_write_5m -> Nullable<BigInt>,
+        cache_write_1h -> Nullable<BigInt>,
+        cache_miss -> Nullable<Text>,
+        cache_miss_tokens -> Nullable<BigInt>,
+    }
+}
+
+diesel::table! {
+    tool_call (id) {
+        id -> BigInt,
+        session -> BigInt,
+        entry -> BigInt,
+        call -> Text,
+        tool -> Text,
+        started_at -> BigInt,
+        duration_ms -> Nullable<BigInt>,
+        failed -> Bool,
+        output_bytes -> BigInt,
+        lines_added -> Nullable<BigInt>,
+        lines_removed -> Nullable<BigInt>,
+    }
+}
+
+diesel::table! {
+    model (provider, id) {
+        provider -> Text,
+        id -> Text,
+        name -> Text,
+        context_window -> Nullable<BigInt>,
+        max_output -> Nullable<BigInt>,
+        released_at -> Nullable<BigInt>,
+        retires_at -> Nullable<BigInt>,
+        details -> Text,
+        fetched_at -> BigInt,
+    }
+}
+
 diesel::allow_tables_to_appear_in_same_query!(project, project_location, session, entry);

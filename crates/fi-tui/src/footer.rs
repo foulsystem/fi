@@ -4,7 +4,7 @@
 
 //! The two lines below the prompt: the directory, then the tokens and the model.
 
-use fi_core::{Effort, Usage};
+use fi_core::{Cost, Effort, Usage};
 use ratatui::{
     style::Style,
     text::{Line, Span},
@@ -29,6 +29,10 @@ pub struct Footer {
     pub effort: Effort,
     /// The size of the context at which it is compacted.
     pub limit: u64,
+    /// What the requests of the session cost.
+    pub cost: Cost,
+    /// Whether they are paid by a subscription.
+    pub subscription: bool,
 }
 
 impl Default for Footer {
@@ -39,6 +43,8 @@ impl Default for Footer {
             model: String::new(),
             effort: Effort::High,
             limit: 0,
+            cost: Cost::default(),
+            subscription: false,
         }
     }
 }
@@ -124,6 +130,10 @@ pub(crate) fn lines(footer: &Footer, totals: &Totals, width: usize) -> [Line<'st
     {
         parts.push(format!("CH{}.{}%", hit / 10, hit % 10));
     }
+    if let Some(cost) = footer.cost.shown() {
+        let paid = if footer.subscription { " (sub)" } else { "" };
+        parts.push(format!("{cost}{paid}"));
+    }
     let mut left = parts.join(" ");
     if !left.is_empty() {
         left.push(' ');
@@ -143,7 +153,7 @@ pub(crate) fn lines(footer: &Footer, totals: &Totals, width: usize) -> [Line<'st
         Some(_) | None => theme::DIM,
     };
 
-    let right = format!("{} • {}", clean(&footer.model), effort(footer.effort));
+    let right = format!("{} • {}", clean(&footer.model), footer.effort.name());
     // The right side gives way to the left one, which is cut only when it does not fit alone.
     if left.width() + context.width() > width {
         left = truncate(&format!("{left}{context}"), width);
@@ -163,20 +173,9 @@ pub(crate) fn lines(footer: &Footer, totals: &Totals, width: usize) -> [Line<'st
     [Line::styled(place, dim), line]
 }
 
-/// The name of `effort`, as the settings write it.
-pub(crate) fn effort(effort: Effort) -> &'static str {
-    match effort {
-        Effort::Low => "low",
-        Effort::Medium => "medium",
-        Effort::High => "high",
-        Effort::Xhigh => "xhigh",
-        Effort::Max => "max",
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use fi_core::Usage;
+    use fi_core::{Cost, Money, Usage};
     use ratatui::text::Line;
 
     use super::{Footer, Totals, lines, short};
@@ -279,6 +278,41 @@ mod tests {
             };
             let line = second(usage, 80);
             assert_eq!(line.spans[1].style.fg, Some(color), "{input}");
+        }
+    }
+
+    #[test]
+    fn the_cost_follows_the_tokens() {
+        let footer = Footer {
+            cost: Cost {
+                spent: Money(420_000),
+                priced: 2,
+                unpriced: 1,
+            },
+            subscription: true,
+            ..footer()
+        };
+        let mut totals = Totals::default();
+        totals.add(Usage {
+            input: 1200,
+            output: 300,
+            cache_read: 46_000,
+            cache_write: 2000,
+        });
+        for (width, expected) in [
+            (40, "↑1.2k ↓300 R46k W2.0k CH93.4% $0.42+ ..."),
+            (80, ""),
+            (200, ""),
+        ] {
+            let [_, second] = lines(&footer, &totals, width);
+            let second = second.to_string();
+            assert!(second.starts_with(expected), "{second}");
+            assert!(second.chars().count() <= width, "{second}");
+            if width > 40 {
+                let left = "↑1.2k ↓300 R46k W2.0k CH93.4% $0.42+ (sub) 24.7%/200k (auto)";
+                assert!(second.starts_with(left), "{second}");
+                assert!(second.ends_with("opus-5-6 • high"), "{second}");
+            }
         }
     }
 

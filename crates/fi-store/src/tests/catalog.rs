@@ -1,0 +1,215 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! The models, their prices and what a session costs.
+
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use fi_core::{Cost, Journal as _, Model, Money, Price, ProviderId, Stop, Tokens, Try};
+use serde_json::value::RawValue;
+
+use super::{Scratch, create, text};
+use crate::{ListedModel, Store};
+
+/// A price of the model `m` from `valid_from` for a prompt above `above`, with `input`
+/// millionths of a dollar for a million tokens of it and nothing for the rest.
+fn price(valid_from: u64, above: u64, input: u64) -> Price {
+    Price {
+        model: "m",
+        valid_from,
+        above_prompt_tokens: above,
+        input,
+        output: 0,
+        cache_read: 0,
+        cache_write_5m: 0,
+        cache_write_1h: 0,
+    }
+}
+
+/// A request to `model` at `started` ms, with these tokens.
+fn request(model: &str, started: u64, tokens: Tokens) -> Try {
+    Try {
+        provider: ProviderId::new("p"),
+        subscription: false,
+        model: model.to_owned(),
+        effort: None,
+        started_at: UNIX_EPOCH + Duration::from_millis(started),
+        first_token: None,
+        duration: Duration::ZERO,
+        ended: Ok(Stop::Done),
+        answered_by: None,
+        request_id: None,
+        tokens: Some(tokens),
+        cache_miss: None,
+    }
+}
+
+const fn tokens(input: u64) -> Tokens {
+    Tokens {
+        input,
+        output: 0,
+        thinking: None,
+        cache_read: 0,
+        cache_write_5m: 0,
+        cache_write_1h: 0,
+    }
+}
+
+/// What the requests cost, in a new session of `scratch`, at the stored prices.
+fn cost(scratch: &Scratch, tries: &[Try]) -> Cost {
+    let mut session = scratch.session();
+    session.tries(tries, false).unwrap();
+    scratch.store().cost(session.id()).unwrap()
+}
+
+const fn priced(spent: u64, priced: u64, unpriced: u64) -> Cost {
+    Cost {
+        spent: Money(spent),
+        priced,
+        unpriced,
+    }
+}
+
+#[test]
+fn a_longer_prompt_has_the_price_above_its_size() {
+    let scratch = Scratch::new("cost-size");
+    let prices = [price(0, 0, 1_000_000), price(0, 100_000, 5_000_000)];
+    scratch.store().set_prices("p", &prices).unwrap();
+    // The cache is part of the prompt.
+    let cached = |cache_read, cache_write_5m, cache_write_1h| Tokens {
+        cache_read,
+        cache_write_5m,
+        cache_write_1h,
+        ..tokens(99_999)
+    };
+    for (made, spent) in [
+        (tokens(100_000), 100_000),
+        (tokens(100_001), 500_005),
+        (cached(1, 0, 0), 99_999),
+        (cached(2, 0, 0), 499_995),
+        (cached(0, 2, 0), 499_995),
+        (cached(0, 0, 2), 499_995),
+    ] {
+        let made = [request("m", 1, made)];
+        assert_eq!(cost(&scratch, &made), priced(spent, 1, 0), "{made:?}");
+    }
+}
+
+#[test]
+fn a_request_has_the_price_of_its_time_which_a_correction_changes() {
+    let scratch = Scratch::new("cost-time");
+    let store = scratch.store();
+    let prices = [price(0, 0, 1_000_000), price(2000, 0, 3_000_000)];
+    store.set_prices("p", &prices).unwrap();
+    let mut session = scratch.session();
+    let made = [
+        request("m", 1999, tokens(10)),
+        request("m", 2000, tokens(100)),
+    ];
+    session.tries(&made, false).unwrap();
+    assert_eq!(store.cost(session.id()).unwrap(), priced(310, 2, 0));
+    // The same prices again change nothing, and a corrected one does.
+    store.set_prices("p", &prices).unwrap();
+    assert_eq!(store.cost(session.id()).unwrap(), priced(310, 2, 0));
+    store.set_prices("p", &[price(0, 0, 2_000_000)]).unwrap();
+    assert_eq!(store.cost(session.id()).unwrap(), priced(320, 2, 0));
+}
+
+#[test]
+fn a_model_without_a_price_is_counted_apart() {
+    let scratch = Scratch::new("cost-unknown");
+    scratch
+        .store()
+        .set_prices("p", &[price(0, 0, 1_000_000)])
+        .unwrap();
+    let answered = Try {
+        answered_by: Some("m".to_owned()),
+        ..request("alias", 1, tokens(10))
+    };
+    // A request without tokens has nothing to price.
+    let failed = Try {
+        tokens: None,
+        ..request("m", 1, tokens(0))
+    };
+    let other = Try {
+        provider: ProviderId::new("q"),
+        ..request("m", 1, tokens(10))
+    };
+    let made = [answered, failed, request("other", 1, tokens(10)), other];
+    assert_eq!(cost(&scratch, &made), priced(10, 1, 2));
+}
+
+#[test]
+fn both_credentials_of_a_session_count_and_removing_it_removes_them() {
+    let scratch = Scratch::new("cost-removed");
+    let store = scratch.store();
+    store.set_prices("p", &[price(0, 0, 1_000_000)]).unwrap();
+    let mut session = create(scratch.store(), &[]).unwrap();
+    session.append(&text("a")).unwrap();
+    let paid = Try {
+        subscription: true,
+        ..request("m", 1, tokens(10))
+    };
+    session
+        .tries(&[request("m", 1, tokens(1)), paid], false)
+        .unwrap();
+    let id = session.id();
+    drop(session);
+    assert_eq!(store.cost(id).unwrap(), priced(11, 2, 0));
+    scratch.store().remove(id).unwrap();
+    assert_eq!(store.cost(id).unwrap(), Cost::default());
+}
+
+/// A model that came out `released` days after 1970.
+fn model(id: &str, released: u64, retires: Option<u64>) -> Model {
+    let day = |days: u64| UNIX_EPOCH + Duration::from_secs(days * 86_400);
+    Model {
+        id: id.to_owned(),
+        name: id.to_uppercase(),
+        context_window: Some(200_000),
+        max_output: Some(64_000),
+        released_at: Some(day(released)),
+        retires_at: retires.map(day),
+        details: RawValue::from_string("{}".to_owned()).unwrap(),
+    }
+}
+
+#[test]
+fn the_models_of_a_provider_are_those_it_listed_last() {
+    let scratch = Scratch::new("models");
+    let store: Store = scratch.store();
+    let before = SystemTime::now() - Duration::from_secs(1);
+    store.set_models("p", &[model("gone", 1, None)]).unwrap();
+    store.set_models("q", &[model("other", 1, None)]).unwrap();
+    store
+        .set_models("p", &[model("old", 1, Some(2)), model("m", 3, None)])
+        .unwrap();
+    // The price of the model is that of now, for a short prompt.
+    let later = 4_000_000_000_000;
+    let prices = [
+        price(0, 0, 1),
+        price(1, 0, 2),
+        price(1, 100_000, 3),
+        price(later, 0, 4),
+    ];
+    store.set_prices("p", &prices).unwrap();
+    let listed: Vec<ListedModel> = store.models("p").unwrap();
+    let said: Vec<_> = listed
+        .iter()
+        .map(|m| {
+            let retires = m.retires.as_deref();
+            (m.id.as_str(), m.name.as_str(), retires, m.price)
+        })
+        .collect();
+    assert_eq!(
+        said,
+        [
+            ("m", "M", None, Some((2, 0))),
+            ("old", "OLD", Some("1970-01-03"), None),
+        ]
+    );
+    let first = listed.first().unwrap();
+    assert_eq!(first.context_window, Some(200_000));
+    assert!(first.fetched_at >= before && first.fetched_at <= SystemTime::now());
+}

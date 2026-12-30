@@ -5,6 +5,7 @@
 //! `read`, `edit` and `write`, and which lines of which file the model has seen. Each path is
 //! absolute.
 
+mod changed;
 mod edit;
 mod note;
 #[cfg(test)]
@@ -16,6 +17,7 @@ mod status;
 mod tests;
 mod write;
 
+pub use changed::{Changed, LineCount};
 pub use edit::{Edit, EditError, edit};
 pub use note::{Looks, notes, unseen};
 pub use read::{Contents, ReadError, read};

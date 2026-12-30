@@ -4,11 +4,17 @@
 
 //! What fi keeps of a response.
 
-use anthropic::types::beta::messages::{BetaContentBlock, BetaMessage, BetaStopReason};
-use fi_core::{Call, CallId, Event, Events, Part, Stop, ToolSpec, Turn, Usage};
+use anthropic::{
+    CallError, ErrorType, StreamError,
+    types::beta::messages::{BetaContentBlock, BetaMessage, BetaStopReason},
+};
+use fi_core::{
+    CacheMiss, Call, CallId, ErrorName, Event, Events, Failure, Part, Stop, Tokens, ToolSpec, Try,
+    Turn, Usage,
+};
 use serde_json::value::to_raw_value;
 
-use crate::AnthropicError;
+use crate::{AnthropicError, CacheLifetime};
 
 /// The turn of a complete response. Reports a lost cache. A call of one of `renamed` gets back the
 /// name of the tool, whatever its case in the response.
@@ -69,6 +75,73 @@ pub(crate) fn stop(reason: Option<&str>) -> Result<Stop, AnthropicError> {
         Some(other) => Err(AnthropicError::StopReason(other.to_owned())),
         None => Err(AnthropicError::NoStopReason),
     }
+}
+
+/// Puts in `record` what `message` says about its request. `lifetime` is the one asked for, which
+/// is that of the cache written when the response does not tell the two apart.
+pub(crate) fn announced(record: &mut Try, message: &BetaMessage, lifetime: CacheLifetime) {
+    let usage = &message.usage;
+    let written = count(usage.cache_creation_input_tokens);
+    let (short, long) = match (usage.cache_creation.as_ref(), lifetime) {
+        (Some(split), _) => (
+            count(Some(split.ephemeral_5m_input_tokens)),
+            count(Some(split.ephemeral_1h_input_tokens)),
+        ),
+        (None, CacheLifetime::FiveMinutes) => (written, 0),
+        (None, CacheLifetime::OneHour) => (0, written),
+    };
+    record.answered_by = Some(message.model.as_str().to_owned());
+    record.tokens = Some(Tokens {
+        input: count(Some(usage.input_tokens)),
+        output: count(Some(usage.output_tokens)),
+        thinking: usage
+            .output_tokens_details
+            .as_ref()
+            .map(|details| count(Some(details.thinking_tokens))),
+        cache_read: count(usage.cache_read_input_tokens),
+        cache_write_5m: short,
+        cache_write_1h: long,
+    });
+    record.cache_miss = message
+        .diagnostics
+        .as_ref()
+        .and_then(|diagnostics| diagnostics.cache_miss_reason.as_ref())
+        .map(|reason| CacheMiss {
+            reason: reason.kind().to_owned(),
+            tokens: reason
+                .cache_missed_input_tokens()
+                .map(|tokens| count(Some(tokens))),
+        });
+}
+
+/// Why `error` left a request without a response. Nothing of its text is kept.
+pub(crate) fn failure(error: &AnthropicError) -> Failure {
+    if let AnthropicError::Request(ref cause) = *error {
+        match *cause {
+            CallError::Api(ref api) => {
+                named(api.error_type()).unwrap_or_else(|| Failure::Status(api.status().as_u16()))
+            }
+            CallError::Timeout(_) => Failure::Timeout,
+            CallError::Request(_)
+            | CallError::Connection(_)
+            | CallError::Decode(_)
+            | CallError::Other(_)
+            | _ => cause.status().map_or(Failure::Connection, |status| {
+                Failure::Status(status.as_u16())
+            }),
+        }
+    } else if let AnthropicError::Stream(StreamError::Event(ref event)) = *error {
+        named(event.error_type()).unwrap_or(Failure::Broken)
+    } else if let AnthropicError::Stream(StreamError::Timeout(_)) = *error {
+        Failure::Timeout
+    } else {
+        Failure::Broken
+    }
+}
+
+/// The type the API names, when it is a word.
+fn named(kind: Option<&ErrorType>) -> Option<Failure> {
+    ErrorName::parse(kind?.as_str()).map(Failure::Named)
 }
 
 /// A missing or negative count is none.

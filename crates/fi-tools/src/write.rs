@@ -11,6 +11,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use crate::changed::{Changed, counted};
+
 /// The number of links followed to a file, as the system does.
 const MOST_LINKS: u8 = 40;
 
@@ -41,17 +43,30 @@ pub enum WriteError {
 }
 
 /// Gives the file at `path` the content `content`, and creates its directories. Says how many
-/// lines it wrote.
+/// lines it wrote, and counts those that differ from what it replaced.
 ///
 /// # Errors
 ///
 /// When the file cannot be replaced. It is then as it was.
-pub fn write(path: &Path, content: &str) -> Result<String, WriteError> {
+pub fn write(path: &Path, content: &str) -> Result<Changed, WriteError> {
+    let before = before(path);
     replace(path, content.as_bytes())?;
-    Ok(format!(
-        "wrote {} lines",
-        content.split_inclusive('\n').count()
-    ))
+    Ok(Changed {
+        said: format!("wrote {} lines", content.split_inclusive('\n').count()),
+        lines: before.map(|before| counted(&before, content.as_bytes())),
+    })
+}
+
+/// What the file at `path` holds, nothing of it when there is none. `None` when it cannot be
+/// read.
+fn before(path: &Path) -> Option<Vec<u8>> {
+    match fs::metadata(path) {
+        // Looked at before it is opened: opening a FIFO waits for someone to write to it.
+        Ok(metadata) if metadata.is_file() => fs::read(path).ok(),
+        Ok(_) => None,
+        // There is none, or the write fails too.
+        Err(_) => Some(Vec::new()),
+    }
 }
 
 /// Writes `content` beside the file and renames it over, so that the file is never half written.

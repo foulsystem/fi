@@ -46,6 +46,7 @@ impl Window {
             model: "opus-5-6".to_owned(),
             effort: Effort::High,
             limit: 200_000,
+            ..Footer::default()
         }));
         window.draw();
         window
@@ -183,6 +184,7 @@ fn ran(output: &str, failed: bool) -> Event {
     Event::Ran(ToolOutput {
         content: vec![Content::Text(output.to_owned())],
         failed,
+        effect: fi_core::Effect::Ran,
     })
 }
 

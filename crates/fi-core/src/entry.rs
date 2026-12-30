@@ -113,6 +113,20 @@ pub struct ProviderId(String);
 #[serde(transparent)]
 pub struct CallId(String);
 
+impl Effort {
+    /// The word for it, as it is stored.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Xhigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
+}
+
 impl ProviderId {
     /// Wraps an id.
     #[must_use]
@@ -183,7 +197,7 @@ impl Usage {
 
 #[cfg(test)]
 mod tests {
-    use super::Entry;
+    use super::{Effort, Entry, ProviderId};
 
     #[test]
     fn native_json_survives_storage_byte_for_byte() {
@@ -193,5 +207,20 @@ mod tests {
         );
         let entry: Entry = serde_json::from_str(&body).unwrap();
         assert_eq!(serde_json::to_string(&entry).unwrap(), body);
+    }
+
+    #[test]
+    fn an_effort_and_a_provider_are_stored_as_their_words() {
+        for effort in [
+            Effort::Low,
+            Effort::Medium,
+            Effort::High,
+            Effort::Xhigh,
+            Effort::Max,
+        ] {
+            let stored = serde_json::to_string(&effort).unwrap();
+            assert_eq!(stored, format!("\"{}\"", effort.name()));
+        }
+        assert_eq!(ProviderId::new("p").as_str(), "p");
     }
 }
