@@ -3,8 +3,8 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! What the git repository of a session says: its project and what is checked out. It is read with
-//! libgit2, which starts no program and writes nothing here. One answer may take [`PATIENCE`]:
-//! after one that takes longer, the repository is not read again.
+//! libgit2, which starts no program and changes nothing in the repository. One answer may take
+//! [`PATIENCE`]: after one that takes longer, the repository is not read again.
 
 use std::{
     cmp::Reverse,
@@ -28,6 +28,10 @@ use git2::{
 };
 use tokio::{sync::oneshot, time};
 use tracing::{debug, warn};
+
+mod snapshot;
+
+pub use snapshot::{Changed, Hunk, Kind, Line, Review, ReviewError, Sign};
 
 #[cfg(test)]
 pub(crate) mod tests;

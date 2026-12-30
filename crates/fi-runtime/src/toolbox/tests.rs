@@ -31,6 +31,7 @@ use super::{Toolbox, overflows};
 use crate::{Extended, Limits, NewSession, Queue, User, Workspace};
 
 mod commits;
+mod review;
 mod shown;
 mod user;
 

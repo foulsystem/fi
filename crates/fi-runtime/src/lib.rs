@@ -32,7 +32,7 @@ use tracing::{Instrument as _, field, info_span};
 pub use compact::{Limits, compact, requested};
 pub use extended::Extended;
 pub use fi_nu::NuError;
-pub use git::{Workspace, remote_of};
+pub use git::{Changed, Hunk, Kind, Line, Review, ReviewError, Sign, Workspace, remote_of};
 pub use messages::{Message, Queue, User, UserCommand, When};
 pub use skills::SkillError;
 pub use system::{LeftOut, SystemError};
@@ -230,6 +230,10 @@ pub async fn prompt<P: Provider>(
     let answer = async {
         // Before the message and what is stored ahead of it.
         tools.tools.look().await;
+        // The base of a review: the files as they are when a message starts the work of fi.
+        if message.is_some() {
+            tools.tools.keep().await;
+        }
         // Before the message, which is then no part of the view.
         compact::when_passed(session, tools.tools, limits, user.events)
             .map_err(LoopError::Journal)?;

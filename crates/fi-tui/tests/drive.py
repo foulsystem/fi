@@ -165,7 +165,7 @@ def a_command_of_the_user_and_the_menus():
     key("C-c")
     typed("/")
     shows("compact the conversation now")
-    for _ in range(5):
+    for _ in range(6):
         key("Down")
     key("Enter")
     ended(0)
@@ -188,6 +188,27 @@ def the_tree_goes_to_a_message_and_another_is_sent():
     ended(0)
 
 
+def the_review_is_commented_and_sent():
+    start()
+    send("/review")
+    shows("1 file +1 -1")
+    # Down, to the added line.
+    key("Down")
+    key("Down")
+    key("Enter")
+    shows("enter keep")
+    send("name it")
+    shows("│ name it")
+    key("Escape")
+    shows("Review of the changes:")
+    shows("scripted.txt:1 > the new line name it")
+    assert "esc close" not in screen(), "the review is still open"
+    key("Enter")
+    shows("got the review")
+    key("C-d")
+    ended(0)
+
+
 for scenario in (
     typing_and_resizing_while_text_arrives_then_ctrl_d,
     a_panic,
@@ -195,6 +216,7 @@ for scenario in (
     the_editor_has_the_terminal_to_itself,
     a_command_of_the_user_and_the_menus,
     the_tree_goes_to_a_message_and_another_is_sent,
+    the_review_is_commented_and_sent,
 ):
     scenario()
     print("ok:", scenario.__name__.replace("_", " "))

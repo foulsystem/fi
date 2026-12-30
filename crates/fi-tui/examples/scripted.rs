@@ -7,7 +7,8 @@
 //! thread that catches it, `panic` ends the program by one, `short` answers at once, `stay` works
 //! without a word, `call` makes a call that never ends, `burst` says much in a short time, and
 //! after `hold` the program does not end the UI when the user quits. A command of the user ends at
-//! once, there is one file for `@`, and the tree has two messages. `SIGTERM` ends the UI, as in fi.
+//! once, there is one file for `@`, the tree has two messages and the review one file, whose
+//! comments get a short answer. `SIGTERM` ends the UI, as in fi.
 #![expect(
     clippy::unwrap_used,
     clippy::panic,
@@ -20,7 +21,7 @@ use std::{
 };
 
 use fi_core::{Call, CallId, Content, Entry, Event};
-use fi_tui::{Command, Footer, TreeEntry, Update};
+use fi_tui::{Command, Footer, ReviewFile, ReviewKind, ReviewLine, ReviewSign, TreeEntry, Update};
 use serde_json::value::RawValue;
 use tokio::{
     signal::unix::{SignalKind, signal},
@@ -57,6 +58,24 @@ fn tree() -> Update {
         ],
         head: Some(2),
     }
+}
+
+/// One file, of which one line changed.
+fn review() -> Update {
+    let line = |sign, text: &str| ReviewLine {
+        sign,
+        number: 1,
+        text: text.to_owned(),
+    };
+    Update::Review(vec![ReviewFile {
+        path: "scripted.txt".to_owned(),
+        from: None,
+        kind: ReviewKind::Modified,
+        hunks: Some(vec![vec![
+            line(ReviewSign::Removed, "the old line"),
+            line(ReviewSign::Added, "the new line"),
+        ]]),
+    }])
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -109,6 +128,10 @@ async fn main() {
                         held = true;
                         say(Update::Notice("held".to_owned()));
                     }
+                    _ if text.starts_with("Review of the changes:") => {
+                        say(Update::Event(Event::Sent(text)));
+                        say(Update::Event(Event::Text("got the review".to_owned())));
+                    }
                     _ => {
                         pieces = answer();
                         say(Update::Working(true));
@@ -123,6 +146,7 @@ async fn main() {
                 }),
                 Some(Command::Files) => say(Update::Files(vec!["scripted.txt".to_owned()])),
                 Some(Command::Tree) => say(tree()),
+                Some(Command::Review) => say(review()),
                 Some(Command::Branch(to)) => say(Update::Notice(format!("went to {to:?}"))),
                 Some(_) => {}
             },

@@ -10,7 +10,7 @@ use std::{fs, path::Path, process::Command, thread, time::Duration};
 use serde_json::{Value, json};
 
 use super::{
-    Sandbox, done, finish, grows, import, model, nu,
+    Sandbox, done, finish, grows, import, last_message, model, nu,
     pty::{Terminal, wait_for},
     read_a, response, result, texts, thirty_lines,
 };
@@ -167,6 +167,117 @@ fn without_a_terminal_fi_alone_is_an_error() {
     assert_eq!(terminal.child.wait().unwrap().code(), Some(2_i32));
     wait_for(|| terminal.said().contains("a prompt is required"));
     assert!(!sandbox.root.join("data").exists());
+    sandbox.remove();
+}
+
+/// A repository in `dir`, without a commit, as far as libgit2 needs one.
+fn repository(dir: &Path) {
+    let git = dir.join(".git");
+    fs::create_dir_all(git.join("objects")).unwrap();
+    fs::create_dir(git.join("refs")).unwrap();
+    fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+}
+
+#[test]
+fn a_review_starts_at_the_last_prompt_and_its_comments_are_sent() {
+    let sandbox = Sandbox::new("ui-review");
+    repository(&sandbox.work);
+    fs::write(sandbox.work.join("a"), "one\n").unwrap();
+    let mut terminal = Terminal::start(sandbox.fi(&[]));
+    terminal.type_in("/review\r");
+    terminal.shows("no snapshot was taken");
+
+    terminal.type_in("write it\r");
+    sandbox.api.request();
+    // It runs until the test lets it end, and ends by itself if the test fails.
+    sandbox.api.reply(nu(
+        "a",
+        "'two\n' | save -f a; ^sh -c 'i=0; while [ ! -e ../release ] && [ $i -lt 1200 ]; do sleep \
+         0.05; i=$((i+1)); done'",
+    ));
+    wait_for(|| fs::read_to_string(sandbox.work.join("a")).is_ok_and(|a| a == "two\n"));
+    terminal.type_in("more\r");
+    terminal.shows("Steering: more");
+    // While fi works: the files as they are now.
+    terminal.type_in("/review\r");
+    terminal.shows("1 + two");
+    // It closes the review, and fi goes on.
+    terminal.type_in("\u{1b}");
+    terminal.shows("Steering: more");
+    fs::write(sandbox.root.join("release"), "").unwrap();
+    let request = sandbox.api.request();
+    assert!(request.contains("more"), "{request}");
+    // After the message that was sent meanwhile, which does not move the base.
+    sandbox.api.reply(nu("b", "'new\n' | save b"));
+    sandbox.api.request();
+    sandbox.api.reply(done());
+    settle(&terminal);
+
+    terminal.type_in("/review\r");
+    terminal.shows("2 files  +2 -1");
+    // Down, to the removed line.
+    terminal.type_in("\u{1b}[B\r");
+    terminal.shows("enter keep");
+    terminal.type_in("keep one\r");
+    terminal.shows("│ keep one");
+    terminal.type_in("\u{1b}");
+    terminal.shows("Review of the changes:");
+    terminal.type_in("\r");
+    let request = sandbox.api.request();
+    let said = last_message(&request).concat();
+    assert_eq!(
+        said,
+        "Review of the changes:\n\na:1 (removed)\n> one\n\nkeep one"
+    );
+    sandbox.api.reply(done());
+    settle(&terminal);
+
+    // Nothing changed since that prompt.
+    terminal.type_in("/review\r");
+    terminal.shows("nothing changed since the last prompt");
+    terminal.type_in("\u{4}");
+    assert_eq!(terminal.end().0, Some(0_i32));
+    sandbox.remove();
+}
+
+#[test]
+fn a_prompt_of_the_command_line_has_a_base_too() {
+    let sandbox = Sandbox::new("ui-review-cli");
+    repository(&sandbox.work);
+    fs::write(sandbox.work.join("a"), "one\n").unwrap();
+    for (args, command) in [
+        (&["first"][..], "'new\n' | save b"),
+        (&["-c", "second"][..], "'two\n' | save -f a"),
+    ] {
+        let replies = [nu("a", command), done()];
+        let (code, said, _) = sandbox.answered(&mut sandbox.fi(args), &replies);
+        assert_eq!(code, Some(0_i32), "{said}");
+    }
+    let mut terminal = Terminal::start(sandbox.fi(&["-c"]));
+    terminal.shows("second");
+    terminal.type_in("/review\r");
+    // Not `b`, of the prompt before.
+    terminal.shows("1 file  +1 -1");
+    terminal.shows("1 + two");
+    terminal.type_in("\u{1b}");
+    settle(&terminal);
+    terminal.type_in("\u{4}");
+    assert_eq!(terminal.end().0, Some(0_i32));
+    sandbox.remove();
+}
+
+#[test]
+fn without_a_repository_there_is_no_review() {
+    let sandbox = Sandbox::new("ui-review-none");
+    let mut terminal = Terminal::start(sandbox.fi(&[]));
+    terminal.type_in("go\r");
+    sandbox.api.request();
+    sandbox.api.reply(done());
+    settle(&terminal);
+    terminal.type_in("/review\r");
+    terminal.shows("not in a git repository");
+    terminal.type_in("\u{4}");
+    assert_eq!(terminal.end().0, Some(0_i32));
     sandbox.remove();
 }
 

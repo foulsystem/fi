@@ -5,6 +5,7 @@
 //! `fi` without a prompt, in a terminal: what the UI asks for is done on one provider, and on one
 //! toolbox and session until `/new` or `/resume`.
 
+mod review;
 mod shell;
 
 use std::{
@@ -85,6 +86,8 @@ struct Link {
     catalog: Anthropic,
     /// The question for the models, while it is not answered.
     listing: JoinSet<Listed>,
+    /// The question for what changed in the files, while it is not answered.
+    reviewing: JoinSet<review::Found>,
 }
 
 impl Link {
@@ -254,6 +257,14 @@ impl Link {
         });
     }
 
+    /// Asks `toolbox` what changed in the files, unless that is asked already. The answer is
+    /// waited for as those of the commands are.
+    fn review(&mut self, toolbox: &Toolbox) {
+        if self.reviewing.is_empty() {
+            self.reviewing.spawn(toolbox.review());
+        }
+    }
+
     /// Shows how a command of the user ended.
     fn ran(&mut self, ran: Update) {
         self.say(ran);
@@ -377,6 +388,7 @@ pub(crate) async fn run(start: Interactive) -> Result<ExitCode, FiError> {
             stored: SystemTime::now(),
             catalog: start.provider.clone(),
             listing: JoinSet::new(),
+            reviewing: JoinSet::new(),
         },
         place: start.place,
         provider: start.provider,
@@ -438,6 +450,10 @@ impl App {
                     self.link.listed(listed);
                     continue;
                 }
+                Some(found) = self.link.reviewing.join_next() => {
+                    self.link.say(review::update(found));
+                    continue;
+                }
                 command = self.commands.recv() => command,
             };
             match command {
@@ -459,6 +475,7 @@ impl App {
                 Some(Command::Models) => self.link.list_models(),
                 Some(Command::Model(model)) => self.link.model(model),
                 Some(Command::Tree) => self.link.answer(tree(&self.session)),
+                Some(Command::Review) => self.link.review(&self.toolbox),
                 Some(Command::Branch(to)) => {
                     if let Err(error) = self.branch(to) {
                         self.link.say(Update::Error(described(&error)));
@@ -543,8 +560,9 @@ impl App {
                     }
                     ran = shell.ended() => link.ran(ran),
                     Some(listed) = link.listing.join_next() => link.listed(listed),
+                    Some(found) = link.reviewing.join_next() => link.say(review::update(found)),
                     command = commands.recv(), if flow == Flow::Continue => {
-                        flow = asked_while_working(command, link, shell, queue, &cancel);
+                        flow = asked_while_working(command, link, toolbox, shell, queue, &cancel);
                     }
                     ended = &mut answer => break ended,
                 }
@@ -627,6 +645,8 @@ impl App {
         }
         self.shell.close().await;
         self.link.waiting(&self.queue, &self.shell);
+        // A review of the session that is left is not shown in the next one.
+        self.link.reviewing = JoinSet::new();
         self.link.footer.model = kept.model;
         self.link.footer.effort = kept.effort;
         self.link.footer.directory = in_home(&self.place.cwd);
@@ -790,6 +810,7 @@ fn load_trust(place: &Place, said: &mut Vec<String>) -> Result<Trust, FiError> {
 fn asked_while_working(
     command: Option<Command>,
     link: &mut Link,
+    toolbox: &Toolbox,
     shell: &mut Shell,
     queue: &Queue,
     cancel: &watch::Sender<bool>,
@@ -813,6 +834,7 @@ fn asked_while_working(
         Some(Command::Effort(effort)) => link.effort(effort),
         Some(Command::Models) => link.list_models(),
         Some(Command::Model(model)) => link.model(model),
+        Some(Command::Review) => link.review(toolbox),
         Some(
             Command::Compact
             | Command::New
