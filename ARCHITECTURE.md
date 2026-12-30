@@ -17,7 +17,7 @@ One binary, no required runtime dependency, built from a workspace of small crat
 | `fi-tools` | `read`, `edit`, `write`, and which lines of a file the model has seen | nothing | `similar`, `tempfile`, `base64` |
 | `fi-extension` | the [hooks](#extensions) of an extension, and fi's own extensions, one module each; the first is `rtk` | `fi-core` | `tokio` (`process`) |
 | `fi-compaction` | the compacted view, one module per algorithm | nothing | none |
-| `fi-runtime` | a working session: system prompt, built-in tools, `recall`, when to compact | all above except `fi-anthropic` | `globset`, `ignore`, `serde-saphyr` |
+| `fi-runtime` | a working session: system prompt, built-in tools, `recall`, when to compact | all above except `fi-anthropic` | `git2`, `globset`, `ignore`, `serde-saphyr` |
 | `fi-pi` | pi's session files, read as fi's entries and requests | `fi-core` | `serde`, `serde_json` |
 | `fi-tui` | the [terminal UI](#terminal-ui): drawing, keys, scrolling, selection | `fi-core` | `ratatui`, `ratatui-textarea`, `pulldown-cmark` |
 | `fi` | the binary: arguments, paths, choice of provider, printing | `fi-core`, `fi-store`, `fi-extension`, `fi-runtime`, `fi-anthropic`, `fi-pi`, `fi-tui` | `clap`, `toml`, `tempfile` |
@@ -549,7 +549,7 @@ where r.input is not null or r.reported_cost is not null;
 
 What this cannot tell, such as a directory without a remote that moved, is joined by hand with `fi project merge`. A directory reused for another repository is wrongly taken for a renamed remote.
 
-**Commits.** Each entry says which commit was checked out when it was stored. The subject is kept because a rebase makes commits disappear. fi asks git before a message of the user and after each call of `nu`, `edit` or `write`, with `--no-optional-locks` and without `core.fsmonitor`, which could start a program. After one answer that takes more than 2 s, fi stops asking for that session.
+**Commits.** Each entry says which commit was checked out when it was stored. The subject is kept because a rebase makes commits disappear. fi reads the repository before a message of the user and after each call of `nu`, `edit` or `write`, with `git2`: no program is started and nothing is written. After one answer that takes more than 2 s, fi stops asking for that session. A repository that libgit2 cannot read, such as one in the reftable or SHA-256 format, counts as none.
 
 **Tokens of a message.** A provider counts requests, not messages. But the prompt of a request, less the prompt and the output of the one before, is the size of what was added. fi stores it when one entry was added and both requests went to the same model, with no compaction between them. The estimate is one token for 2.24 bytes, see [the measurements](docs/THINKING.md#database).
 

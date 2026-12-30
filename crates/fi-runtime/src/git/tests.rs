@@ -6,7 +6,7 @@ use std::{
     env, fs,
     path::{Path, PathBuf},
     process,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use fi_store::{Commit, Places};
@@ -227,11 +227,57 @@ async fn without_a_repository_or_a_commit_there_is_less_to_say() {
     let new = scratch.workspace("new");
     assert_eq!(new.places().await, scratch.local("new"));
     assert_eq!(new.commit().await, None);
+}
 
-    // No git at all.
-    let path = [("PATH".to_owned(), "/nonexistent".to_owned())];
-    let without = Workspace::new(&scratch.0.join("new"), path);
-    assert_eq!(without.places().await, Places::default());
+#[tokio::test]
+async fn only_a_file_of_a_sparse_checkout_can_be_missing() {
+    let scratch = Repositories::new("sparse");
+    scratch.repository("app", &["in/a", "out/b"]);
+    scratch.git("app", &["sparse-checkout", "set", "--cone", "in"]);
+    assert!(!scratch.0.join("app/out").exists());
+    let app = scratch.workspace("app");
+    assert!(!app.commit().await.unwrap().dirty);
+    fs::remove_file(scratch.0.join("app/in/a")).unwrap();
+    assert!(app.commit().await.unwrap().dirty);
+}
+
+#[tokio::test]
+async fn a_submodule_at_another_commit_is_a_change() {
+    let scratch = Repositories::new("moved");
+    scratch.repository("library", &["a"]);
+    scratch.repository("app", &["b"]);
+    let allowed = ["-c", "protocol.file.allow=always", "submodule"];
+    scratch.git(
+        "app",
+        &[&allowed[..], &["add", "--quiet", "../library", "library"]].concat(),
+    );
+    scratch.git("app", &["commit", "--quiet", "-m", "second commit"]);
+    let app = scratch.workspace("app");
+    assert!(!app.commit().await.unwrap().dirty);
+    let empty = ["commit", "--quiet", "--allow-empty", "-m", "moved"];
+    scratch.git("app/library", &empty);
+    assert!(app.commit().await.unwrap().dirty);
+    // Staged, too.
+    scratch.git("app", &["add", "library"]);
+    assert!(app.commit().await.unwrap().dirty);
+
+    // One that was never fetched is as it should be.
+    scratch.git("app", &["commit", "--quiet", "-m", "third commit"]);
+    scratch.git("", &["clone", "--quiet", "app", "clone"]);
+    assert!(!scratch.workspace("clone").commit().await.unwrap().dirty);
+}
+
+#[tokio::test]
+async fn the_subject_is_the_first_paragraph_on_one_line() {
+    let scratch = Repositories::new("subject");
+    scratch.repository("app", &[]);
+    let message = "two lines\nof subject\n\nbody";
+    scratch.git(
+        "app",
+        &["commit", "--quiet", "--allow-empty", "-m", message],
+    );
+    let commit = scratch.workspace("app").commit().await.unwrap();
+    assert_eq!(commit.subject, "two lines of subject");
 }
 
 #[tokio::test]
@@ -333,17 +379,28 @@ fn the_main_directory_is_the_one_that_holds_dot_git() {
         ("/a/.git/modules/b", "/a/.git/modules/b"),
         ("/a/.bare", "/a/.bare"),
     ] {
-        assert_eq!(main_directory(common).as_deref(), Some(main), "{common}");
+        let found = main_directory(Path::new(common));
+        assert_eq!(found.as_deref(), Some(main), "{common}");
     }
-    // What a git that does not know `--path-format` prints.
-    assert_eq!(main_directory("--path-format=absolute\n.git"), None);
 }
 
 #[test]
 fn a_project_has_the_three_languages_of_most_files() {
-    let files = b"a.sh\0b.bash\0c.rs\0d.ts\0e.tsx\0f.c\0g.h\0.rs\0Makefile\0h.txt\0\xff.c\0";
+    let files: [&[u8]; 11] = [
+        b"a.sh",
+        b"b.bash",
+        b"c.rs",
+        b"d.ts",
+        b"e.tsx",
+        b"f.c",
+        b"g.h",
+        b".rs",
+        b"Makefile",
+        b"h.txt",
+        b"\xff.c",
+    ];
     assert_eq!(languages(files), ["c", "shell", "typescript"]);
-    assert_eq!(languages(b"z.zig\0a.cs\0"), ["csharp", "zig"]);
+    assert_eq!(languages(["z.zig", "a.cs"]), ["csharp", "zig"]);
     let all = [
         "c", "h", "cc", "cpp", "cxx", "hh", "hpp", "cs", "go", "java", "cjs", "js", "jsx", "mjs",
         "kt", "kts", "lua", "nu", "php", "py", "rb", "rs", "bash", "sh", "swift", "ts", "tsx",
@@ -351,7 +408,7 @@ fn a_project_has_the_three_languages_of_most_files() {
     ];
     let names: Vec<&str> = all
         .iter()
-        .flat_map(|extension| languages(format!("a.{extension}\0").as_bytes()))
+        .flat_map(|extension| languages([format!("a.{extension}")]))
         .collect();
     assert_eq!(
         names,
@@ -389,38 +446,32 @@ fn a_project_has_the_three_languages_of_most_files() {
 }
 
 #[tokio::test]
-async fn a_git_that_hangs_is_asked_once() {
+async fn a_repository_that_hangs_is_read_once() {
     let scratch = Repositories::new("hangs");
-    let workspace = hanging(&scratch.0);
+    scratch.repository("app", &["a.rs"]);
+    let workspace = scratch.workspace("app");
     let shared = workspace.clone();
+    let config = hang(&scratch.0.join("app"));
     let started = Instant::now();
     assert_eq!(workspace.places().await, Places::default());
     assert!(started.elapsed() >= super::PATIENCE);
+
+    // It can be read again, but is not.
+    fs::remove_file(scratch.0.join("app/.git/config")).unwrap();
+    fs::write(scratch.0.join("app/.git/config"), config).unwrap();
     assert_eq!(shared.languages().await, [""; 0]);
     assert_eq!(shared.commit().await, None);
-    assert!(started.elapsed() < Duration::from_secs(20));
-    assert_eq!(asked(&scratch.0), 1);
+    assert_eq!(scratch.workspace("app").languages().await, ["rust"]);
 }
 
-/// A workspace in `directory` whose git answers only after half a minute.
-pub(crate) fn hanging(directory: &Path) -> Workspace {
-    let git = directory.join("git");
-    let script = "#!/bin/sh\necho asked >> asked\nexec /bin/sleep 30\n";
-    fs::write(directory.join("git.new"), script).unwrap();
-    // Written by another program, so that no test that starts one holds it open for writing.
-    let installed = process::Command::new("install")
-        .args(["-m", "755"])
-        .arg(directory.join("git.new"))
-        .arg(&git)
-        .status()
-        .unwrap();
-    assert!(installed.success());
-    let path = directory.to_str().unwrap().to_owned();
-    Workspace::new(directory, [("PATH".to_owned(), path)])
-}
-
-/// How often the git of [`hanging`] was started.
-pub(crate) fn asked(directory: &Path) -> usize {
-    let asked = fs::read_to_string(directory.join("asked")).unwrap();
-    asked.lines().count()
+/// Makes the repository at `directory` one that takes for ever to open, and returns the
+/// configuration it had.
+pub(crate) fn hang(directory: &Path) -> Vec<u8> {
+    let config = directory.join(".git/config");
+    let had = fs::read(&config).unwrap();
+    fs::remove_file(&config).unwrap();
+    // Opening a pipe waits for a program that writes to it.
+    let made = process::Command::new("mkfifo").arg(&config).status();
+    assert!(made.unwrap().success());
+    had
 }

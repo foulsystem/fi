@@ -4,7 +4,7 @@
 
 //! When git is asked what is checked out, which the entries say.
 
-use std::{fs, path::Path, sync::Arc, time::Duration};
+use std::{path::Path, sync::Arc, time::Duration};
 
 use fi_core::{Effort, Journal as _, Outcome, Part, Stop, Tools as _};
 use fi_extension::Extensions;
@@ -15,7 +15,7 @@ use tokio::sync::{mpsc, watch};
 use super::{Script, call, turn};
 use crate::{
     Extended, Limits, NewSession, Queue, User, Workspace,
-    git::tests::{Repositories, asked, hanging},
+    git::tests::{Repositories, hang},
     toolbox::Toolbox,
 };
 
@@ -111,12 +111,11 @@ async fn a_session_knows_its_languages_and_its_commit_from_the_first_message() {
 }
 
 #[tokio::test]
-async fn with_a_git_that_hangs_the_prompt_is_answered() {
+async fn with_a_repository_that_hangs_the_prompt_is_answered() {
     let scratch = Repositories::new("hung");
-    fs::create_dir(scratch.0.join("app")).unwrap();
-    let workspace = hanging(&scratch.0.join("app"));
-    let session = answer(&scratch.0, &workspace).await;
+    scratch.repository("app", &[]);
+    hang(&scratch.0.join("app"));
+    let session = answer(&scratch.0, &scratch.workspace("app")).await;
     assert_eq!(session.checkout().current(), None);
     assert_eq!(session.context().unwrap().len(), 3);
-    assert_eq!(asked(&scratch.0.join("app")), 1);
 }
