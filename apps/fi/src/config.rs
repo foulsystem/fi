@@ -279,6 +279,7 @@ mod tests {
             ("[compaction]\nmethod = \"vcc\"", "method"),
             ("max_turns = -1", "max_turns = -1"),
             (r#"trust = ["/a"]"#, "trust"),
+            ("[anthropic]\ncredential = \"keey\"", "keey"),
         ] {
             let error = read::<Config>("wrong", Some(text)).unwrap_err();
             let outer = error.to_string();
