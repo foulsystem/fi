@@ -17,6 +17,20 @@ fn logged_in(name: &str) -> Scratch {
     scratch
 }
 
+/// Puts the placeholder back where the checksum of the request is, and returns the checksum: it
+/// differs from one request to the next, and the server leaves that block out of the cache.
+fn unsealed(body: &mut Value) -> String {
+    let mut text = body["system"][0]["text"].as_str().unwrap().to_owned();
+    // A request with a key has none.
+    let Some(at) = text.find("cch=").map(|at| at + "cch=".len()) else {
+        return String::new();
+    };
+    let digits = text.get(at..at + 5).unwrap().to_owned();
+    text.replace_range(at..at + 5, "00000");
+    body["system"][0]["text"] = json!(text);
+    digits
+}
+
 /// A provider with the login of `scratch`. It waits as the real one does: a mock client would not
 /// wait for the lock of the login.
 fn with_login(mock: &MockHttpClient, scratch: &Scratch) -> Anthropic {
@@ -83,13 +97,15 @@ async fn a_login_request_is_that_of_claude_code() {
 
     let sent = mock.last_request();
     let agent = user_agent();
-    let headers: [(&str, Option<&str>); 8] = [
+    let headers: [(&str, Option<&str>); 10] = [
         ("authorization", Some("Bearer access-1")),
         ("x-api-key", None),
         ("accept", Some("application/json")),
         ("anthropic-dangerous-direct-browser-access", Some("true")),
         ("user-agent", Some(agent.as_str())),
         ("x-app", Some("cli")),
+        ("x-claude-code-request-class", Some("main")),
+        ("x-claude-1p-request-class", Some("main")),
         (
             "x-claude-code-session-id",
             Some("6f1c2b3a-0d4e-4f5a-8b6c-7d8e9fa0b1c2"),
@@ -102,7 +118,9 @@ async fn a_login_request_is_that_of_claude_code() {
     for (name, value) in headers {
         assert_eq!(sent.header(name), value, "{name}");
     }
-    let body = sent.json();
+    let mut body = sent.json();
+    let digits = unsealed(&mut body);
+    assert_ne!(digits, "00000");
     let cached = json!({"type": "ephemeral", "ttl": "1h"});
     assert_eq!(
         body["system"],
@@ -190,6 +208,8 @@ async fn messages_between_turns_keep_each_request_a_prefix_of_the_next() {
             assert_eq!(new.as_array().unwrap()[..old.len()], old[..]);
             before["diagnostics"].take();
             after["diagnostics"].take();
+            unsealed(&mut before);
+            unsealed(&mut after);
             assert_eq!(before.to_string(), after.to_string());
         }
         let sent = requests[2]["messages"].to_string();
@@ -228,9 +248,9 @@ async fn a_key_request_has_nothing_of_it() {
 fn the_fingerprint_is_that_of_claude_code() {
     // The only values that are pinned: they change with the version.
     for (text, fingerprint) in [
-        ("go", ".aaf;"),
+        ("go", ".79a;"),
         // Index 4 is the first half of a surrogate pair.
-        ("hey 😀 you there, friend!!", ".1d1;"),
+        ("hey 😀 you there, friend!!", ".7f8;"),
     ] {
         let line = billing(text);
         assert!(line.contains(fingerprint), "{line}");
@@ -387,8 +407,18 @@ async fn every_login_request_starts_with_the_one_before() {
         assert_eq!(new.as_array().unwrap()[..old.len()], old[..]);
         before["diagnostics"].take();
         after["diagnostics"].take();
+        unsealed(&mut before);
+        unsealed(&mut after);
         assert_eq!(before.to_string(), after.to_string());
-        assert_eq!(pair[0].headers, pair[1].headers);
+        // Each attempt has its own identifier.
+        let [mut first, mut second] = [pair[0].headers.clone(), pair[1].headers.clone()];
+        assert_ne!(first.remove("x-client-request-id"), None);
+        assert_ne!(
+            pair[0].headers["x-client-request-id"],
+            pair[1].headers["x-client-request-id"]
+        );
+        second.remove("x-client-request-id");
+        assert_eq!(first, second);
     }
 }
 

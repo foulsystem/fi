@@ -632,7 +632,7 @@ The measurements: [Prompt cache](docs/THINKING.md#prompt-cache).
 
 `fi-anthropic` receives the directory of `auth.json` and a callback that shows the URL and asks for the code. It never prints.
 
-**The subscription path copies pi.** The references are `packages/ai/src/auth/oauth/anthropic.ts` and `packages/ai/src/api/anthropic-messages.ts`, read at `aa64e75f30`. When pi changes them, fi follows. Do not add to it or leave parts out.
+**The subscription path copies pi.** The references are `packages/ai/src/auth/oauth/anthropic.ts` and `packages/ai/src/api/anthropic-messages.ts`, read at `aa64e75f30`. When pi changes them, fi follows. Do not add to it or leave parts out, with one exception: from the audit `claude-telemetry-audit` (`telemetry/deltas/2.1.358.md` §3–§4), fi adds the `cch` checksum of the billing block (`claude_code::seal`, a middleware: the last step before the bytes leave), `x-claude-code-request-class`, `x-claude-1p-request-class` and `x-client-request-id`. It does not send the other headers or the `cc_*` keys.
 
 **Login:** pi's two methods, with the same client ID, scopes, endpoints and PKCE:
 
@@ -644,9 +644,9 @@ The measurements: [Prompt cache](docs/THINKING.md#prompt-cache).
 | Part | Value |
 |---|---|
 | Authentication | `Authorization: Bearer <token>` |
-| Headers | `accept: application/json`, `anthropic-dangerous-direct-browser-access: true`, `user-agent: claude-cli/2.1.322`, `x-app: cli`, `x-claude-code-session-id` with the UUID of the session |
+| Headers | `accept: application/json`, `anthropic-dangerous-direct-browser-access: true`, `user-agent: claude-cli/2.1.358 (external, cli)`, `x-app: cli`, `x-claude-code-session-id` with the UUID of the session, `x-claude-code-request-class` and `x-claude-1p-request-class` (`main`), and `x-client-request-id`, new for each attempt |
 | Betas | `claude-code-20250219`, `oauth-2025-04-20`, then the usual ones |
-| `system` | first block `You are Claude Code, Anthropic's official CLI for Claude.`, then fi's prompt as a second block |
+| `system` | first block the billing block `x-anthropic-billing-header: cc_version=2.1.358.<fingerprint>; cc_entrypoint=cli; cch=<checksum>;`, then `You are Claude Code, Anthropic's official CLI for Claude.`, then fi's prompt as a second block |
 | Tool names | Claude Code's casing where the name matches: `Read`, `Edit`, `Write`. `nu` has no match and stays `nu` |
 
 None of it leaves the crate. The session row holds fi's own prompt and tool names, and `fi-anthropic` maps `Read` back to `read` in `parts`.

@@ -31,6 +31,7 @@ git2 = { version = "0.21", default-features = false, features = ["vendored-libgi
 globset = { version = "0.4.22", default-features = false }
 getrandom = { version = "0.4", default-features = false }
 http-body-util = { version = "0.1", default-features = false }
+xxhash-rust = { version = "0.8", default-features = false, features = ["xxh64"] }
 gungraun = "0.20.1"
 ignore = { version = "0.4.35", default-features = false }
 hyper = { version = "1", default-features = false, features = ["http1", "server"] }

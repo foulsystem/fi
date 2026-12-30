@@ -207,6 +207,7 @@ impl Anthropic {
     ) -> Result<Self, AnthropicError> {
         let client = builder
             .credentials(login)
+            .middleware(claude_code::sealing())
             .build()
             .map_err(AnthropicError::Client)?;
         Ok(Self {
@@ -216,7 +217,6 @@ impl Anthropic {
     }
 }
 
-/// The model of the last response of Claude among `entries`, which are oldest first: with a key or
 /// Whether `ant auth login` left the profile the SDK would use. The SDK says no more than that.
 fn has_profile() -> bool {
     use anthropic::credentials::profiles::ConfigDir;
@@ -232,6 +232,7 @@ fn has_profile() -> bool {
     }
 }
 
+/// The model of the last response of Claude among `entries`, which are oldest first: with a key or
 /// a login. A response of another provider, as those of an imported session, does not count.
 pub fn last_model<'a>(entries: impl DoubleEndedIterator<Item = &'a Entry>) -> Option<&'a str> {
     entries.rev().find_map(|entry| {
