@@ -14,14 +14,16 @@ const OUTSIDE: &str = "((.|\n){0,6}[^^])?";
 /// A command, never empty.
 const COMMAND: &str = "(.|\n){0,5}[^^]";
 
-/// Any bytes, and any text, of up to 40 KiB.
+/// Any bytes, and any text, of up to 40 KiB: a short piece again and again, since drawing each byte
+/// takes most of the time of a test.
 fn saved() -> impl Strategy<Value = Vec<u8>> {
     let character = prop_oneof![any::<char>(), Just('a'), Just('\n')];
-    prop_oneof![
-        prop::collection::vec(any::<u8>(), 0..=40 * 1024),
-        prop::collection::vec(character, 0..=10 * 1024)
+    let piece = prop_oneof![
+        prop::collection::vec(any::<u8>(), 1..64),
+        prop::collection::vec(character, 1..64)
             .prop_map(|text| text.into_iter().collect::<String>().into_bytes()),
-    ]
+    ];
+    (piece, 0..=40 * 1024_usize).prop_map(|(piece, length)| piece.repeat(length / piece.len()))
 }
 
 proptest! {
