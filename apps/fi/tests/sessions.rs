@@ -357,6 +357,33 @@ impl Sandbox {
 }
 
 #[test]
+fn commands_go_through_the_rtk_that_takes_them() {
+    let sandbox = Sandbox::new("rtk");
+    let script = sandbox.root.join("rtk.sh");
+    // It takes every command, and only says which one it was given to run.
+    fs::write(
+        &script,
+        "#!/bin/sh\nif [ \"$1\" = rewrite ]; then printf 'rtk %s' \"$3\"; else echo \"rtk ran $*\"; fi\n",
+    )
+    .unwrap();
+    // Another process writes the program: a test that forks while it is open for writing here
+    // would make running it fail.
+    let installed = Command::new("install")
+        .args(["-m", "755"])
+        .args([&script, &sandbox.root.join("rtk")])
+        .status()
+        .unwrap();
+    assert!(installed.success());
+    let mut fi = sandbox.fi(&["go"]);
+    fi.env("PATH", format!("{}:/usr/bin:/bin", sandbox.root.display()));
+    let (code, said, requests) = sandbox.answered(&mut fi, &[nu("a", "^uname -s"), done()]);
+    assert_eq!(code, Some(0_i32), "{said}");
+    let (ran, _) = result(&requests[1], "a");
+    assert!(ran.contains("rtk ran uname -s"), "{ran}");
+    sandbox.remove();
+}
+
+#[test]
 fn a_session_killed_during_a_call_continues_at_once() {
     let sandbox = Sandbox::new("killed");
     let mut first = sandbox

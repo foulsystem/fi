@@ -102,7 +102,7 @@ impl Key {
     pub(crate) fn of(key: KeyEvent) -> Option<Self> {
         let plain = !key
             .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+            .intersects(KeyModifiers::CONTROL.union(KeyModifiers::ALT));
         match key.code {
             KeyCode::Up => Some(Self::Step(true)),
             KeyCode::Down => Some(Self::Step(false)),

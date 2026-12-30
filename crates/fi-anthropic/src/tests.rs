@@ -25,8 +25,8 @@ use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 
 use crate::{
-    Anthropic, AnthropicError, CacheLifetime, Credential, DEFAULT_MODEL, ID, Login, request,
-    response,
+    Anthropic, AnthropicError, CacheLifetime, Credential, DEFAULT_MODEL, ID, LOGIN_ID, Login,
+    last_model, request, response,
 };
 
 const SESSION: Uuid = Uuid::from_u128(0x6f1c_2b3a_0d4e_4f5a_8b6c_7d8e_9fa0_b1c2);
@@ -141,6 +141,38 @@ async fn say(
 ) -> Vec<Event> {
     let provider = Anthropic::new(mock.client(), DEFAULT_MODEL);
     converse(&provider, "Be brief.", tools, journal, message).await
+}
+
+#[tokio::test]
+async fn a_request_asks_for_the_model_set_last() {
+    let mock = MockHttpClient::new();
+    mock.push_message_stream(text("msg_1"));
+    let mut provider = Anthropic::new(mock.client(), DEFAULT_MODEL);
+    provider.set_model("claude-haiku-5-5");
+    converse(&provider, "Be brief.", &echo(), &mut session(), "go").await;
+    assert_eq!(bodies(&mock)[0]["model"], "claude-haiku-5-5");
+}
+
+#[test]
+fn the_last_model_is_that_of_the_last_response_of_claude() {
+    let by = |provider: &str, model: &str| Entry::Assistant {
+        origin: Origin {
+            provider: ProviderId::new(provider),
+            model: model.to_owned(),
+        },
+        parts: Vec::new(),
+        native: raw("null"),
+        usage: Usage::default(),
+    };
+    let entries = [
+        by(ID, "with-key"),
+        by(LOGIN_ID, "with-login"),
+        by("openai", "other"),
+        Entry::Effort(Effort::Low),
+    ];
+    assert_eq!(last_model(entries.iter()), Some("with-login"));
+    assert_eq!(last_model(entries[..1].iter()), Some("with-key"));
+    assert_eq!(last_model(entries[2..].iter()), None);
 }
 
 /// A journal that starts with its effort.

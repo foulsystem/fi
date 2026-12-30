@@ -1006,11 +1006,47 @@ fn why(outcome: Outcome) -> Option<(u8, &'static str)> {
 
 #[cfg(test)]
 mod tests {
-    use std::{error::Error as _, ffi::OsString, os::unix::ffi::OsStringExt as _};
+    use std::{error::Error as _, ffi::OsString, os::unix::ffi::OsStringExt as _, time::Duration};
 
     use fi::log::Level;
+    use fi_core::{Catalog as _, Model};
+    use fi_runtime::Limits;
+    use fi_store::Store;
+    use serde_json::value::RawValue;
+    use tempfile::TempDir;
 
-    use super::{log_level, tool_env};
+    use super::{Anthropic, capped, log_level, tool_env};
+
+    #[test]
+    fn both_limits_come_before_the_end_of_the_window_of_the_model() {
+        let data = TempDir::new().unwrap();
+        let store = Store::open(data.path()).unwrap();
+        let model = |id: &str, window: u64| Model {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            context_window: Some(window),
+            max_output: None,
+            released_at: None,
+            retires_at: None,
+            details: RawValue::from_string("{}".to_owned()).unwrap(),
+        };
+        let models = [model("small", 10_000), model("large", 1_000_000)];
+        store.set_models(Anthropic::NAME, &models).unwrap();
+        let limits = Limits {
+            turns: 1,
+            limit: 50_000,
+            idle_limit: 30_000,
+            cache_lifetime: Duration::ZERO,
+        };
+        for (id, expected) in [
+            ("small", (9_000, 9_000)),
+            ("large", (50_000, 30_000)),
+            ("unlisted", (50_000, 30_000)),
+        ] {
+            let capped = capped(limits, &store, id).unwrap();
+            assert_eq!((capped.limit, capped.idle_limit), expected, "{id}");
+        }
+    }
 
     #[test]
     fn fi_log_wins_over_the_configured_level() {
