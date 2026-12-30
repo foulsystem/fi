@@ -769,7 +769,7 @@ The engine runs inside fi, on its own thread. Each call:
 1. Clones the engine and stack (about 1 µs) and runs on the clone. When the call returns, the clone becomes the current state, so variables, `def`, `$env` and `cd` carry over.
 2. Runs as a Nushell background job (`ThreadJob`). This gives every external its own process group and records its pid.
 3. Sends all output to one log file: `Stack::stdout_file`, `stderr_file`, `reset_pipes`. The file is both the live output and the full copy that the output limit points to.
-4. Writes the final value to the log: tables, records and lists as [NUON](#nuon), anything else as text. Errors use `format_cli_error`, which shows the position, the exit code and a hint.
+4. Writes the final value to the log: tables, records and lists as [NUON](#nuon), anything else as text. Errors use `format_cli_error`, which shows the position, the exit code and a hint. Exit code 1 of `rg`, no match, is no error; `complete` still reports it.
 
 **Timeout or cancel:** interrupt the engine and `kill_process_group` each recorded pid, again every 20 ms until the call returns, because a `try` that catches the interruption would let the next statement run. If the call has not returned 2 s later, abandon its thread and continue from the state before the call. A panic is handled the same way.
 
@@ -820,7 +820,7 @@ between calls, but may be reset when the user sends a new message.
 Output
 - Only the last pipeline's value is shown. `print` the earlier ones.
 - A failing external command stops the rest. To go on, use `try { ^cmd }`, or
-  `^cmd | complete`, which returns stdout, stderr and exit_code.
+  `^cmd | complete`, which returns stdout, stderr and exit_code. `rg` without a match does not fail.
 - Commands have no terminal and no stdin.
 
 Search
