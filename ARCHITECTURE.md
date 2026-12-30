@@ -2,7 +2,7 @@
 
 A minimal coding agent: a loop, four tools, Nushell built in as the shell, SQLite as the default memory, Claude as the first provider.
 
-Status: steps 1 to 9 of the build order are in place, and the first two of the six parts of step 10: messages while fi works with the thinking of the model, and the UI. All of [Storage](#storage) is in place, with `fi import` for pi's sessions and `fi search`. The live checks of steps 2 and 3 passed on 2026-12-27, those of steps 4 to 8 on 2026-12-28. Read [docs/THINKING.md](docs/THINKING.md) before reversing a decision here: it holds the measurements and the options already rejected.
+Status: steps 1 to 9 of the build order are in place, and the first three of the six parts of step 10: messages while fi works with the thinking of the model, the UI, and what makes it better every day (the user's commands in the shell, folded turns, the cache in the footer, the menu of commands and file names). All of [Storage](#storage) is in place, with `fi import` for pi's sessions and `fi search`. The live checks of steps 2 and 3 passed on 2026-12-27, those of steps 4 to 8 on 2026-12-28. Read [docs/THINKING.md](docs/THINKING.md) before reversing a decision here: it holds the measurements and the options already rejected.
 
 ## Shape
 

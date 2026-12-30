@@ -5,18 +5,23 @@
 //! `fi` without a prompt, in a terminal: what the UI asks for is done on one provider, and on one
 //! toolbox and session until `/new`.
 
+mod shell;
+
 use std::{
     fs,
     io::{self, Write as _},
-    path::Path,
+    path::{Path, PathBuf},
     process::ExitCode,
+    sync::Arc,
+    time::{Duration, SystemTime},
 };
 
 use fi_anthropic::Anthropic;
-use fi_core::{Cost, Effort, Event, Journal as _};
-use fi_runtime::{Extended, Limits, Queue, Toolbox, Trust, User, When};
-use fi_store::{Session, Store};
+use fi_core::{Cost, Effort, Entry, Event, Outcome};
+use fi_runtime::{Extended, Limits, Message, Queue, Toolbox, Trust, User, When};
+use fi_store::{Session, Store, StoreError};
 use fi_tui::{Command, Footer, Update};
+use ignore::WalkBuilder;
 use tokio::{
     sync::{
         mpsc::{self, UnboundedReceiver, UnboundedSender},
@@ -25,10 +30,14 @@ use tokio::{
     task,
 };
 
+use self::shell::Shell;
 use crate::{CANCELLED, FiError, Place, config, described, interrupt, stops, trust};
 
 /// Said when the UI asks for what has to wait, before it knows that fi works.
 const BUSY: &str = "fi is working: press Esc to stop it first";
+
+/// How many files the UI is told about at most.
+const MOST_FILES: usize = 100_000;
 
 /// What the UI starts with.
 pub(crate) struct Interactive<'a> {
@@ -51,11 +60,15 @@ struct Link {
     /// What the footer shows now.
     footer: Footer,
     /// The working directory, whose branch the footer shows.
-    cwd: std::path::PathBuf,
+    cwd: PathBuf,
     /// The session, whose cost the footer shows.
     session: i64,
     /// A connection that the session does not have, to read what it costs.
     costs: Store,
+    /// How long the provider keeps its cache, from the start of a request.
+    cache_lifetime: Duration,
+    /// When what the next request is sent after was last stored.
+    stored: SystemTime,
 }
 
 impl Link {
@@ -82,34 +95,105 @@ impl Link {
         self.footer();
     }
 
-    fn waiting(&self, queue: &Queue) {
-        let (now, end): (Vec<_>, Vec<_>) = queue
-            .waiting()
+    /// Shows the stored conversation of `session`, as far as it is in its context, and until when
+    /// the cache of its last request lasts.
+    fn show(&mut self, session: &Session) -> Result<(), StoreError> {
+        let history = session.history(None)?;
+        self.footer.cache = fi_runtime::requested(&history)
+            .and_then(|start| start.checked_add(self.cache_lifetime));
+        let shown = history
+            .iter()
+            .rposition(|record| matches!(record.entry, Entry::Compaction(_)))
+            .unwrap_or(0);
+        let entries = history
             .into_iter()
+            .skip(shown)
+            .map(|record| (record.created_at, record.entry))
+            .collect();
+        self.say(Update::Entries(entries));
+        Ok(())
+    }
+
+    /// Lists the files of the working directory for the UI, off this thread, which answers it
+    /// meanwhile.
+    fn files(&self) {
+        let Some(ref updates) = self.updates else {
+            return;
+        };
+        // Weak, so that a long walk does not keep the UI open.
+        let updates = updates.downgrade();
+        let cwd = self.cwd.clone();
+        task::spawn_blocking(move || {
+            let names = files(&cwd, || updates.upgrade().is_some());
+            if let Some(updates) = updates.upgrade() {
+                drop(updates.send(Update::Files(names)));
+            }
+        });
+    }
+
+    /// Shows how a command of the user ended.
+    fn ran(&mut self, ran: Update) {
+        self.say(ran);
+        // It may have changed the branch.
+        self.footer();
+    }
+
+    fn waiting(&self, queue: &Queue, shell: &Shell) {
+        let queued = queue.waiting();
+        let queued = queued.iter().map(|&(when, ref text)| (when, text.as_str()));
+        let (now, end): (Vec<_>, Vec<_>) = queued
+            .chain(shell.held())
             .partition(|&(when, _)| when == When::Now);
-        let texts = |list: Vec<(When, String)>| list.into_iter().map(|(_, text)| text).collect();
+        let texts =
+            |list: Vec<(When, &str)>| list.into_iter().map(|(_, text)| text.to_owned()).collect();
         self.say(Update::Waiting {
             now: texts(now),
             end: texts(end),
         });
     }
 
-    /// Puts the messages that wait back in the prompt.
-    fn take_back(&self, queue: &Queue) {
-        let messages: Vec<String> = queue.take();
+    /// Puts the messages that wait to be sent back in the prompt, and with `held` those that wait
+    /// for a command.
+    fn take_back(&self, queue: &Queue, shell: &mut Shell, held: bool) {
+        let mut messages: Vec<String> = Vec::new();
+        let mut commands = Vec::new();
+        for message in queue.take() {
+            messages.push(message.text);
+            commands.extend(message.commands);
+        }
+        shell.give_back(commands);
+        if held {
+            messages.extend(shell.unhold());
+        }
         if !messages.is_empty() {
             self.say(Update::Restore(messages.join("\n\n")));
         }
-        self.waiting(queue);
+        self.waiting(queue, shell);
     }
 
-    fn event(&mut self, event: Event, queue: &Queue) {
+    fn event(&mut self, event: Event, queue: &Queue, shell: &Shell) {
+        match event {
+            // What a request is sent after.
+            Event::Sent(_) | Event::Ran(_) | Event::Compacted { .. } => {
+                self.stored = SystemTime::now();
+            }
+            // The request of this response was sent after what was stored before it.
+            Event::Usage(_) => {
+                self.footer.cache = self.stored.checked_add(self.cache_lifetime);
+                self.stored = SystemTime::now();
+            }
+            Event::Text(_)
+            | Event::Call(_)
+            | Event::Thinking(_)
+            | Event::Retry { .. }
+            | Event::CacheMiss { .. } => {}
+        }
         let sent = matches!(event, Event::Sent(_));
         // A command may have changed the branch, and a response has a cost.
         let changed = matches!(event, Event::Ran(_) | Event::Usage(_));
         self.say(Update::Event(event));
         if sent {
-            self.waiting(queue);
+            self.waiting(queue, shell);
         }
         if changed {
             self.footer();
@@ -128,9 +212,10 @@ struct App<'a> {
     place: Place,
     provider: &'a Anthropic,
     session: Session,
-    toolbox: Toolbox,
+    toolbox: Arc<Toolbox>,
     limits: Limits,
     queue: Queue,
+    shell: Shell,
     link: Link,
     commands: UnboundedReceiver<Command>,
     /// `true` once a signal asks fi to stop.
@@ -160,13 +245,16 @@ pub(crate) async fn run(start: Interactive<'_>) -> Result<ExitCode, FiError> {
             cwd: start.place.cwd.clone(),
             session: start.session.id(),
             costs,
+            cache_lifetime: start.limits.cache_lifetime,
+            stored: SystemTime::now(),
         },
         place: start.place,
         provider: start.provider,
         session: start.session,
-        toolbox: start.toolbox,
+        toolbox: Arc::new(start.toolbox),
         limits: start.limits,
         queue: Queue::default(),
+        shell: Shell::default(),
         commands,
         signalled: signalled.clone(),
     };
@@ -174,6 +262,7 @@ pub(crate) async fn run(start: Interactive<'_>) -> Result<ExitCode, FiError> {
     let id: i64 = app.session.id();
     // Ends the UI, before an error is written: it would be lost on the screen of the UI.
     app.link.updates = None;
+    app.shell.close().await;
     ui.await.map_err(FiError::Crashed)??;
     served?;
     // The terminal may be gone.
@@ -195,24 +284,37 @@ async fn stopped(signalled: &mut watch::Receiver<bool>) {
 impl App<'_> {
     /// Shows the session, then does what the UI asks for until it ends.
     async fn serve(&mut self, go_on: bool) -> Result<(), FiError> {
+        self.link.show(&self.session)?;
         self.link.footer();
-        self.link.say(Update::Entries(self.session.context()?));
         if go_on && self.work(None).await == Flow::End {
             return Ok(());
         }
         loop {
+            if let Some((_, message)) = self.shell.next(&self.toolbox) {
+                self.link.waiting(&self.queue, &self.shell);
+                if self.work(Some(message)).await == Flow::End {
+                    return Ok(());
+                }
+                continue;
+            }
             let command = tokio::select! {
                 biased;
                 () = stopped(&mut self.signalled) => return Ok(()),
+                ran = self.shell.ended() => {
+                    self.link.ran(ran);
+                    continue;
+                }
                 command = self.commands.recv() => command,
             };
             match command {
-                Some(Command::Send(text) | Command::SendAtEnd(text)) => {
-                    if self.work(Some(text)).await == Flow::End {
-                        return Ok(());
-                    }
+                Some(Command::Send(text)) => self.say(When::Now, text),
+                Some(Command::SendAtEnd(text)) => self.say(When::End, text),
+                Some(Command::Shell { command, told }) => self.shell.run(command, told),
+                Some(Command::StopShell) => self.shell.stop(),
+                Some(Command::Files) => self.link.files(),
+                Some(Command::TakeBack) => {
+                    self.link.take_back(&self.queue, &mut self.shell, true);
                 }
-                Some(Command::TakeBack) => self.link.take_back(&self.queue),
                 // The work it was meant for has ended.
                 Some(Command::Stop) => {}
                 Some(Command::Effort(effort)) => self.link.effort(effort),
@@ -223,8 +325,14 @@ impl App<'_> {
         }
     }
 
-    /// Answers `text`, or goes on without one, while taking what the UI asks for.
-    async fn work(&mut self, text: Option<String>) -> Flow {
+    /// Keeps a message until it is sent, which is at once unless a command runs.
+    fn say(&mut self, when: When, text: String) {
+        self.shell.say(when, text);
+        self.link.waiting(&self.queue, &self.shell);
+    }
+
+    /// Answers `message`, or goes on without one, while taking what the UI asks for.
+    async fn work(&mut self, message: Option<Message>) -> Flow {
         let Self {
             ref place,
             provider,
@@ -232,21 +340,28 @@ impl App<'_> {
             ref toolbox,
             limits,
             ref queue,
+            ref mut shell,
             ref mut link,
             ref mut commands,
             ref mut signalled,
         } = *self;
         // As `-c` does: the effort, and results for calls that a failed prompt left without one.
-        if text.is_some()
+        if message.is_some()
             && let Err(error) = fi_runtime::resume(session, None, Some(link.footer.effort))
         {
             link.say(Update::Error(described(&error)));
+            shell.give_back(message.map_or_else(Vec::new, |message| message.commands));
             return Flow::Continue;
         }
+        // Those of the message, until it is stored.
+        let mut unstored = message
+            .as_ref()
+            .map_or_else(Vec::new, |message| message.commands.clone());
+        link.stored = SystemTime::now();
         link.say(Update::Working(true));
         let (cancel, cancelled) = watch::channel(false);
         let (events, mut happened) = mpsc::unbounded_channel();
-        let tools = Extended {
+        let tools: Extended<'_, Toolbox> = Extended {
             tools: toolbox,
             extensions: &place.extensions,
         };
@@ -257,46 +372,45 @@ impl App<'_> {
         };
         let mut flow = Flow::Continue;
         let ended = {
-            let answer = fi_runtime::prompt(provider, &tools, session, text, limits, user);
+            let answer = fi_runtime::prompt(provider, &tools, session, message, limits, user);
             tokio::pin!(answer);
             loop {
+                while let Some((when, message)) = shell.next(toolbox) {
+                    queue.push(when, message);
+                    link.waiting(queue, shell);
+                }
                 tokio::select! {
                     biased;
                     () = stopped(signalled), if flow == Flow::Continue => {
                         flow = Flow::End;
                         cancel.send_replace(true);
+                        shell.cancel();
                         // The terminal is given back while the command is being stopped.
                         link.updates = None;
                     }
-                    Some(event) = happened.recv() => link.event(event, queue),
-                    command = commands.recv(), if flow == Flow::Continue => match command {
-                        Some(Command::Send(text)) => {
-                            queue.push(When::Now, text);
-                            link.waiting(queue);
+                    Some(event) = happened.recv() => {
+                        if matches!(event, Event::Sent(_)) {
+                            unstored.clear();
                         }
-                        Some(Command::SendAtEnd(text)) => {
-                            queue.push(When::End, text);
-                            link.waiting(queue);
-                        }
-                        Some(Command::TakeBack) => link.take_back(queue),
-                        Some(Command::Stop) => {
-                            cancel.send_replace(true);
-                        }
-                        Some(Command::Effort(effort)) => link.effort(effort),
-                        Some(Command::Compact | Command::New) => {
-                            link.say(Update::Notice(BUSY.to_owned()));
-                        }
-                        Some(Command::Quit) | None => {
-                            flow = Flow::End;
-                            cancel.send_replace(true);
-                        }
-                    },
+                        link.event(event, queue, shell);
+                    }
+                    ran = shell.ended() => link.ran(ran),
+                    command = commands.recv(), if flow == Flow::Continue => {
+                        flow = asked_while_working(command, link, shell, queue, &cancel);
+                    }
                     ended = &mut answer => break ended,
                 }
             }
         };
         while let Ok(event) = happened.try_recv() {
-            link.event(event, queue);
+            if matches!(event, Event::Sent(_)) {
+                unstored.clear();
+            }
+            link.event(event, queue, shell);
+        }
+        let done = matches!(ended, Ok(Outcome::Done));
+        if done {
+            link.say(Update::Finished);
         }
         link.say(Update::Working(false));
         match ended {
@@ -307,7 +421,9 @@ impl App<'_> {
             }
             Err(error) => link.say(Update::Error(described(&error))),
         }
-        link.take_back(queue);
+        // Once answered, what waits for a command is still sent after it.
+        link.take_back(queue, shell, !done);
+        shell.give_back(unstored);
         link.footer();
         flow
     }
@@ -317,7 +433,7 @@ impl App<'_> {
         let (events, mut happened) = mpsc::unbounded_channel();
         let compacted = fi_runtime::compact(&mut self.session, &self.toolbox, self.limits, &events);
         while let Ok(event) = happened.try_recv() {
-            self.link.event(event, &self.queue);
+            self.link.event(event, &self.queue, &self.shell);
         }
         match compacted {
             Ok(true) => {}
@@ -330,18 +446,23 @@ impl App<'_> {
 
     /// Starts a new session. The current one stays if that fails.
     async fn new_session(&mut self) {
-        let shown = match self.fresh().await {
+        let said = match self.fresh().await {
             Ok((session, toolbox, said)) => {
+                let held = self.shell.unhold();
+                if !held.is_empty() {
+                    self.link.say(Update::Restore(held.join("\n\n")));
+                }
+                self.shell.close().await;
+                self.link.waiting(&self.queue, &self.shell);
                 self.link.session = session.id();
                 self.session = session;
-                self.toolbox = toolbox;
-                self.session.context().map(|entries| (entries, said))
+                self.toolbox = Arc::new(toolbox);
+                said
             }
             Err(error) => return self.link.say(Update::Error(described(&error))),
         };
-        match shown {
-            Ok((entries, said)) => {
-                self.link.say(Update::Entries(entries));
+        match self.link.show(&self.session) {
+            Ok(()) => {
                 let new = format!("session {}", self.session.id());
                 for notice in std::iter::once(new).chain(said) {
                     self.link.say(Update::Notice(notice));
@@ -395,6 +516,42 @@ impl App<'_> {
     }
 }
 
+/// Does what the UI asks for while fi works.
+fn asked_while_working(
+    command: Option<Command>,
+    link: &mut Link,
+    shell: &mut Shell,
+    queue: &Queue,
+    cancel: &watch::Sender<bool>,
+) -> Flow {
+    match command {
+        Some(Command::Send(text)) => {
+            shell.say(When::Now, text);
+            link.waiting(queue, shell);
+        }
+        Some(Command::SendAtEnd(text)) => {
+            shell.say(When::End, text);
+            link.waiting(queue, shell);
+        }
+        Some(Command::Shell { command, told }) => shell.run(command, told),
+        Some(Command::StopShell) => shell.stop(),
+        Some(Command::Files) => link.files(),
+        Some(Command::TakeBack) => link.take_back(queue, shell, true),
+        Some(Command::Stop) => {
+            cancel.send_replace(true);
+        }
+        Some(Command::Effort(effort)) => link.effort(effort),
+        Some(Command::Compact | Command::New) => link.say(Update::Notice(BUSY.to_owned())),
+        Some(Command::Quit) | None => {
+            cancel.send_replace(true);
+            // The call of the model may wait for the shell.
+            shell.cancel();
+            return Flow::End;
+        }
+    }
+    Flow::Continue
+}
+
 /// The footer of a UI that starts in `cwd`.
 fn footer(cwd: &Path, model: String, effort: Effort, limits: Limits, subscription: bool) -> Footer {
     let inside_home = config::home().and_then(|home| cwd.strip_prefix(home).ok());
@@ -413,7 +570,29 @@ fn footer(cwd: &Path, model: String, effort: Effort, limits: Limits, subscriptio
         // Read each time it is shown.
         cost: Cost::default(),
         subscription,
+        // Set when the conversation is shown.
+        cache: None,
     }
+}
+
+/// The files of `dir` that are not ignored, hidden ones included and `.git` not, as paths relative
+/// to it. Stops once nobody `wants` them.
+fn files(dir: &Path, wanted: impl Fn() -> bool) -> Vec<String> {
+    let mut files: Vec<String> = WalkBuilder::new(dir)
+        .hidden(false)
+        .filter_entry(|entry| entry.file_name() != ".git")
+        .build()
+        .take_while(|_| wanted())
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_some_and(|kind| !kind.is_dir()))
+        .filter_map(|entry| {
+            let path = entry.path().strip_prefix(dir).ok()?;
+            path.to_str().map(str::to_owned)
+        })
+        .take(MOST_FILES)
+        .collect();
+    files.sort_unstable();
+    files
 }
 
 /// The branch of the git repository of `dir`, as its `HEAD` says it.
@@ -439,7 +618,22 @@ mod tests {
 
     use tempfile::TempDir;
 
-    use super::branch;
+    use super::{branch, files};
+
+    #[test]
+    fn the_files_are_those_that_git_would_not_ignore() {
+        let directory = TempDir::new().unwrap();
+        let dir = directory.path();
+        for sub in [".git", "src", "target"] {
+            fs::create_dir(dir.join(sub)).unwrap();
+        }
+        for file in [".git/HEAD", "src/a.rs", "target/out", ".env", "b"] {
+            fs::write(dir.join(file), "").unwrap();
+        }
+        fs::write(dir.join(".gitignore"), "target\n").unwrap();
+        assert_eq!(files(dir, || true), [".env", ".gitignore", "b", "src/a.rs"]);
+        assert_eq!(files(dir, || false), [""; 0]);
+    }
 
     #[test]
     fn the_branch_is_the_one_of_head() {

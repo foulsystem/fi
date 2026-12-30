@@ -15,6 +15,7 @@ mod diff;
 mod editor;
 mod footer;
 mod markdown;
+mod menu;
 mod print;
 mod prompt;
 mod search;
@@ -25,7 +26,10 @@ mod text;
 mod theme;
 mod tools;
 mod transcript;
+mod turn;
 mod view;
+
+use std::time::SystemTime;
 
 use fi_core::{Effort, Entry, Event};
 
@@ -37,8 +41,9 @@ pub use crate::{
 /// What the UI is told.
 #[derive(Debug)]
 pub enum Update {
-    /// The stored conversation, which takes the place of the one shown.
-    Entries(Vec<Entry>),
+    /// The stored conversation, which takes the place of the one shown, each entry with the time
+    /// it was stored.
+    Entries(Vec<(SystemTime, Entry)>),
     /// Something that happens while fi works.
     Event(Event),
     /// The messages that wait to be sent.
@@ -50,6 +55,9 @@ pub enum Update {
     },
     /// Whether fi works.
     Working(bool),
+    /// The work ended with an answer, and not by an error, a cancel or a limit: its turn is
+    /// folded.
+    Finished,
     /// What the footer shows.
     Footer(Footer),
     /// Something fi says.
@@ -58,6 +66,15 @@ pub enum Update {
     Error(String),
     /// Text to put back in the prompt.
     Restore(String),
+    /// The oldest command of the user that had no output yet ended.
+    ShellRan {
+        /// What it wrote.
+        output: String,
+        /// It did not succeed.
+        failed: bool,
+    },
+    /// The files of the working directory, asked for by [`Command::Files`].
+    Files(Vec<String>),
 }
 
 /// What the user asks for.
@@ -77,6 +94,18 @@ pub enum Command {
     Compact,
     /// Start a new session.
     New,
+    /// Run a command of the user in the shell of the model. Its output is sent with the next
+    /// message if `told`.
+    Shell {
+        /// What to run.
+        command: String,
+        /// Its output is for the model.
+        told: bool,
+    },
+    /// Stop the command of the user that runs.
+    StopShell,
+    /// List the files of the working directory, as [`Update::Files`].
+    Files,
     /// The UI ends.
     Quit,
 }

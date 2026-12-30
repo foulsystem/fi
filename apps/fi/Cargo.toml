@@ -17,6 +17,7 @@ fi-pi.workspace = true
 fi-runtime.workspace = true
 fi-store.workspace = true
 fi-tui.workspace = true
+ignore.workspace = true
 metrics-util.workspace = true
 mimalloc.workspace = true
 serde.workspace = true

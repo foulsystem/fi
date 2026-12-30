@@ -312,7 +312,7 @@ fn only_control_shift_f_opens_the_search() {
 #[test]
 fn a_prompt_that_was_stored_comes_back() {
     let mut window = Window::new(40, 20);
-    window.update(Update::Entries(vec![fi_core::Entry::User(vec![
+    window.update(super::untimed(vec![fi_core::Entry::User(vec![
         fi_core::Content::Text("stored".to_owned()),
         fi_core::Content::Text("<note>added</note>".to_owned()),
     ])]));

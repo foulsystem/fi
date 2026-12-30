@@ -68,15 +68,131 @@ impl Transcript {
         if look != self.look {
             self.look = look;
             self.blocks.iter_mut().for_each(Block::stale);
+            self.refold();
+        }
+    }
+
+    /// Hides the work of the folded turns. A top row that gets hidden gives way to the line of
+    /// its turn.
+    fn refold(&mut self) {
+        let mut open = true;
+        let mut line = 0;
+        for (index, block) in self.blocks.iter_mut().enumerate() {
+            if let Body::Fold { opened, .. } = block.body {
+                open = self.look.opens(opened);
+                line = index;
+            }
+            block.hidden = block.work && !open;
+            if block.hidden && self.top.is_some_and(|top| top.block == index) {
+                self.top = Some(Position {
+                    block: line,
+                    row: 0,
+                });
+            }
+        }
+    }
+
+    /// Puts `line` after the message in the block `message`, above the rest of its turn, which it
+    /// hides but for the blocks `kept`. The turn stays open if a window of `height` that is
+    /// scrolled up would move otherwise.
+    pub(crate) fn fold(
+        &mut self,
+        message: usize,
+        line: String,
+        kept: &[usize],
+        height: usize,
+        now: Instant,
+    ) {
+        let at = message + 1;
+        for (index, block) in self.blocks.iter_mut().enumerate().skip(at) {
+            block.work = !kept.contains(&index) && !matches!(block.body, Body::Command(_));
+        }
+        let fold = Block::new(Body::Fold { line, opened: None });
+        self.blocks.insert(at, fold);
+        if let Some(ref mut top) = self.top
+            && top.block >= at
+        {
+            top.block += 1;
+        }
+        let read = self.top.and_then(|top| self.blocks.get(top.block));
+        if read.is_some_and(|block| block.work) {
+            self.open(at, true);
+            return;
+        }
+        self.refold();
+        if let Some(top) = self.top
+            && self.down_from(top, height, now).len() < height
+        {
+            self.open(at, true);
+        }
+    }
+
+    /// Opens or closes the turn whose line is the block `line`.
+    fn open(&mut self, line: usize, open: bool) {
+        if let Some(block) = self.blocks.get_mut(line)
+            && let Body::Fold { ref mut opened, .. } = block.body
+        {
+            *opened = Some(open);
+        }
+        self.refold();
+    }
+
+    /// Opens the turn whose line is at `at` if it is closed, or closes it. The window of `height`
+    /// keeps its top row. Whether a line is there.
+    pub(crate) fn toggle(&mut self, at: Position, height: usize, now: Instant) -> bool {
+        let Some(&Body::Fold { opened, .. }) = self.blocks.get(at.block).map(|block| &block.body)
+        else {
+            return false;
+        };
+        // The empty row above the line is not it.
+        if at.row == 0 {
+            return false;
+        }
+        self.top = self.view(height, now).first().copied();
+        self.open(at.block, !self.look.opens(opened));
+        true
+    }
+
+    /// Leaves every turn as [`Look::detail`] says.
+    pub(crate) fn forget_clicks(&mut self) {
+        for block in &mut self.blocks {
+            if let Body::Fold { ref mut opened, .. } = block.body {
+                *opened = None;
+            }
+        }
+    }
+
+    /// Keeps open the turns of which a row is at one of `rows`, if the window is scrolled up.
+    pub(crate) fn keep_open(&mut self, rows: &[Position]) {
+        if self.top.is_none() {
+            return;
+        }
+        for at in rows {
+            let above = self.blocks.get(..=at.block).unwrap_or_default();
+            if above.last().is_some_and(|block| block.work)
+                && let Some(line) = above
+                    .iter()
+                    .rposition(|block| matches!(block.body, Body::Fold { .. }))
+            {
+                self.open(line, true);
+            }
         }
     }
 
     /// Makes the running commands show their time.
     pub(crate) fn tick(&mut self) {
         for block in &mut self.blocks {
-            if let Body::Call(ref call) = block.body
-                && matches!(call.state, State::Running(_))
-            {
+            let state = match block.body {
+                Body::Call(ref call) => &call.state,
+                Body::Command(ref run) => &run.state,
+                Body::User(_)
+                | Body::Thinking(_)
+                | Body::Answer(_)
+                | Body::Fold { .. }
+                | Body::Notice(_)
+                | Body::Error(_) => continue,
+            };
+            if matches!(*state, State::Running(_)) {
                 block.stale();
             }
         }

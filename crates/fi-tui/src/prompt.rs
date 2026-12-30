@@ -109,6 +109,32 @@ impl Prompt {
         self.recalled = None;
     }
 
+    /// The row and the column of the cursor, the column in characters.
+    pub(crate) fn cursor(&self) -> (usize, usize) {
+        let cursor = self.area.cursor();
+        (cursor.0, cursor.1)
+    }
+
+    /// What follows the `@` that starts the word before the cursor.
+    pub(crate) fn mention(&self) -> Option<&str> {
+        let (row, column) = self.cursor();
+        let line = self.area.lines().get(row)?;
+        let end = line
+            .char_indices()
+            .nth(column)
+            .map_or(line.len(), |(end, _)| end);
+        let word = line.get(..end)?.rsplit(char::is_whitespace).next()?;
+        word.strip_prefix('@')
+    }
+
+    /// Puts `text` in place of the `typed` characters before the cursor.
+    pub(crate) fn replace(&mut self, typed: usize, text: &str) {
+        for _ in 0..typed {
+            self.area.delete_char();
+        }
+        self.insert(text);
+    }
+
     pub(crate) fn newline(&mut self) {
         self.area.insert_newline();
         self.recalled = None;

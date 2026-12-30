@@ -82,8 +82,8 @@ async fn the_log_holds_no_thinking_and_no_message_that_waited() {
     let turns = [turn(Stop::Tools, call), done(), done()];
     let provider = Script(Mutex::new(turns.into()));
     let queue = Queue::default();
-    queue.push(When::Now, MARKER.to_owned());
-    queue.push(When::End, MARKER.to_owned());
+    queue.push(When::Now, MARKER.to_owned().into());
+    queue.push(When::End, MARKER.to_owned().into());
 
     let specs = fi_runtime::specs().unwrap();
     let store = Store::open(&scratch.join("data")).unwrap();
@@ -117,7 +117,7 @@ async fn the_log_holds_no_thinking_and_no_message_that_waited() {
             extensions: &extensions,
         },
         &mut session,
-        Some("go".to_owned()),
+        Some("go".to_owned().into()),
         limits,
         User {
             events: &events,

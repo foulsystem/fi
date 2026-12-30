@@ -154,6 +154,18 @@ fn the_ui_ends_by_itself_once_the_user_quits() {
     assert_eq!(terminal.end().0, Some(0_i32));
 }
 
+#[test]
+fn the_time_of_the_cache_does_not_keep_the_ui_drawing() {
+    let sandbox = Sandbox::new();
+    let mut terminal = Terminal::start(sandbox.scripted());
+    terminal.type_in("cached\r");
+    terminal.shows("cache 53m");
+    // The next drawing is at the next minute.
+    wait_for(|| terminal.quiet() > Duration::from_secs(1));
+    terminal.type_in("\u{4}");
+    assert_eq!(terminal.end().0, Some(0_i32));
+}
+
 /// How many drawings `terminal` has had.
 fn drawings(terminal: &Terminal) -> u128 {
     u128::try_from(terminal.said().matches(DRAWING).count()).unwrap()

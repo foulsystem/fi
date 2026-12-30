@@ -62,17 +62,26 @@ impl Limits {
         else {
             return false;
         };
-        // The entry before the response was stored when its request started.
         let expired = || {
-            let sent = history.get(..at).and_then(<[Record]>::last);
-            sent.is_some_and(|sent| {
-                now.duration_since(sent.created_at)
+            requested(history).is_some_and(|sent| {
+                now.duration_since(sent)
                     .is_ok_and(|age| age >= self.cache_lifetime)
             })
         };
         let tokens = usage.context();
         tokens > self.limit || tokens > self.idle_limit && expired()
     }
+}
+
+/// When the request of the last response of `history` started, from which the provider keeps its
+/// cache: the entry before a response was stored then.
+#[must_use]
+pub fn requested(history: &[Record]) -> Option<SystemTime> {
+    let at = history
+        .iter()
+        .rposition(|record| matches!(record.entry, Entry::Assistant { .. }))?;
+    let sent = history.get(..at).and_then(<[Record]>::last)?;
+    Some(sent.created_at)
 }
 
 /// Compacts `session` if its context has passed a limit, before it is sent again.

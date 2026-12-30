@@ -4,7 +4,7 @@
 
 //! The window: the conversation, what waits, the search, the prompt and the footer.
 
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use ratatui::{
     buffer::Buffer,
@@ -25,7 +25,7 @@ use crate::{
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 pub(crate) const SPIN: Duration = Duration::from_millis(80);
 
-pub(crate) fn draw(app: &mut App, area: Rect, buffer: &mut Buffer, now: Instant) {
+pub(crate) fn draw(app: &mut App, area: Rect, buffer: &mut Buffer, now: Instant, wall: SystemTime) {
     let width = usize::from(area.width);
     let rows = area.height;
     let most = (rows.saturating_mul(3) / 10).max(5);
@@ -37,6 +37,12 @@ pub(crate) fn draw(app: &mut App, area: Rect, buffer: &mut Buffer, now: Instant)
         .saturating_add(4)
         .saturating_add(waiting_rows)
         .saturating_add(u16::from(app.search.is_some()));
+    // The search takes the keys, so the list is not shown beside it.
+    let menu = app.menu.as_ref().filter(|_| app.search.is_none());
+    let menu = menu.map_or_else(Vec::new, |menu| {
+        menu.lines(width, usize::from(rows.saturating_sub(below)))
+    });
+    let below = below.saturating_add(u16::try_from(menu.len()).unwrap_or(u16::MAX));
     let conversation = Rect {
         height: rows.saturating_sub(below),
         ..area
@@ -58,6 +64,10 @@ pub(crate) fn draw(app: &mut App, area: Rect, buffer: &mut Buffer, now: Instant)
         put(buffer, area, y, &Line::styled(line, style));
         y = y.saturating_add(1);
     }
+    for line in menu {
+        put(buffer, area, y, &line);
+        y = y.saturating_add(1);
+    }
     let border = Style::new().fg(theme::effort(app.footer.effort));
     put(buffer, area, y, &top_border(app, width, border, now));
     y = y.saturating_add(1);
@@ -73,7 +83,7 @@ pub(crate) fn draw(app: &mut App, area: Rect, buffer: &mut Buffer, now: Instant)
     y = y.saturating_add(prompt);
     put(buffer, area, y, &Line::styled("─".repeat(width), border));
     y = y.saturating_add(1);
-    for line in footer::lines(&app.footer, &app.totals, width) {
+    for line in footer::lines(&app.footer, &app.totals, width, wall) {
         put(buffer, area, y, &line);
         y = y.saturating_add(1);
     }

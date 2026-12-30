@@ -87,6 +87,15 @@ impl Tool {
         tool.unwrap_or_else(|_| Self::other(name, input))
     }
 
+    /// The file that the call changes.
+    pub(crate) fn changed(&self) -> Option<&str> {
+        match *self {
+            Self::Edit(ref edit) => Some(&edit.path),
+            Self::Write(ref write) => Some(&write.path),
+            Self::Nu(_) | Self::Read(_) | Self::Other { .. } => None,
+        }
+    }
+
     fn other(name: &str, input: &str) -> Self {
         Self::Other {
             name: name.to_owned(),
@@ -106,6 +115,16 @@ pub(crate) enum State {
         /// Not stored, so unknown for a resumed session.
         took: Option<Duration>,
     },
+}
+
+/// A command of the user in the shell of the model.
+#[derive(Debug, Clone)]
+pub(crate) struct UserRun {
+    pub(crate) command: String,
+    /// Its output is sent with the next message.
+    pub(crate) told: bool,
+    /// [`State::Running`] without a time until the ones before it ended.
+    pub(crate) state: State,
 }
 
 /// A call, from the moment the model made it.
@@ -128,6 +147,28 @@ pub(crate) fn output(content: &[Content]) -> String {
     parts.join("\n")
 }
 
+/// Adds the rows of `run`, drawn as a command of the `nu` tool.
+pub(crate) fn render_run(
+    run: &UserRun,
+    width: usize,
+    expanded: bool,
+    now: Instant,
+    rows: &mut Vec<Row>,
+) {
+    let mut block = Block::new(&run.state, width, expanded, rows);
+    let sign = if run.told { "!" } else { "!!" };
+    let mut spans = vec![bold(format!("{sign} {}", run.command))];
+    if !run.told {
+        spans.push(muted(" (not sent to the model)".to_owned()));
+    }
+    block.title(spans);
+    if let State::Done { ref output, .. } = run.state {
+        block.tail(output.trim_end());
+    }
+    block.time(&run.state, now);
+    block.blank();
+}
+
 /// Adds the rows of `call`, on the colour of its state.
 pub(crate) fn render(
     call: &Invocation,
@@ -136,20 +177,7 @@ pub(crate) fn render(
     now: Instant,
     rows: &mut Vec<Row>,
 ) {
-    let bg = match call.state {
-        State::Running(_) => theme::TOOL_PENDING_BG,
-        State::Done { failed: false, .. } => theme::TOOL_SUCCESS_BG,
-        State::Done { failed: true, .. } => theme::TOOL_ERROR_BG,
-    };
-    let mut block = Block {
-        frame: Frame {
-            width,
-            bg: Some(bg),
-        },
-        expanded,
-        rows,
-    };
-    block.blank();
+    let mut block = Block::new(&call.state, width, expanded, rows);
     let (output, failed) = match call.state {
         State::Running(_) => ("", false),
         State::Done {
@@ -239,7 +267,26 @@ struct Block<'a> {
     rows: &'a mut Vec<Row>,
 }
 
-impl Block<'_> {
+impl<'a> Block<'a> {
+    /// The rows of a call in `state`, on its colour, after an empty one.
+    fn new(state: &State, width: usize, expanded: bool, rows: &'a mut Vec<Row>) -> Self {
+        let bg = match *state {
+            State::Running(_) => theme::TOOL_PENDING_BG,
+            State::Done { failed: false, .. } => theme::TOOL_SUCCESS_BG,
+            State::Done { failed: true, .. } => theme::TOOL_ERROR_BG,
+        };
+        let mut block = Self {
+            frame: Frame {
+                width,
+                bg: Some(bg),
+            },
+            expanded,
+            rows,
+        };
+        block.blank();
+        block
+    }
+
     fn blank(&mut self) {
         self.rows.push(Row::blank(self.frame.bg));
     }

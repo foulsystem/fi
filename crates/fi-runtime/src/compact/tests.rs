@@ -260,7 +260,7 @@ async fn run(
         extensions: &extensions,
     };
     let provider = Script(Mutex::new(turns.into()));
-    let message = message.map(str::to_owned);
+    let message = message.map(|text| text.to_owned().into());
     prompt(
         &provider,
         &tools,

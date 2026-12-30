@@ -13,6 +13,7 @@ base64.workspace = true
 crossterm.workspace = true
 fi-core.workspace = true
 futures-core.workspace = true
+nucleo-matcher.workspace = true
 pulldown-cmark.workspace = true
 ratatui.workspace = true
 ratatui-textarea.workspace = true

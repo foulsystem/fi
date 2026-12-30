@@ -29,11 +29,11 @@ use fi_extension::Extensions;
 use fi_store::{Record, Session, Store, StoreError};
 use tracing::{Instrument as _, field, info_span};
 
-pub use compact::{Limits, compact};
+pub use compact::{Limits, compact, requested};
 pub use extended::Extended;
 pub use fi_nu::NuError;
 pub use git::{Workspace, remote_of};
-pub use messages::{Queue, User, When};
+pub use messages::{Message, Queue, User, UserCommand, When};
 pub use skills::SkillError;
 pub use system::{LeftOut, SystemError};
 pub use toolbox::{Toolbox, specs};
@@ -222,7 +222,7 @@ pub async fn prompt<P: Provider>(
     provider: &P,
     tools: &Extended<'_, Toolbox>,
     session: &mut Session,
-    text: Option<String>,
+    message: Option<Message>,
     limits: Limits,
     user: User<'_>,
 ) -> Result<Outcome, LoopError<P::Error, StoreError>> {
@@ -233,9 +233,9 @@ pub async fn prompt<P: Provider>(
         // Before the message, which is then no part of the view.
         compact::when_passed(session, tools.tools, limits, user.events)
             .map_err(LoopError::Journal)?;
-        if let Some(text) = text {
-            let text = messages::input(tools.extensions, &text, user.cancel).await;
-            messages::store(session, tools.tools, user.events, text, true)
+        if let Some(mut message) = message {
+            message.text = messages::input(tools.extensions, &message.text, user.cancel).await;
+            messages::store(session, tools.tools, user.events, message, true)
                 .map_err(LoopError::Journal)?;
         }
         // The loop writes to the session while it reads the preamble.
@@ -403,7 +403,7 @@ mod tests {
                 extensions: &extensions,
             },
             &mut session,
-            Some("hi".to_owned()),
+            Some("hi".to_owned().into()),
             LIMITS,
             User {
                 events: &events,

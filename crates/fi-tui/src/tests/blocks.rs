@@ -10,7 +10,7 @@ use fi_core::{CallId, Content, Entry, Event, Usage};
 use ratatui::style::{Color, Modifier};
 use serde_json::json;
 
-use super::{Window, call, conversation, numbered, ran};
+use super::{Window, call, conversation, numbered, ran, untimed};
 use crate::{Update, theme};
 
 #[test]
@@ -52,6 +52,8 @@ fn every_block_is_shown() {
             assert!(!text.contains(hidden), "{width}: {hidden}\n{text}");
         }
 
+        // Previews of all turns, then everything.
+        window.control('o');
         window.control('o');
         let text = window.text();
         for shown in ["contents of the file", "line 14", "line 1\n"] {
@@ -133,7 +135,7 @@ fn stored_entries_look_like_events_without_the_time() {
     }});
     // `native` holds any JSON, which only a parse of the text gives back.
     let assistant: Entry = serde_json::from_str(&assistant.to_string()).unwrap();
-    stored.update(Update::Entries(vec![
+    stored.update(untimed(vec![
         Entry::User(vec![
             Content::Text("hello".to_owned()),
             Content::Text("<note>hidden</note>".to_owned()),
@@ -222,7 +224,7 @@ fn a_call_without_a_result_has_failed_once_the_work_ends() {
 fn stored_entries_replace_what_is_shown() {
     let mut window = Window::new(40, 20);
     window.event(Event::Sent("old".to_owned()));
-    window.update(Update::Entries(vec![Entry::User(vec![Content::Text(
+    window.update(untimed(vec![Entry::User(vec![Content::Text(
         "new".to_owned(),
     )])]));
     let text = window.text();

@@ -5,19 +5,22 @@
 //! The UI as it is drawn, and what keys and news do to it.
 
 mod blocks;
+mod folds;
 mod keys;
 mod markdown;
+mod menu;
 mod mouse;
 mod scroll;
 mod search;
+mod shell;
 mod window;
 
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crossterm::event::{
     Event as Input, KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind,
 };
-use fi_core::{Call, CallId, Content, Effort, Event, ToolOutput, Usage};
+use fi_core::{Call, CallId, Content, Effort, Entry, Event, ToolOutput, Usage};
 use ratatui::{Terminal, backend::TestBackend, buffer::Cell};
 use serde_json::{json, value::RawValue};
 use unicode_width::UnicodeWidthStr as _;
@@ -31,6 +34,7 @@ struct Window {
     app: App,
     terminal: Terminal<TestBackend>,
     now: Instant,
+    wall: SystemTime,
 }
 
 impl Window {
@@ -39,6 +43,7 @@ impl Window {
             app: App::default(),
             terminal: Terminal::new(TestBackend::new(width, height)).unwrap(),
             now: Instant::now(),
+            wall: UNIX_EPOCH,
         };
         window.update(Update::Footer(Footer {
             directory: "~/code".to_owned(),
@@ -61,12 +66,12 @@ impl Window {
     }
 
     fn draw(&mut self) {
-        let now = self.now;
+        let (now, wall) = (self.now, self.wall);
         let app = &mut self.app;
         self.terminal
             .draw(|frame| {
                 let area = frame.area();
-                app.draw(area, frame.buffer_mut(), now);
+                app.draw(area, frame.buffer_mut(), now, wall);
             })
             .unwrap();
     }
@@ -170,6 +175,12 @@ impl Window {
         }
         panic!("{needle} is not shown");
     }
+}
+
+/// `entries` as stored, all at once.
+fn untimed(entries: Vec<Entry>) -> Update {
+    let timed = entries.into_iter().map(|entry| (UNIX_EPOCH, entry));
+    Update::Entries(timed.collect())
 }
 
 fn call(id: &str, name: &str, input: &serde_json::Value) -> Call {
