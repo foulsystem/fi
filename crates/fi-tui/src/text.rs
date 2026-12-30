@@ -19,6 +19,11 @@ pub(crate) fn clean(text: &str) -> String {
     strip(text, "   ")
 }
 
+/// The same, on one line.
+pub(crate) fn line(text: &str) -> String {
+    clean(text).replace('\n', " ")
+}
+
 /// The same, with the tabs as they are, for a parser to which they mean something.
 pub(crate) fn clean_but_tabs(text: &str) -> String {
     strip(text, "\t")

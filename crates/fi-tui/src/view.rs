@@ -16,7 +16,7 @@ use ratatui::{
 use crate::{
     app::App,
     footer,
-    text::{Row, clean, truncate},
+    text::{self, Row, truncate},
     theme,
     transcript::Position,
 };
@@ -29,7 +29,13 @@ pub(crate) fn draw(app: &mut App, area: Rect, buffer: &mut Buffer, now: Instant,
     let width = usize::from(area.width);
     let rows = area.height;
     let most = (rows.saturating_mul(3) / 10).max(5);
-    let prompt = app.prompt.height(area.width, most);
+    // A list or the tree takes the place of the prompt.
+    let picker = app.picker.as_mut();
+    let picker = picker.map(|picker| picker.lines(width, rows, wall));
+    let prompt = picker.as_ref().map_or_else(
+        || app.prompt.height(area.width, most),
+        |lines| u16::try_from(lines.len()).unwrap_or(u16::MAX),
+    );
     let waiting = waiting(app, width);
     let waiting_rows = u16::try_from(waiting.len()).unwrap_or(u16::MAX);
     // The footer, the prompt and its two borders.
@@ -71,16 +77,23 @@ pub(crate) fn draw(app: &mut App, area: Rect, buffer: &mut Buffer, now: Instant,
     let border = Style::new().fg(theme::effort(app.footer.effort));
     put(buffer, area, y, &top_border(app, width, border, now));
     y = y.saturating_add(1);
-    app.prompt.render(
-        Rect {
-            y,
-            height: prompt,
-            ..area
+    if let Some(lines) = picker {
+        for line in lines {
+            put(buffer, area, y, &line);
+            y = y.saturating_add(1);
         }
-        .intersection(area),
-        buffer,
-    );
-    y = y.saturating_add(prompt);
+    } else {
+        app.prompt.render(
+            Rect {
+                y,
+                height: prompt,
+                ..area
+            }
+            .intersection(area),
+            buffer,
+        );
+        y = y.saturating_add(prompt);
+    }
     put(buffer, area, y, &Line::styled("─".repeat(width), border));
     y = y.saturating_add(1);
     for line in footer::lines(&app.footer, &app.totals, width, wall) {
@@ -123,7 +136,7 @@ fn waiting(app: &App, width: usize) -> Vec<Line<'static>> {
     let mut lines: Vec<Line<'static>> = now
         .chain(end)
         .map(|(kind, text)| {
-            let text = clean(text).replace('\n', " ");
+            let text = text::line(text);
             let line = truncate(&format!("{kind}: {text}"), width.saturating_sub(1));
             Line::styled(format!(" {line}"), style)
         })

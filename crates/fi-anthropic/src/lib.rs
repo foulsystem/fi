@@ -152,7 +152,7 @@ pub enum AnthropicError {
 }
 
 /// A model of the Claude API.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Anthropic {
     client: anthropic::Client,
     model: String,
@@ -197,6 +197,11 @@ impl Anthropic {
         self
     }
 
+    /// The model the next requests ask for.
+    pub fn set_model(&mut self, model: impl Into<String>) {
+        self.model = model.into();
+    }
+
     /// Whether its requests are paid by a subscription.
     #[must_use]
     pub fn subscription(&self) -> bool {
@@ -226,6 +231,20 @@ impl Anthropic {
             ..Self::new(client, model)
         })
     }
+}
+
+/// The model of the last response of Claude among `entries`, which are oldest first: with a key or
+/// a login. A response of another provider, as those of an imported session, does not count.
+pub fn last_model<'a>(entries: impl DoubleEndedIterator<Item = &'a Entry>) -> Option<&'a str> {
+    entries.rev().find_map(|entry| {
+        if let Entry::Assistant { ref origin, .. } = *entry
+            && [ID, LOGIN_ID].contains(&origin.provider.as_str())
+        {
+            Some(origin.model.as_str())
+        } else {
+            None
+        }
+    })
 }
 
 impl Provider for Anthropic {

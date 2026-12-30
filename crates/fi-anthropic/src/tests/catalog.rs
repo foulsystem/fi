@@ -11,6 +11,7 @@ use std::{
 
 use anthropic::{StatusCode, transport::mock::RecordedRequest};
 use fi_core::Catalog as _;
+use serde_json::value::to_raw_value;
 
 use super::*;
 use crate::login::tests::{LATER, Scratch, stored};
@@ -122,4 +123,38 @@ fn each_price_is_of_one_model_and_size() {
             .iter()
             .any(|price| price.model == DEFAULT_MODEL)
     );
+}
+
+/// The details of a model that fi can use.
+fn details() -> serde_json::Value {
+    json!({
+        "max_tokens": 128_000_i32,
+        "capabilities": {
+            "effort": { "supported": true },
+            "thinking": { "types": { "adaptive": { "supported": true } } },
+        },
+    })
+}
+
+#[test]
+fn a_model_is_usable_with_all_that_every_request_asks_for() {
+    let usable = |details: serde_json::Value| Anthropic::usable(&to_raw_value(&details).unwrap());
+    assert!(usable(details()));
+    for (field, without) in [
+        ("/max_tokens", json!(127_999_i32)),
+        ("/capabilities/effort/supported", json!(false)),
+        (
+            "/capabilities/thinking/types/adaptive/supported",
+            json!(false),
+        ),
+        ("/max_tokens", json!(null)),
+        ("/capabilities/effort", json!(null)),
+        ("/capabilities/thinking", json!({})),
+        ("/capabilities", json!(null)),
+    ] {
+        let mut details = details();
+        *details.pointer_mut(field).unwrap() = without;
+        assert!(!usable(details), "{field}");
+    }
+    assert!(!usable(json!({})));
 }

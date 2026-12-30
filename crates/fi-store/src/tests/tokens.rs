@@ -126,11 +126,11 @@ fn a_branch_counts_what_follows_its_own_entries() {
     answer(&mut session, 150, 5);
     let ids = scratch.numbers(session.id());
 
-    session.branch(ids[1]).unwrap();
+    session.branch(Some(ids[1])).unwrap();
     append(&mut session, &["c"]);
     answer(&mut session, 130, 5);
     // Counted once: the count of an entry never changes.
-    session.branch(ids[2]).unwrap();
+    session.branch(Some(ids[2])).unwrap();
     answer(&mut session, 190, 5);
 
     assert_eq!(

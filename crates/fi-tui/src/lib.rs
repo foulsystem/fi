@@ -14,6 +14,7 @@ mod clipboard;
 mod diff;
 mod editor;
 mod footer;
+mod list;
 mod markdown;
 mod menu;
 mod print;
@@ -26,6 +27,7 @@ mod text;
 mod theme;
 mod tools;
 mod transcript;
+mod tree;
 mod turn;
 mod view;
 
@@ -35,7 +37,9 @@ use fi_core::{Effort, Entry, Event};
 
 pub use crate::{
     footer::Footer,
+    list::{ModelRow, SessionRow},
     term::{Error, restore, run},
+    tree::TreeEntry,
 };
 
 /// What the UI is told.
@@ -75,6 +79,22 @@ pub enum Update {
     },
     /// The files of the working directory, asked for by [`Command::Files`].
     Files(Vec<String>),
+    /// The sessions, asked for by [`Command::Sessions`].
+    Sessions(Vec<SessionRow>),
+    /// The models, asked for by [`Command::Models`].
+    Models {
+        /// Those that are stored.
+        models: Vec<ModelRow>,
+        /// The provider is still asked for them.
+        loading: bool,
+    },
+    /// The entries of the session on all its branches, asked for by [`Command::Tree`].
+    Tree {
+        /// In the order they were stored.
+        entries: Vec<TreeEntry>,
+        /// The number of the one the session stands at.
+        head: Option<i64>,
+    },
 }
 
 /// What the user asks for.
@@ -106,6 +126,18 @@ pub enum Command {
     StopShell,
     /// List the files of the working directory, as [`Update::Files`].
     Files,
+    /// List the sessions, as [`Update::Sessions`].
+    Sessions,
+    /// Carry on with this session.
+    Resume(i64),
+    /// List the models, as [`Update::Models`].
+    Models,
+    /// Ask this model from the next prompt on.
+    Model(String),
+    /// Show the entries of the session, as [`Update::Tree`].
+    Tree,
+    /// Go back to after the entry of this number, or before the first one.
+    Branch(Option<i64>),
     /// The UI ends.
     Quit,
 }

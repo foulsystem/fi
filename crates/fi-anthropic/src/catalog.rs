@@ -11,9 +11,12 @@ use anthropic::{
     types::models::{ModelInfo, ModelListParams},
 };
 use fi_core::{Catalog, Model, Price};
-use serde_json::value::to_raw_value;
+use serde::Deserialize;
+use serde_json::value::{RawValue, to_raw_value};
 
-use crate::{Anthropic, AnthropicError, Credential, ID, claude_code, prices::PRICES};
+use crate::{
+    Anthropic, AnthropicError, Credential, ID, claude_code, prices::PRICES, request::MAX_TOKENS,
+};
 
 /// How long one try to list the models waits: without a network, the stored list is printed.
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -43,6 +46,47 @@ impl Catalog for Anthropic {
             .map_err(AnthropicError::Request)?;
         listed.iter().map(model).collect()
     }
+
+    fn usable(details: &RawValue) -> bool {
+        serde_json::from_str(details.get()).is_ok_and(
+            |Details {
+                 max_tokens,
+                 capabilities,
+             }| {
+                max_tokens >= MAX_TOKENS
+                    && capabilities.effort.supported
+                    && capabilities.thinking.types.adaptive.supported
+            },
+        )
+    }
+}
+
+/// What [`Anthropic::usable`] reads of the details of a model: what every request asks for.
+#[derive(Deserialize)]
+struct Details {
+    max_tokens: i64,
+    capabilities: Capabilities,
+}
+
+#[derive(Deserialize)]
+struct Capabilities {
+    effort: Supported,
+    thinking: Thinking,
+}
+
+#[derive(Deserialize)]
+struct Thinking {
+    types: ThinkingTypes,
+}
+
+#[derive(Deserialize)]
+struct ThinkingTypes {
+    adaptive: Supported,
+}
+
+#[derive(Deserialize)]
+struct Supported {
+    supported: bool,
 }
 
 /// A model of the API, in neutral words.

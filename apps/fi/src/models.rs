@@ -74,7 +74,7 @@ fn table(models: &[ListedModel]) -> String {
 }
 
 /// The cells of one model.
-fn row(model: &ListedModel) -> [String; 6] {
+pub(crate) fn row(model: &ListedModel) -> [String; 6] {
     let unknown = || "?".to_owned();
     let context = model.context_window.map_or_else(unknown, |tokens| {
         if tokens >= 1_000_000 && tokens % 1_000_000 == 0 {
@@ -130,6 +130,7 @@ mod tests {
             retires: retires.map(str::to_owned),
             price,
             fetched_at: SystemTime::UNIX_EPOCH,
+            details: serde_json::value::RawValue::NULL.to_owned(),
         };
         let models = [
             model(

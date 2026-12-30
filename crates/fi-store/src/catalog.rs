@@ -6,12 +6,13 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use fi_core::{Cost, Model, Price};
+use fi_core::{Cost, Model, Money, Price};
+use serde_json::value::RawValue;
 
 use crate::{Store, StoreError};
 
 /// A stored model, with what it costs today.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct ListedModel {
     /// The name it is asked by.
     pub id: String,
@@ -26,6 +27,8 @@ pub struct ListedModel {
     pub price: Option<(u64, u64)>,
     /// When the provider listed it.
     pub fetched_at: SystemTime,
+    /// All that the provider said of it, as it said it.
+    pub details: Box<RawValue>,
 }
 
 /// The time `millis` milliseconds after 1970.
@@ -60,6 +63,22 @@ impl Store {
     /// When it cannot be read.
     pub fn cost(&self, session: i64) -> Result<Cost, StoreError> {
         self.database.cost(session)
+    }
+
+    /// What writing `tokens` to the cache of `model` costs now, to be kept for `lifetime`: at the
+    /// price for a prompt of that size. `None` when the price is not known.
+    ///
+    /// # Errors
+    ///
+    /// When it cannot be read.
+    pub fn cache_write(
+        &self,
+        provider: &str,
+        model: &str,
+        tokens: u64,
+        lifetime: Duration,
+    ) -> Result<Option<Money>, StoreError> {
+        self.database.cache_write(provider, model, tokens, lifetime)
     }
 
     /// The stored models of `provider`, the latest first.

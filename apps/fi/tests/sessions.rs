@@ -212,6 +212,16 @@ fn grows(requests: &[String]) -> bool {
         .all(|(one, next)| next.get().starts_with(one.get().strip_suffix(']').unwrap()))
 }
 
+/// The model that a request asks for.
+fn model(request: &str) -> String {
+    let request: Value = serde_json::from_str(request).unwrap();
+    request
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_owned()
+}
+
 /// The lines of the file the tests read.
 fn thirty_lines() -> String {
     let lines: Vec<String> = (1_u8..=30)
