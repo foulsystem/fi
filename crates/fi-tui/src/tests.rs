@@ -64,7 +64,7 @@ impl Window {
     }
 
     fn update(&mut self, update: Update) {
-        self.app.update(update, self.now);
+        self.app.update(update, self.now, self.wall);
     }
 
     fn event(&mut self, event: Event) {

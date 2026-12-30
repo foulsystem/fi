@@ -3,7 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::VecDeque,
     convert::Infallible,
     env, fs, future,
     path::{Path, PathBuf},
@@ -21,7 +21,7 @@ use fi_store::{Places, Record, Session, Store};
 use serde_json::value::RawValue;
 use tokio::sync::{mpsc, watch};
 
-use super::{HEADER, Limits, context_tokens, requested, view};
+use super::{HEADER, Limits, Sent, context_tokens, last_sent, requested, view};
 use crate::{Extended, Queue, Toolbox, User, Workspace, prompt};
 
 const HOUR: Duration = Duration::from_hours(1);
@@ -185,29 +185,112 @@ fn a_context_passes_above_its_limit_or_the_idle_one_when_the_cache_is_cold() {
 }
 
 #[test]
-fn each_model_has_the_time_of_its_last_request_since_the_compaction() {
+fn the_requests_since_the_compaction_are_those_a_cache_may_hold() {
     let at = |seconds| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
     let user = || Entry::User(vec![text("go")]);
+    let sent = |model: &str, effort, seconds| Sent {
+        model: model.to_owned(),
+        effort,
+        at: at(seconds),
+    };
     let mut history = vec![
         record(1, 100, user()),
         // A cache lasts from the start of the request, not from the response.
         record(2, 150, asked("a", Vec::new(), 1000)),
-        record(3, 200, user()),
-        record(4, 250, asked("b", Vec::new(), 2000)),
-        record(5, 300, user()),
+        record(3, 190, Entry::Effort(Effort::Low)),
+        record(4, 200, user()),
+        record(5, 250, asked("b", Vec::new(), 2000)),
+        record(6, 300, user()),
     ];
-    assert_eq!(requested(&history[..1]), HashMap::new());
+    assert_eq!(requested(&history[..1]), Vec::new());
     assert_eq!(context_tokens(&history[..1]), None);
-    let both = [("a".to_owned(), at(100)), ("b".to_owned(), at(200))];
-    assert_eq!(requested(&history), HashMap::from(both));
+    let both = [sent("a", None, 100), sent("b", Some(Effort::Low), 200)];
+    assert_eq!(requested(&history), both);
     assert_eq!(context_tokens(&history), Some(2000));
-    history.push(record(6, 350, compaction()));
-    assert_eq!(requested(&history), HashMap::new());
+    history.push(record(7, 350, compaction()));
+    assert_eq!(requested(&history), Vec::new());
     assert_eq!(context_tokens(&history), None);
 }
 
+#[test]
+fn a_cache_is_read_by_its_model_and_by_its_effort_when_that_counts() {
+    let at = |seconds| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
+    let sent = [
+        ("m", Effort::Low, 100),
+        ("m", Effort::High, 200),
+        ("other", Effort::Low, 300),
+    ];
+    let sent = sent.map(|(model, effort, seconds)| Sent {
+        model: model.to_owned(),
+        effort: Some(effort),
+        at: at(seconds),
+    });
+    for (same_effort, effort, expected) in [
+        (false, Effort::Low, Some(200)),
+        (false, Effort::Max, Some(200)),
+        (true, Effort::Low, Some(100)),
+        (true, Effort::High, Some(200)),
+        (true, Effort::Max, None),
+    ] {
+        let provider = Script {
+            turns: Mutex::default(),
+            same_effort,
+        };
+        let last = last_sent(&sent, &provider, Some(effort));
+        assert_eq!(last, expected.map(at), "{same_effort} {effort:?}");
+    }
+    let provider = script(Vec::new());
+    assert_eq!(last_sent(&sent[2..], &provider, Some(Effort::Low)), None);
+}
+
+#[test]
+fn a_change_of_effort_compacts_from_the_idle_limit_when_it_loses_the_cache() {
+    for (same_effort, effort, compacts) in [
+        (true, Effort::Low, true),
+        (true, Effort::High, false),
+        (false, Effort::Low, false),
+    ] {
+        let (mut session, tools, dir) = scratch("effort");
+        for entry in [
+            Entry::Effort(Effort::High),
+            Entry::User(vec![text("go")]),
+            assistant(Vec::new(), 1000),
+            Entry::Effort(effort),
+        ] {
+            session.append(&entry).unwrap();
+        }
+        let provider = Script {
+            turns: Mutex::default(),
+            same_effort,
+        };
+        let limits = Limits {
+            turns: 9,
+            limit: 1000,
+            idle_limit: 999,
+            cache_lifetime: HOUR,
+        };
+        let (events, _shown) = mpsc::unbounded_channel();
+        super::when_passed(&mut session, &tools, &provider, limits, &events).unwrap();
+        let context = session.context().unwrap();
+        let compacted = matches!(context[0], Entry::Compaction(_));
+        assert_eq!(compacted, compacts, "{same_effort} {effort:?}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
 /// Gives its turns in order.
-struct Script(Mutex<VecDeque<Turn>>);
+struct Script {
+    turns: Mutex<VecDeque<Turn>>,
+    /// Whether its cache only holds for one effort.
+    same_effort: bool,
+}
+
+fn script(turns: Vec<Turn>) -> Script {
+    Script {
+        turns: Mutex::new(turns.into()),
+        same_effort: false,
+    }
+}
 
 impl Provider for Script {
     type Error = Infallible;
@@ -220,12 +303,16 @@ impl Provider for Script {
         "m"
     }
 
+    fn cache_needs_same_effort(&self) -> bool {
+        self.same_effort
+    }
+
     fn turn(
         &self,
         _: Request<'_>,
         _: &Events,
     ) -> impl Future<Output = Result<Turn, Infallible>> + Send {
-        future::ready(Ok(self.0.lock().unwrap().pop_front().unwrap()))
+        future::ready(Ok(self.turns.lock().unwrap().pop_front().unwrap()))
     }
 }
 
@@ -280,7 +367,7 @@ async fn run(
         tools,
         extensions: &extensions,
     };
-    let provider = Script(Mutex::new(turns.into()));
+    let provider = script(turns);
     let message = message.map(|text| text.to_owned().into());
     prompt(
         &provider,

@@ -196,7 +196,7 @@ impl App {
     }
 
     /// Takes what fi says.
-    pub(crate) fn update(&mut self, update: Update, now: Instant) {
+    pub(crate) fn update(&mut self, update: Update, now: Instant, wall: SystemTime) {
         match update {
             Update::Entries(entries) => self.entries(&entries, now),
             Update::Event(event) => self.event(event, now),
@@ -273,7 +273,7 @@ impl App {
             Update::Context { rows, compaction } => {
                 if let Some(Picker::Context(ref mut list)) = self.picker {
                     let tokens = rows.iter().map(|row| row.tokens).sum();
-                    let limit = self.footer.limit_at(Some(tokens), SystemTime::now());
+                    let limit = self.footer.limit_at(Some(tokens), wall);
                     list.hold(rows, compaction, limit);
                 }
             }
@@ -846,12 +846,13 @@ impl App {
 
     /// Goes to the effort above, and from the most to the least.
     fn next_effort(&mut self) -> Vec<Effect> {
-        let mut efforts = Effort::ALL.into_iter().cycle();
-        let current = self.footer.effort;
-        let next = efforts
-            .find(|&effort| effort == current)
-            .and(efforts.next());
-        next.map_or_else(Vec::new, |effort| self.set_effort(effort))
+        self.set_effort(match self.footer.effort {
+            Effort::Low => Effort::Medium,
+            Effort::Medium => Effort::High,
+            Effort::High => Effort::Xhigh,
+            Effort::Xhigh => Effort::Max,
+            Effort::Max => Effort::Low,
+        })
     }
 
     /// Takes `effort` from the next prompt on.

@@ -27,6 +27,11 @@ pub trait Provider {
     /// The model that answers, as the provider names it.
     fn model(&self) -> &str;
 
+    /// Whether its cache only holds for the effort it was written with. Not by default.
+    fn cache_needs_same_effort(&self) -> bool {
+        false
+    }
+
     /// Asks for one response. Dropping the future cancels the request.
     fn turn(
         &self,

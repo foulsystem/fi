@@ -604,7 +604,7 @@ All of this section lives in `fi-anthropic`. No other crate knows a Claude heade
 - API version `2026-10-21`, the only one the SDK has types for. A test fails when an update of the SDK changes it.
 - Retries are done by `fi-anthropic`, with those of the SDK turned off: the SDK does not show its waits, and does not retry a reply that broke while streaming. An error the SDK calls retryable is tried again up to 8 times, after 1 s, doubled each time up to 30 s, or after the delay the API asks for. When the API asks for more than 60 s, fi stops and says how long. Each wait is shown. Nothing of a broken reply is stored, and the next try prints its text from the start.
 - Default model `claude-opus-5-6`, adaptive thinking. It is asked for in readable form, `display: "summarized"`, which the newest models leave out otherwise. It goes out as events and stays in `native`; `parts` never holds it.
-- Effort: the first `Effort` entry of the context is the top-level value. A later one is a `system` message with empty `content` and `output_config.effort`, beta `mid-conversation-output-config-2026-07-01`.
+- Effort: the first `Effort` entry of the context is the top-level value. A later one is a `system` message with empty `content` and `output_config.effort`, beta `mid-conversation-output-config-2026-07-01`. Older models, those of `ONE_EFFORT`, refuse that: they get the last `Effort` as the top-level value, and Opus 4.6 and Sonnet 4.6, which do not know `xhigh`, get `high` for it.
 - Web: `web_search` and `web_fetch` are ordinary tools of fi. `fi-anthropic` implements them with a side request to `web.model`, which calls Anthropic's own web tool. See [Tools](#tools).
 - Tool input is streamed as it is written (`eager_input_streaming`), as pi does. The API then no longer checks that it is valid JSON; the SDK hands over broken input as `{"INVALID_JSON": "…"}`, which the tool refuses like any wrong argument.
 - Many tools: when some tools are marked `deferred`, `fi-anthropic` sends them with `defer_loading` and adds Anthropic's tool search tool. Claude then sees a definition only after searching for it.
@@ -615,7 +615,7 @@ Reading a token from the cache costs 5% of its price on Opus and Sonnet 5.6, so 
 
 - **Three breakpoints.** The top-level `cache_control` moves forward with the conversation. One after the tools is shared by all sessions of a model, and one after the system prompt by those with the same prompt, so a new or a compacted session does not write them again.
 - **Kept for 1 hour** (`anthropic.cache`). Writing costs 2x instead of 1.25x, but waiting for the user or for a long command does not lose the cache.
-- **Nothing varies during a session** except `messages` and `diagnostics`: same model, `max_tokens`, betas, effort at the top level, `system` and `tools`. The system prompt holds no date.
+- **Nothing varies during a session** except `messages` and `diagnostics`: same model, `max_tokens`, betas, effort at the top level, `system` and `tools`. The system prompt holds no date. The exception is a change of effort on a model that only takes it at the top level.
 - **Every request names the previous response** in `diagnostics`. When Anthropic answers that the start of the request changed, fi prints it. Since fi is append-only, that is a bug, except after a change of model.
 - **Every prompt ends with its token counts**, cached ones apart.
 
@@ -672,7 +672,7 @@ Runs after `Results` or before a new `User`, when the last response's input + ca
 | `vcc` (default) | fi builds a view from the stored entries: no model call, any provider |
 | `provider` | the provider writes a summary; for Anthropic, beta `compact-2026-09-04`. Needs a `compact` method on `Provider`, added in step 16 |
 
-**After a pause, or for another model.** Each model has its own cache. When a new prompt goes to a model whose cache has expired, or that got no request since the last compaction, the whole context must be written again at full price. fi then compacts from `compaction.idle_limit` instead, because the smaller view is what gets written. The lifetime counts from the start of the last request to that model, not from its end.
+**After a pause, or for another model.** Each model has its own cache. When a new prompt goes to a model whose cache has expired, or that got no request since the last compaction, the whole context must be written again at full price. fi then compacts from `compaction.idle_limit` instead, because the smaller view is what gets written. The lifetime counts from the start of the last request to that model, not from its end. On a model that only takes the effort at the top level, a request at another effort does not count either: `Provider::cache_needs_same_effort` says so.
 
 An `Effort` entry with the current effort follows every compaction, since the context starts there.
 

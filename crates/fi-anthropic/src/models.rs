@@ -13,7 +13,7 @@ use anthropic::{
     Timestamp,
     types::models::{ModelInfo, ModelListParams},
 };
-use fi_core::{Catalog, Model, Price};
+use fi_core::{Catalog, Effort, Model, Price};
 use serde::Deserialize;
 use serde_json::value::{RawValue, to_raw_value};
 
@@ -54,12 +54,10 @@ impl Catalog for Anthropic {
     fn usable(details: &RawValue) -> bool {
         serde_json::from_str(details.get()).is_ok_and(
             |Details {
-                 id,
                  max_tokens,
                  capabilities,
              }| {
-                !ONE_EFFORT.contains(&id.as_str())
-                    && max_tokens >= MAX_TOKENS
+                max_tokens >= MAX_TOKENS
                     && capabilities.effort.supported
                     && capabilities.thinking.types.adaptive.supported
             },
@@ -67,8 +65,25 @@ impl Catalog for Anthropic {
     }
 }
 
-/// The models that refuse a change of effort inside a conversation, which the API does not say of
-/// them. All later ones take it.
+/// Whether `model` refuses a change of effort inside a conversation. The effort of its requests is
+/// then the top-level one alone, and a change of that may lose the whole cache.
+pub(crate) fn one_effort(model: &str) -> bool {
+    ONE_EFFORT.contains(&model)
+}
+
+/// `level`, or the one below it when `model` does not know it.
+pub(crate) fn taken(model: &str, level: Effort) -> Effort {
+    if level == Effort::Xhigh && NO_XHIGH.contains(&model) {
+        Effort::High
+    } else {
+        level
+    }
+}
+
+/// The models that do not know [`Effort::Xhigh`].
+const NO_XHIGH: [&str; 2] = ["claude-opus-4-6", "claude-sonnet-4-6"];
+
+/// Those of [`one_effort`], which the API does not say of them. All later ones take a change.
 const ONE_EFFORT: [&str; 8] = [
     "claude-fable-5",
     "claude-mythos-5",
@@ -83,7 +98,6 @@ const ONE_EFFORT: [&str; 8] = [
 /// What [`Anthropic::usable`] reads of the details of a model: what every request asks for.
 #[derive(Deserialize)]
 struct Details {
-    id: String,
     max_tokens: i64,
     capabilities: Capabilities,
 }
