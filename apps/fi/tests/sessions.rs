@@ -529,6 +529,30 @@ fn the_first_command_of_a_continued_session_says_its_shell_is_new() {
 }
 
 #[test]
+fn a_continued_session_keeps_its_effort() {
+    let sandbox = Sandbox::new("effort");
+    let config = sandbox.root.join("config/fi/config.toml");
+    fs::write(&config, "effort = \"low\"").unwrap();
+    sandbox.session();
+    fs::write(&config, "effort = \"max\"").unwrap();
+    let (code, said, requests) = sandbox.answered(&mut sandbox.fi(&["-c", "again"]), &[done()]);
+    assert_eq!(code, Some(0_i32), "{said}");
+    assert!(
+        said.starts_with("session 1, API key, low effort\n"),
+        "{said}"
+    );
+    let request: Value = serde_json::from_str(requests.first().unwrap()).unwrap();
+    assert_eq!(request.pointer("/output_config/effort").unwrap(), "low");
+    assert!(!sandbox.entries().contains("max"), "{}", sandbox.entries());
+
+    let (code, said, _) = sandbox.answered(&mut sandbox.fi(&["new"]), &[done()]);
+    assert_eq!(code, Some(0_i32), "{said}");
+    assert!(said.starts_with("session 2, API key\n"), "{said}");
+    assert!(sandbox.ended(&["entries", "2"]).1.contains("max"));
+    sandbox.remove();
+}
+
+#[test]
 fn a_refused_resume_sends_and_stores_nothing() {
     let sandbox = Sandbox::new("refused");
     let none = format!("error: no session in {}\n", sandbox.work.display());
