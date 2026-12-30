@@ -18,12 +18,13 @@ use fi_core::{Effort, Entry, Foreign, Reported};
 use uuid::Uuid;
 
 use super::{
-    Database, counted, erase, millis,
+    Database, counted, erase, machine_of, millis,
     project::project_of,
     records::{failed, lasted, word},
     schema::{entry, request, session},
+    time,
 };
-use crate::{Emit, Ending, Source, StoreError, derived, tagged};
+use crate::{Emit, Ending, Source, StoreError, derived, machine::Machine, tagged};
 
 /// An imported session that is stored.
 pub(crate) struct Known {
@@ -103,6 +104,7 @@ impl Database {
                 return Err(Aborted::Taken);
             }
             let project: i64 = project(connection, source)?;
+            let machine = machine_of(connection, Machine::this().as_ref(), time())?;
             let created_at: i64 = millis(source.created_at);
             diesel::insert_into(session::table)
                 .values((
@@ -116,6 +118,7 @@ impl Database {
                     session::last_active_at.eq(created_at),
                     session::system.eq(""),
                     session::tools.eq("[]"),
+                    session::machine.eq(machine),
                 ))
                 .execute(connection)?;
             fill(connection, number, created_at, read)

@@ -974,6 +974,10 @@ criteria = "safe-to-deploy"
 version = "0.8.1"
 criteria = "safe-to-deploy"
 
+[[exemptions.machine-uid]]
+version = "0.6.0"
+criteria = "safe-to-deploy"
+
 [[exemptions.matrixmultiply]]
 version = "0.3.11"
 criteria = "safe-to-deploy"
@@ -2140,6 +2144,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.windows-numerics]]
 version = "0.3.1"
+criteria = "safe-to-deploy"
+
+[[exemptions.windows-registry]]
+version = "0.6.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.windows-registry]]

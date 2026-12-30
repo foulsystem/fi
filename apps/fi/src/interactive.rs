@@ -36,7 +36,7 @@ use tokio::{
 use self::shell::Shell;
 use crate::{
     CANCELLED, FiError, Kept, Place, Stored, capped, carry_on, config, described, interrupt, kept,
-    models, stops, trust,
+    models, open_store, stops, trust,
 };
 
 /// Said when the UI asks for what has to wait, before it knows that fi works.
@@ -362,7 +362,7 @@ struct App {
 
 /// Runs the UI until the user quits or a signal asks to stop, then says how to go on.
 pub(crate) async fn run(start: Interactive) -> Result<ExitCode, FiError> {
-    let store = Store::open(&start.place.data)?;
+    let store = open_store(&start.place.data)?;
     let (signal, signalled) = watch::channel(false);
     // Before the UI takes the terminal, so that a `kill` meanwhile gives it back.
     tokio::spawn(interrupt(stops(true).map_err(FiError::Signals)?, signal));

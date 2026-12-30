@@ -329,7 +329,7 @@ async fn run(args: Args) -> Result<ExitCode, FiError> {
 
 /// The store in `data`, with the prices that this fi knows.
 fn open_store(data: &Path) -> Result<Store, FiError> {
-    let store = Store::open(data)?;
+    let store = Store::open(data)?.built_from(option_env!("FI_COMMIT"));
     store.set_prices(Anthropic::NAME, Anthropic::PRICES)?;
     Ok(store)
 }

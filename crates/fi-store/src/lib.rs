@@ -8,6 +8,7 @@ mod catalog;
 mod derived;
 mod entries;
 mod import;
+mod machine;
 mod project;
 mod search;
 mod sqlite;
@@ -289,6 +290,15 @@ impl Store {
             data: dir.to_owned(),
             sessions,
         })
+    }
+
+    /// Stores with each request that this fi was built from `commit`, when that is known.
+    #[must_use]
+    pub fn built_from(self, commit: Option<&'static str>) -> Self {
+        Self {
+            database: self.database.built_from(commit),
+            ..self
+        }
     }
 
     /// Creates a session, with what starts every one of its requests, in the project of `places`.
@@ -1567,9 +1577,9 @@ mod tests {
         fs::create_dir_all(&scratch.path).unwrap();
         scratch
             .database()
-            .batch_execute("pragma user_version = 4")
+            .batch_execute("pragma user_version = 5")
             .unwrap();
-        let (error, newer) = (Store::open(&scratch.path).unwrap_err(), 4);
+        let (error, newer) = (Store::open(&scratch.path).unwrap_err(), 5);
         assert!(
             matches!(error, StoreError::Version { found, .. } if found == newer),
             "{error:?}"

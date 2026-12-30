@@ -9,13 +9,14 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use diesel::connection::SimpleConnection as _;
 use fi_core::{
     Effort, Entry, ErrorName, Failure, Foreign, Money, Origin, Part, ProviderId, Reported, Stop,
     Tokens, ToolSpec, Usage,
 };
 
 use super::{Places, Scratch, append, derived::texts, raw, text};
-use crate::{Emit, Ending, Imported, Source, StoreError};
+use crate::{Emit, Ending, Imported, Source, StoreError, machine::Machine};
 
 /// The time `second` seconds after the start of the sessions.
 fn time(second: u64) -> SystemTime {
@@ -295,6 +296,34 @@ fn a_session_that_fi_continued_stays() {
     assert_eq!(import(&scratch, "a", &grown).unwrap(), Imported::Kept(1));
     assert_eq!(written.kinds.len(), 2);
     assert!(!scratch.store().resume(1).unwrap().is_foreign());
+}
+
+#[test]
+fn a_session_is_of_the_machine_it_was_stored_on() {
+    let scratch = Scratch::new("import-machine");
+    // A container may have no id, and its sessions have no machine then.
+    let this: Vec<String> = Machine::this().map(|this| this.uid).into_iter().collect();
+    let seen = "select uid as value from machine where last_seen > 0";
+    let unseen = || {
+        let forget = "update machine set last_seen = 0";
+        scratch.database().batch_execute(forget).unwrap();
+    };
+    import(&scratch, "a", &Rows::texts(&["one"])).unwrap();
+    assert_eq!(texts(&scratch, seen), this);
+    unseen();
+    drop(scratch.session());
+    assert_eq!(texts(&scratch, seen), this);
+    unseen();
+    drop(scratch.store().resume(2).unwrap());
+    assert_eq!(texts(&scratch, seen), this);
+    unseen();
+    let mut foreign = scratch.store().resume(1).unwrap();
+    foreign.adopt("system", &[]).unwrap();
+    assert_eq!(texts(&scratch, seen), this);
+    let machines = "select concat(m.uid) as value from session s \
+                    left join machine m on m.id = s.machine order by s.id";
+    let uid = this.first().cloned().unwrap_or_default();
+    assert_eq!(texts(&scratch, machines), [uid.clone(), uid]);
 }
 
 #[test]

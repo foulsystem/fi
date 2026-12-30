@@ -376,6 +376,15 @@ You asked on 2026-12-29 for projects, commits, exact times, tokens for each mess
 
 **Models.** Anthropic's list works with a subscription login: 18 models in 0.3 s, with context, effort levels and retirement, but without prices. fi ships the prices. tokenmtr downloads a public list, which is more code and more network than fi needs.
 
+**Machines.** You asked on 2026-12-30 for the machine of each session, with [machine-uid](https://github.com/Hanaasagi/machine-uid), to compare several and to prepare for Postgres.
+
+- A column of `session` is enough: a session needs its directory and its saved outputs, so it stays on one machine.
+- The id is stored as the system gives it, which was your choice over a hash, so that it matches other tools. Its documentation asks to keep it confidential: think of it before a database is shared.
+- Debian and Alpine images have no id. Those of Ubuntu and Fedora have an empty file, which the crate returns as an id. fi stores no machine then, else all such containers would be one.
+- With Postgres, `project_location` will need the machine too: one path can be two repositories on two machines.
+
+**Builds.** The version was stored once for each session and is always `0.0.0`. Each request now has the version and the commit of fi, so that the cost before and after a change can be compared.
+
 **Search.** 23,470 texts of pi's users and models, 16.6 MB:
 
 | FTS5 table | Size | Built in | Search |

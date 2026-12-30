@@ -10,7 +10,7 @@ use diesel::{ExpressionMethods as _, QueryDsl as _, QueryResult, RunQueryDsl as 
 use fi_core::{Effort, Failure, Stop, ToolRun, Try};
 
 use super::{
-    Journal, millis,
+    FI, Journal, millis,
     schema::{request, session, tool_call},
 };
 use crate::StoreError;
@@ -23,6 +23,7 @@ impl Journal {
             .iter()
             .rposition(|made| made.ended.is_ok())
             .filter(|_| replied);
+        let commit = self.connection.commit;
         self.connection
             .get()
             .immediate_transaction(|connection| {
@@ -70,6 +71,7 @@ impl Journal {
                                 request::cache_miss_tokens
                                     .eq(miss.and_then(|miss| miss.tokens).map(count)),
                             ),
+                            (request::fi_version.eq(FI), request::fi_commit.eq(commit)),
                         ))
                         .execute(connection)?;
                 }

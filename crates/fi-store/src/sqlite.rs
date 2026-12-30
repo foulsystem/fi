@@ -15,6 +15,7 @@ mod search;
 mod v1;
 mod v2;
 mod v3;
+mod v4;
 
 use std::{
     cell::{RefCell, RefMut},
@@ -45,15 +46,15 @@ use uuid::Uuid;
 
 use self::{
     project::{commit_of, project_of},
-    schema::{entry, project as projects, session},
+    schema::{entry, machine as machines, project as projects, session},
 };
 use crate::{
     Commit, LOCK, ListedSession, NewSession, Places, Row, SESSIONS, StoreError, Stored,
-    catalog::since_1970, derived, entries,
+    catalog::since_1970, derived, entries, machine::Machine,
 };
 
 /// The version this fi reads, kept in `user_version`.
-const VERSION: i64 = 3;
+const VERSION: i64 = 4;
 
 /// What `session.fi_version` says of this fi.
 const FI: &str = env!("CARGO_PKG_VERSION");
@@ -116,12 +117,16 @@ pub(crate) struct Journal {
 }
 
 /// Diesel changes the connection even to read, which callers need not know.
-struct Connection(RefCell<SqliteConnection>);
+struct Connection {
+    sqlite: RefCell<SqliteConnection>,
+    /// The commit this fi was built from.
+    commit: Option<&'static str>,
+}
 
 impl Connection {
     /// The connection, for one query or transaction.
     fn get(&self) -> RefMut<'_, SqliteConnection> {
-        self.0.borrow_mut()
+        self.sqlite.borrow_mut()
     }
 }
 
@@ -219,7 +224,15 @@ impl Database {
         connection
             .batch_execute("pragma journal_mode = wal")
             .map_err(|source| failed(source.into()))?;
-        Ok(Self(Connection(RefCell::new(connection))))
+        Ok(Self(Connection {
+            sqlite: RefCell::new(connection),
+            commit: None,
+        }))
+    }
+
+    /// Stores with each request that this fi was built from `commit`.
+    pub(crate) fn built_from(self, commit: Option<&'static str>) -> Self {
+        Self(Connection { commit, ..self.0 })
     }
 
     /// The highest number of a session of the database, or 0.
@@ -288,16 +301,23 @@ impl Database {
 
     /// Records that session `id` is continued.
     pub(crate) fn resumed(&self, id: i64) -> Result<(), StoreError> {
-        sql_query(
-            "update session set last_active_at = ?, fi_version = coalesce(fi_version, ?) \
-             where id = ?",
-        )
-        .bind::<BigInt, _>(time())
-        .bind::<Text, _>(FI)
-        .bind::<BigInt, _>(id)
-        .execute(&mut *self.0.get())
-        .map(|_| ())
-        .map_err(|source| StoreError::Resume(source.into()))
+        self.0
+            .get()
+            .immediate_transaction(|connection| {
+                let now = time();
+                // The session stays of the machine it was made on.
+                machine_of(connection, Machine::this().as_ref(), now)?;
+                sql_query(
+                    "update session set last_active_at = ?, fi_version = coalesce(fi_version, ?) \
+                     where id = ?",
+                )
+                .bind::<BigInt, _>(now)
+                .bind::<Text, _>(FI)
+                .bind::<BigInt, _>(id)
+                .execute(connection)
+            })
+            .map(|_| ())
+            .map_err(|source: diesel::result::Error| StoreError::Resume(source.into()))
     }
 
     /// What session `id` is stored with.
@@ -421,6 +441,7 @@ impl Database {
                 let now = time();
                 let path = places.directory.as_deref().unwrap_or(cwd);
                 let project = project_of(connection, path, places.remote.as_deref(), now)?;
+                let machine = machine_of(connection, Machine::this().as_ref(), now)?;
                 diesel::insert_into(session::table)
                     .values((
                         session::id.eq(id),
@@ -432,6 +453,7 @@ impl Database {
                         session::last_active_at.eq(now),
                         session::system.eq(system),
                         session::tools.eq(tools),
+                        session::machine.eq(machine),
                     ))
                     .execute(connection)
             })
@@ -444,16 +466,22 @@ impl Journal {
     /// Gives a session of another agent what starts its requests, and records that fi continues
     /// it. `tools` are their specs, as JSON.
     pub(crate) fn adopt(&self, system: &str, tools: &str) -> Result<(), StoreError> {
-        diesel::update(session::table.find(self.session))
-            .set((
-                session::system.eq(system),
-                session::tools.eq(tools),
-                session::fi_version.eq(FI),
-                session::last_active_at.eq(time()),
-            ))
-            .execute(&mut *self.connection.get())
+        self.connection
+            .get()
+            .immediate_transaction(|connection| {
+                let now = time();
+                machine_of(connection, Machine::this().as_ref(), now)?;
+                diesel::update(session::table.find(self.session))
+                    .set((
+                        session::system.eq(system),
+                        session::tools.eq(tools),
+                        session::fi_version.eq(FI),
+                        session::last_active_at.eq(now),
+                    ))
+                    .execute(connection)
+            })
             .map(|_| ())
-            .map_err(|source| StoreError::Resume(source.into()))
+            .map_err(|source: diesel::result::Error| StoreError::Resume(source.into()))
     }
 
     /// The kind and body of each entry from the last compaction to the head, oldest first.
@@ -572,6 +600,36 @@ fn erase(id: i64) -> String {
          delete from tool_call where session = {id};
          delete from entry where session = {id};"
     )
+}
+
+/// The number of `machine`, which is stored when it is new, and is seen at `now`.
+fn machine_of(
+    connection: &mut SqliteConnection,
+    machine: Option<&Machine>,
+    now: i64,
+) -> QueryResult<Option<i64>> {
+    let Some(machine) = machine else {
+        return Ok(None);
+    };
+    // All but the id can change.
+    let seen = (
+        machines::name.eq(&machine.name),
+        machines::os.eq(machine.os),
+        machines::arch.eq(machine.arch),
+        machines::last_seen.eq(now),
+    );
+    diesel::insert_into(machines::table)
+        .values((
+            machines::uid.eq(&machine.uid),
+            machines::first_seen.eq(now),
+            seen,
+        ))
+        .on_conflict(machines::uid)
+        .do_update()
+        .set(seen)
+        .returning(machines::id)
+        .get_result(connection)
+        .map(Some)
 }
 
 /// A count of tokens to store: 0 is none.
@@ -765,6 +823,7 @@ fn upgrade(connection: &mut SqliteConnection, path: &Path) -> Result<i64, Upgrad
                 0 => v1::upgrade(connection)?,
                 1 => v2::upgrade(connection)?,
                 2 => v3::upgrade(connection)?,
+                3 => v4::upgrade(connection, Machine::this().as_ref())?,
                 _ => break,
             }
             version += 1;
