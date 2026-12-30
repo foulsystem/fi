@@ -6,7 +6,9 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use fi_core::{Cost, Journal as _, Model, Money, Price, ProviderId, Stop, Tokens, Try};
+use fi_core::{
+    Compaction, Cost, Entry, Journal as _, Model, Money, Price, ProviderId, Stop, Tokens, Try,
+};
 use serde_json::value::RawValue;
 
 use super::{Scratch, create, text};
@@ -241,4 +243,42 @@ fn writing_to_the_cache_has_the_price_of_its_lifetime_and_the_size_of_the_prompt
     }
     assert_eq!(store.cache_write("p", "other", 10, five).unwrap(), None);
     assert_eq!(store.cache_write("q", "m", 10, five).unwrap(), None);
+}
+
+#[test]
+fn the_cache_of_a_model_holds_its_last_request_until_it_expires_or_a_compaction() {
+    let scratch = Scratch::new("cached");
+    let mut session = scratch.session();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let ago = |minutes| {
+        let then = now.checked_sub(Duration::from_mins(minutes)).unwrap();
+        u64::try_from(then.as_millis()).unwrap()
+    };
+    let held = |read, five, hour| Tokens {
+        cache_read: read,
+        cache_write_5m: five,
+        cache_write_1h: hour,
+        ..tokens(7)
+    };
+    let tries = [
+        request("a", ago(30), held(1, 0, 0)),
+        request("a", ago(20), held(100, 20, 3)),
+        request("b", ago(10), held(5, 0, 0)),
+    ];
+    session.tries(&tries, false).unwrap();
+    let store = scratch.store();
+    let cached = |session, provider, model, minutes| {
+        let lifetime = Duration::from_mins(minutes);
+        store.cached(session, provider, model, lifetime).unwrap()
+    };
+    let id = session.id();
+    assert_eq!(cached(id, "p", "a", 60), 123);
+    assert_eq!(cached(id, "p", "b", 60), 5);
+    assert_eq!(cached(id, "p", "a", 15), 0);
+    assert_eq!(cached(id, "p", "c", 60), 0);
+    assert_eq!(cached(id, "q", "a", 60), 0);
+    assert_eq!(cached(id + 1, "p", "a", 60), 0);
+    let view = Entry::Compaction(Compaction::View("v".to_owned()));
+    session.append(&view).unwrap();
+    assert_eq!(cached(id, "p", "a", 60), 0);
 }
