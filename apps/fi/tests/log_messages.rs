@@ -139,7 +139,8 @@ async fn the_log_holds_no_thinking_and_no_message_that_waited() {
             | Event::Retry { .. }
             | Event::Usage(_)
             | Event::Compacted { .. }
-            | Event::CacheMiss { .. } => false,
+            | Event::CacheMiss { .. }
+            | Event::Refused { .. } => false,
         })
         .count();
     assert_eq!(marked, 5);

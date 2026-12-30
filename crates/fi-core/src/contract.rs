@@ -208,6 +208,13 @@ pub enum Event {
         /// About how many tokens were sent again.
         tokens: u64,
     },
+    /// The provider declined to answer, and may say why.
+    Refused {
+        /// The kind of request it declined, in the provider's words.
+        category: Option<String>,
+        /// Its explanation, which is not stable text.
+        explanation: Option<String>,
+    },
 }
 
 /// Where events go.

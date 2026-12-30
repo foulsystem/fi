@@ -53,6 +53,17 @@ impl Screen {
                 self.end_line()?;
                 eprintln!("cache lost: {reason}, about {tokens} tokens");
             }
+            Event::Refused {
+                category,
+                explanation,
+            } => {
+                self.end_line()?;
+                let category = category.as_deref().unwrap_or("no category");
+                match explanation {
+                    Some(explanation) => eprintln!("declined ({category}): {explanation}"),
+                    None => eprintln!("declined ({category})"),
+                }
+            }
         }
         Ok(())
     }

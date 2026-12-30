@@ -424,6 +424,16 @@ impl App {
             Event::CacheMiss { reason, tokens } => {
                 self.notice(format!("cache lost: {reason}, about {tokens} tokens"));
             }
+            Event::Refused {
+                category,
+                explanation,
+            } => {
+                let category = category.as_deref().unwrap_or("no category");
+                self.notice(match explanation {
+                    Some(explanation) => format!("declined ({category}): {explanation}"),
+                    None => format!("declined ({category})"),
+                });
+            }
         }
     }
 
