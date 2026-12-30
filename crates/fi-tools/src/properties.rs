@@ -51,20 +51,22 @@ proptest! {
     #[test]
     fn edits_give_what_replacing_from_the_end_gives(
         pieces in prop::collection::vec(("[a \n]{0,5}", "[a \n]{0,5}", "[b \n]{0,5}", any::<bool>()), 1..8),
+        always in any::<prop::sample::Index>(),
         first in any::<prop::sample::Index>(),
     ) {
         // Each piece is between marks that hold its number, so it is in the text once.
         let mut text = String::new();
         let mut chosen: Vec<(usize, Edit)> = Vec::new();
+        // One piece is always taken: proptest gives up when it has to drop too many cases.
+        let always = always.index(pieces.len());
         for (number, (before, body, new, taken)) in pieces.into_iter().enumerate() {
             text.push_str(&before);
             let old = format!("<{number}:{body}>");
-            if taken {
+            if taken || number == always {
                 chosen.push((text.len(), Edit { old: old.clone(), new }));
             }
             text.push_str(&old);
         }
-        prop_assume!(!chosen.is_empty());
         let mut expected = text.clone();
         for &(start, ref edit) in chosen.iter().rev() {
             expected.replace_range(start..start + edit.old.len(), &edit.new);

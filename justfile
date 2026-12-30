@@ -34,9 +34,10 @@ fmt:
 fmt-check:
     cargo fmt --all --check
 
-# Lint every target.
+# Lint every target, and the fuzz crate, which is a workspace of its own.
 clippy:
     cargo lint
+    cargo clippy -q --manifest-path fuzz/Cargo.toml --target-dir target --locked --message-format=short -- -D warnings
 
 # Fail on lifetime bounds (`'b: 'a`) and `for<'a>`, which no lint covers.
 lifetimes:
@@ -165,17 +166,18 @@ careful *args="--workspace": nightly-toolchain
     if [[ $# -eq 0 ]]; then set -- --workspace; fi
     cargo careful nextest run --target "$host" -Zcareful-sanitizer=address --locked "$@"
 
+# No sanitizer: fi has no `unsafe`. With it, and in one unit, `nu-command` alone takes over 20 minutes to build.
+fuzz_build := "--sanitizer none --codegen-units 16"
+
 # Fuzz a target of fuzz/fuzz_targets/ from its corpus. `fork` is the number of processes.
 fuzz target seconds="300" fork="0": nightly-toolchain
     #!/usr/bin/env bash
     set -euo pipefail
     export PATH="$(dirname "$(rustup which --toolchain {{ nightly }} rustc)"):$PATH"
     host="$(rustc -vV | sed -n 's/^host: //p')"
-    # Nushell keeps some lists for the whole process, which counts as a leak.
-    export ASAN_OPTIONS="${ASAN_OPTIONS:-detect_leaks=0}"
     cd fuzz
     mkdir -p "corpus/{{ target }}"
-    cargo fuzz run --target "$host" {{ target }} "corpus/{{ target }}" "seeds/{{ target }}" \
+    cargo fuzz run {{ fuzz_build }} --target "$host" {{ target }} "corpus/{{ target }}" "seeds/{{ target }}" \
         -- -max_total_time={{ seconds }} -fork={{ fork }}
 
 # Keep only the inputs of a corpus that add coverage.
@@ -185,7 +187,7 @@ fuzz-cmin target: nightly-toolchain
     export PATH="$(dirname "$(rustup which --toolchain {{ nightly }} rustc)"):$PATH"
     host="$(rustc -vV | sed -n 's/^host: //p')"
     cd fuzz
-    cargo fuzz cmin --target "$host" {{ target }} "corpus/{{ target }}"
+    cargo fuzz cmin {{ fuzz_build }} --target "$host" {{ target }} "corpus/{{ target }}"
 
 # Run the tests of the store under Valgrind, for SQLite. Linux only.
 valgrind:

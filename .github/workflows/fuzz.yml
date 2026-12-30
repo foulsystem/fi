@@ -81,7 +81,8 @@ jobs:
       matrix:
         target: ${{ fromJSON(needs.targets.outputs.targets) }}
     runs-on: ubuntu-26.04
-    timeout-minutes: 30
+    # A run that is cancelled saves no build cache, so the first one has to fit.
+    timeout-minutes: 60
     permissions:
       contents: read
     env:
