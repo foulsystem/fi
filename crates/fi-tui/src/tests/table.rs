@@ -349,7 +349,8 @@ fn a_table_of_100000_rows_opens_moves_and_sorts() {
     let table = numbered(100_000);
     let mut window = Window::new(80, 24);
     let started = Instant::now();
-    for _ in 0_u32..20 {
+    // Few rounds: AddressSanitizer makes each about eight times slower.
+    for _ in 0_u32..4 {
         window.update(Update::Tables(vec![table.clone()]));
         window.key(KeyCode::End);
         window.key(KeyCode::PageUp);
