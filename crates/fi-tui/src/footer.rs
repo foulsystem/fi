@@ -31,13 +31,28 @@ pub struct Footer {
     pub effort: Effort,
     /// The size of the context at which it is compacted.
     pub limit: u64,
+    /// The same, for a prompt sent when the cache does not hold it.
+    pub idle_limit: u64,
     /// What the requests of the session cost.
     pub cost: Cost,
     /// Whether they are paid by a subscription.
     pub subscription: bool,
-    /// Until when the cache of the provider holds the conversation. `None` before the first
-    /// response.
+    /// Until when the cache of the model holds the conversation. `None` before its first response
+    /// in it.
     pub cache: Option<SystemTime>,
+}
+
+impl Footer {
+    /// The size at which a context of `tokens` is compacted, if a prompt is sent at `wall`.
+    pub(crate) fn limit_at(&self, tokens: Option<u64>, wall: SystemTime) -> u64 {
+        let warm = self.cache.is_some_and(|until| until > wall);
+        // A context without a response is never compacted.
+        if warm || tokens.is_none_or(|tokens| tokens == 0) {
+            self.limit
+        } else {
+            self.limit.min(self.idle_limit)
+        }
+    }
 }
 
 impl Default for Footer {
@@ -48,6 +63,7 @@ impl Default for Footer {
             model: String::new(),
             effort: Effort::High,
             limit: 0,
+            idle_limit: 0,
             cost: Cost::default(),
             subscription: false,
             cache: None,
@@ -173,14 +189,15 @@ pub(crate) fn lines(
         left.push(' ');
     }
 
+    let limit = footer.limit_at(totals.context, wall);
     let share = totals
         .context
-        .and_then(|context| context.saturating_mul(1000).checked_div(footer.limit));
+        .and_then(|context| context.saturating_mul(1000).checked_div(limit));
     let percent = match share {
         Some(share) => format!("{}.{}%", share / 10, share % 10),
         None => "?".to_owned(),
     };
-    let context = format!("{percent}/{} (auto)", short(footer.limit));
+    let context = format!("{percent}/{} (auto)", short(limit));
     let color = match share {
         Some(901..) => theme::ERROR,
         Some(701..) => theme::WARNING,
@@ -245,7 +262,42 @@ mod tests {
             directory: "~/code".to_owned(),
             model: "opus-5-6".to_owned(),
             limit: 200_000,
+            idle_limit: 200_000,
             ..Footer::default()
+        }
+    }
+
+    #[test]
+    fn the_context_is_shown_against_the_idle_limit_once_the_cache_is_cold() {
+        let mut used = Totals::default();
+        used.add(Usage {
+            input: 139_000,
+            ..Usage::default()
+        });
+        let mut compacted = used;
+        compacted.compacted();
+        let until = UNIX_EPOCH + Duration::from_hours(1);
+        let before = until - Duration::from_secs(1);
+        for (totals, cache, wall, expected) in [
+            (used, Some(until), before, "69.5%/200k (auto) cache 1m "),
+            (
+                used,
+                Some(until),
+                until,
+                "139.0%/100k (auto) cache expired ",
+            ),
+            // A model that was not sent the context yet.
+            (used, None, before, "139.0%/100k (auto) "),
+            (compacted, None, before, "?/200k (auto) "),
+            (Totals::default(), None, before, "0.0%/200k (auto) "),
+        ] {
+            let footer = Footer {
+                idle_limit: 100_000,
+                cache,
+                ..footer()
+            };
+            let [_, second] = lines(&footer, &totals, 80, wall);
+            assert!(second.to_string().contains(expected), "{second}");
         }
     }
 

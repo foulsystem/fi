@@ -159,7 +159,7 @@ model = "claude-haiku-5-5"   # runs web_search and web_fetch
 [compaction]
 method = "vcc"               # or "provider"
 limit = 200000               # tokens
-idle_limit = 100000          # tokens, once the cache has expired
+idle_limit = 100000          # tokens, for a model whose cache is cold
 
 [read]
 skip_shown = true            # leave out the lines the model has already seen
@@ -672,7 +672,7 @@ Runs after `Results` or before a new `User`, when the last response's input + ca
 | `vcc` (default) | fi builds a view from the stored entries: no model call, any provider |
 | `provider` | the provider writes a summary; for Anthropic, beta `compact-2026-09-04`. Needs a `compact` method on `Provider`, added in step 16 |
 
-**After a pause.** When a new prompt arrives after the cache has expired, the whole context must be written again at full price. fi then compacts from `compaction.idle_limit` instead, because the smaller view is what gets written. The lifetime counts from the start of the last request, not from its end.
+**After a pause, or for another model.** Each model has its own cache. When a new prompt goes to a model whose cache has expired, or that got no request since the last compaction, the whole context must be written again at full price. fi then compacts from `compaction.idle_limit` instead, because the smaller view is what gets written. The lifetime counts from the start of the last request to that model, not from its end.
 
 An `Effort` entry with the current effort follows every compaction, since the context starts there.
 
@@ -1014,7 +1014,7 @@ What pi does not have:
 
 - **Shared shell.** `!cmd` runs in the Nushell of the model, so each sees what the other defines. Its output goes with the next message; that of `!!cmd` does not.
 - **Folded turns.** A finished turn becomes one line, such as `14 calls, 3 files, 2 min`, and its last answer.
-- **Cache.** The footer says how long the provider's cache still holds. Changing the model says what it costs: the whole conversation is written to another cache.
+- **Cache.** The footer says how long the provider's cache still holds. Once it holds no more, the footer and `/context` show the context against `compaction.idle_limit`. Changing the model says what it costs: the conversation is written to another cache, after a compaction if it is above that limit.
 - **Tables.** `/table` opens the last result of `nu` that is one table, from its saved file when it was cut, to scroll and sort it.
 - **Review.** `/review` shows all that changed since the last prompt started, as one diff, whoever changed it. Comments on its lines become one message. The state before comes from a git repository of fi's own, in the directory of the session: it reads the objects of the user's, in which it changes nothing but the times of some object files, as git does. Ignored files and those above 5 MB are left out, and there is no review outside a git repository.
 - **Side question.** `/btw …` is answered from the context of the session, also while fi works, and is not stored in it. The request has the same start as the others, tools included, so that it reads the cache; a call in the answer is not run. Only its cost is stored, as a request with the purpose `btw`.

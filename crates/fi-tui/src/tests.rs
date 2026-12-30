@@ -56,6 +56,7 @@ impl Window {
             model: "opus-5-6".to_owned(),
             effort: Effort::High,
             limit: 200_000,
+            idle_limit: 200_000,
             ..Footer::default()
         }));
         window.draw();

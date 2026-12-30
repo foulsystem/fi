@@ -272,7 +272,9 @@ impl App {
             }
             Update::Context { rows, compaction } => {
                 if let Some(Picker::Context(ref mut list)) = self.picker {
-                    list.hold(rows, compaction, self.footer.limit);
+                    let tokens = rows.iter().map(|row| row.tokens).sum();
+                    let limit = self.footer.limit_at(Some(tokens), SystemTime::now());
+                    list.hold(rows, compaction, limit);
                 }
             }
             Update::Tables(tables) => {

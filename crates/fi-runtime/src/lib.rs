@@ -31,7 +31,7 @@ use fi_extension::Extensions;
 use fi_store::{Record, Session, Store, StoreError};
 use tracing::{Instrument as _, field, info_span};
 
-pub use compact::{Limits, compact, requested};
+pub use compact::{Limits, compact, context_tokens, requested};
 pub use extended::Extended;
 pub use fi_nu::{Cell, NuError, Table, TableError};
 pub use git::{Changed, Hunk, Kind, Line, Review, ReviewError, Sign, Workspace, remote_of};
@@ -239,7 +239,7 @@ pub async fn prompt<P: Provider>(
             tools.tools.keep().await;
         }
         // Before the message, which is then no part of the view.
-        compact::when_passed(session, tools.tools, limits, user.events)
+        compact::when_passed(session, tools.tools, provider.model(), limits, user.events)
             .map_err(LoopError::Journal)?;
         if let Some(mut message) = message {
             message.text = messages::input(tools.extensions, &message.text, user.cancel).await;
@@ -272,14 +272,16 @@ pub async fn prompt<P: Provider>(
                         .map_err(LoopError::Journal)?;
                     continue;
                 }
-                Outcome::Waiting => messages::send(session, tools, limits, user, When::Now)
-                    .await
-                    .map_err(LoopError::Journal)?,
-                Outcome::Done => {
-                    messages::send(session, tools, limits, user, When::Now)
+                Outcome::Waiting => {
+                    messages::send(session, tools, provider.model(), limits, user, When::Now)
                         .await
                         .map_err(LoopError::Journal)?
-                        || messages::send(session, tools, limits, user, When::End)
+                }
+                Outcome::Done => {
+                    messages::send(session, tools, provider.model(), limits, user, When::Now)
+                        .await
+                        .map_err(LoopError::Journal)?
+                        || messages::send(session, tools, provider.model(), limits, user, When::End)
                             .await
                             .map_err(LoopError::Journal)?
                 }

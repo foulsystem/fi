@@ -3,7 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     convert::Infallible,
     env, fs, future,
     path::{Path, PathBuf},
@@ -21,7 +21,7 @@ use fi_store::{Places, Record, Session, Store};
 use serde_json::value::RawValue;
 use tokio::sync::{mpsc, watch};
 
-use super::{HEADER, Limits, view};
+use super::{HEADER, Limits, context_tokens, requested, view};
 use crate::{Extended, Queue, Toolbox, User, Workspace, prompt};
 
 const HOUR: Duration = Duration::from_hours(1);
@@ -49,10 +49,15 @@ fn call(id: &str) -> Part {
 }
 
 fn assistant(parts: Vec<Part>, tokens: u64) -> Entry {
+    asked("m", parts, tokens)
+}
+
+/// The response of `model`.
+fn asked(model: &str, parts: Vec<Part>, tokens: u64) -> Entry {
     Entry::Assistant {
         origin: Origin {
             provider: ProviderId::new("script"),
-            model: "m".to_owned(),
+            model: model.to_owned(),
         },
         parts,
         native: raw(),
@@ -156,34 +161,49 @@ fn compacting_twice_gives_what_compacting_once_gives() {
 }
 
 #[test]
-fn a_context_passes_above_its_limit_or_the_idle_one_once_the_cache_expired() {
-    let history = [
-        record(1, 100, Entry::User(vec![text("go")])),
-        record(2, 150, assistant(vec![call("a")], 1000)),
-        record(3, 155, Entry::Results(Vec::new())),
-    ];
+fn a_context_passes_above_its_limit_or_the_idle_one_when_the_cache_is_cold() {
     let at = |seconds| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
-    let passed = |limit, idle_limit, now, history: &[Record]| {
-        let limits = Limits {
-            turns: 1,
-            limit,
-            idle_limit,
-            cache_lifetime: Duration::from_secs(60),
-        };
-        limits.passed(history, at(now))
+    let limits = Limits {
+        turns: 1,
+        limit: 1000,
+        idle_limit: 500,
+        cache_lifetime: Duration::from_secs(60),
     };
-    assert!(passed(999, 999, 100, &history));
-    assert!(!passed(1000, 1000, 1000, &history));
-    // The lifetime counts from the start of the request, not from the response.
-    assert!(passed(1000, 999, 160, &history));
-    assert!(!passed(1000, 999, 159, &history));
-    // Without a response there is nothing to compact.
-    assert!(!passed(0, 0, 1000, &history[..1]));
-    let compacted = [
-        record(1, 100, assistant(Vec::new(), 1000)),
-        record(2, 100, compaction()),
+    for (tokens, sent, passes) in [
+        (1001, Some(100), true),
+        (1000, Some(100), false),
+        (501, Some(41), false),
+        (501, Some(40), true),
+        (500, Some(0), false),
+        // The model was never sent the context.
+        (501, None, true),
+        (500, None, false),
+    ] {
+        let passed = limits.passed(tokens, sent.map(at), at(100));
+        assert_eq!(passed, passes, "{tokens} {sent:?}");
+    }
+}
+
+#[test]
+fn each_model_has_the_time_of_its_last_request_since_the_compaction() {
+    let at = |seconds| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
+    let user = || Entry::User(vec![text("go")]);
+    let mut history = vec![
+        record(1, 100, user()),
+        // A cache lasts from the start of the request, not from the response.
+        record(2, 150, asked("a", Vec::new(), 1000)),
+        record(3, 200, user()),
+        record(4, 250, asked("b", Vec::new(), 2000)),
+        record(5, 300, user()),
     ];
-    assert!(!passed(0, 0, 1000, &compacted));
+    assert_eq!(requested(&history[..1]), HashMap::new());
+    assert_eq!(context_tokens(&history[..1]), None);
+    let both = [("a".to_owned(), at(100)), ("b".to_owned(), at(200))];
+    assert_eq!(requested(&history), HashMap::from(both));
+    assert_eq!(context_tokens(&history), Some(2000));
+    history.push(record(6, 350, compaction()));
+    assert_eq!(requested(&history), HashMap::new());
+    assert_eq!(context_tokens(&history), None);
 }
 
 /// Gives its turns in order.
@@ -329,18 +349,21 @@ fn a_compaction_on_demand_needs_a_response_in_the_context() {
 
 #[tokio::test]
 async fn a_prompt_compacts_first_when_a_limit_is_passed() {
-    for (limit, idle_limit, cache_lifetime, compacts) in [
-        (999, 999, HOUR, true),
-        (1000, 1000, Duration::ZERO, false),
-        (1000, 999, Duration::ZERO, true),
-        (1000, 999, HOUR, false),
+    // The prompt goes to the model `m`.
+    for (last, limit, idle_limit, cache_lifetime, compacts) in [
+        ("m", 999, 999, HOUR, true),
+        ("m", 1000, 1000, Duration::ZERO, false),
+        ("m", 1000, 999, Duration::ZERO, true),
+        ("m", 1000, 999, HOUR, false),
+        ("other", 1000, 1000, HOUR, false),
+        ("other", 1000, 999, HOUR, true),
     ] {
         for message in [Some("next"), None] {
             let (mut session, tools, dir) = scratch("start");
             for entry in [
                 Entry::Effort(Effort::Low),
                 Entry::User(vec![text("go")]),
-                assistant(vec![call("a")], 1000),
+                asked(last, vec![call("a")], 1000),
                 Entry::Results(vec![result("a", vec![text("out")], false)]),
             ] {
                 session.append(&entry).unwrap();
@@ -354,7 +377,7 @@ async fn a_prompt_compacts_first_when_a_limit_is_passed() {
             run(&mut session, &tools, vec![done()], message, limits).await;
 
             let context = session.context().unwrap();
-            let case = format!("{limit} {idle_limit} {cache_lifetime:?} {message:?}");
+            let case = format!("{last} {limit} {idle_limit} {cache_lifetime:?} {message:?}");
             if compacts {
                 // The view, the effort, the message if there is one, and the answer.
                 assert_eq!(context.len(), 3 + usize::from(message.is_some()), "{case}");
