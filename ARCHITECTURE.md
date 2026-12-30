@@ -226,7 +226,7 @@ The places, in order:
 |---|---|
 | `~/.config/fi/` | `config.toml`, `trust.json`, `mcp.toml`, `SYSTEM.md`, `APPEND_SYSTEM.md`, `AGENTS.md`, `skills/`, and `extensions/<name>.toml` |
 | `~/.local/share/fi/` | `fi.db`, `auth.json`, MCP tokens |
-| `~/.local/share/fi/sessions/<id>/` | `lock`, and one file per tool call with its full output |
+| `~/.local/share/fi/sessions/<id>/` | `lock`, `snapshot/` for the review, and one file per tool call with its full output |
 | `~/.local/state/fi/log/` | logs |
 
 The `XDG_*` variables move them. fi creates its data and state directories with mode 0700, because the database and the saved outputs hold whatever the commands printed. It warns when other users can read an `mcp.toml` that has an `env` table.
@@ -995,7 +995,7 @@ What pi does not have:
 - **Folded turns.** A finished turn becomes one line, such as `14 calls, 3 files, 2 min`, and its last answer.
 - **Cache.** The footer says how long the provider's cache still holds. Changing the model says what it costs: the whole conversation is written to another cache.
 - **Tables.** A result that is one table can be scrolled and sorted.
-- **Review.** All that changed since the last message, as one diff. Comments on its lines become one message. The state before comes from a git index of fi's own, in the directory of the session: the repository is never written to.
+- **Review.** `/review` shows all that changed since the last prompt started, as one diff, whoever changed it. Comments on its lines become one message. The state before comes from a git repository of fi's own, in the directory of the session: it reads the objects of the user's, which is never written to. Ignored files and those above 5 MB are left out, and there is no review outside a git repository.
 - **Side question.** `/btw …` is answered from the context of the session, without tools, and not stored in it.
 - **Context.** `/context` shows what fills it, by file and by command, and what a compaction would drop.
 
