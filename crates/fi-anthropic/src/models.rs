@@ -2,7 +2,10 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! The models of the API.
+//! `GET /v1/models`: the models, and their prices.
+//! Reference: <https://platform.claude.com/docs/en/api/beta/models/list>.
+
+mod prices;
 
 use std::time::Duration;
 
@@ -15,8 +18,9 @@ use serde::Deserialize;
 use serde_json::value::{RawValue, to_raw_value};
 
 use crate::{
-    Anthropic, AnthropicError, Credential, ID, claude_code, prices::PRICES, request::MAX_TOKENS,
+    Anthropic, AnthropicError, Credential, ID, claude_code, messages::request::MAX_TOKENS,
 };
+use prices::PRICES;
 
 /// How long one try to list the models waits: without a network, the stored list is printed.
 const TIMEOUT: Duration = Duration::from_secs(10);
