@@ -236,6 +236,36 @@ mod tests {
     }
 
     #[test]
+    fn the_checksum_is_that_of_the_body_without_the_members_left_out() {
+        let sent =
+            br#"{"model":"m","messages":[],"system":[{"text":"cch=00000;"}],"max_tokens":5}"#;
+        let hashed = br#"{"messages":[],"system":[{"text":"cch=00000;"}]}"#;
+        let digits = format!("{:05x}", xxh64(hashed, SEED) & 0xf_ffff);
+        let sealed = String::from_utf8(seal(sent).unwrap()).unwrap();
+        assert_eq!(
+            sealed,
+            format!(
+                r#"{{"model":"m","messages":[],"system":[{{"text":"cch={digits};"}}],"max_tokens":5}}"#
+            )
+        );
+    }
+
+    #[test]
+    fn a_body_that_is_no_object_is_an_error_that_says_so() {
+        let error = seal(br#""system":[cch=00000]"#).unwrap_err();
+        assert!(error.to_string().contains("a JSON object"), "{error}");
+    }
+
+    #[test]
+    fn a_placeholder_beyond_the_window_is_left_alone() {
+        let far = format!(
+            r#"{{"system":[{{"text":"{}cch=00000;"}}]}}"#,
+            "x".repeat(WINDOW)
+        );
+        assert_eq!(seal(far.as_bytes()).unwrap(), far.as_bytes());
+    }
+
+    #[test]
     fn a_body_without_the_placeholder_is_left_alone() {
         let plain = br#"{"system":[{"text":"x"}],"messages":[]}"#;
         assert_eq!(seal(plain).unwrap(), plain);
