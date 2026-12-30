@@ -98,6 +98,41 @@ async fn the_output_of_every_statement_is_in_order() {
 }
 
 #[tokio::test]
+async fn a_search_of_rg_without_a_match_is_no_failure() {
+    let mut shell = Shell::new("rg");
+    // A shell with the name of `rg` ends as the test needs. For `rtk rg`, it runs the script `rg`.
+    fs::create_dir(shell.dir.join("bin")).unwrap();
+    fs::write(shell.dir.join("rg"), "exit $1\n").unwrap();
+    shell
+        .out("^ln -s /bin/sh bin/rg; ^ln -s /bin/sh bin/rtk")
+        .await;
+    for (source, written) in [
+        ("^bin/rg -c 'exit 1'; print after", "after\n"),
+        ("^bin/rtk rg 1; print after", "after\n"),
+        ("^bin/rg -c 'echo a; exit 1' | lines", "[a]\n"),
+        (
+            "let found = (^bin/rg -c 'exit 1'); $found | is-empty",
+            "true\n",
+        ),
+        ("^bin/rg -c 'exit 1' o> found; open --raw found", ""),
+        ("^bin/rg -c 'exit 1' | complete | get exit_code", "1\n"),
+        ("^bin/rg -c 'exit 2' | complete | get exit_code", "2\n"),
+    ] {
+        assert_eq!(shell.out(source).await, written, "{source}");
+    }
+    for source in [
+        "^bin/rg -c 'exit 2'; print after",
+        "^bin/rg -c 'exit 2' | lines; print after",
+        "^bin/rtk rg 2; print after",
+        "^bin/rtk -c 'exit 1'; print after",
+    ] {
+        let (ended, written) = shell.run(source).await;
+        assert_eq!(ended, Ended::Failed, "{source}: {written}");
+        assert!(!written.contains("\nafter"), "{source}: {written}");
+    }
+}
+
+#[tokio::test]
 async fn print_has_a_help_page() {
     let help = Shell::new("help").out("help print").await;
     assert!(help.contains("Write values to the output."), "{help}");

@@ -9,6 +9,7 @@
     reason = "the size of ShellError is Nushell's choice"
 )]
 
+mod external;
 mod print;
 mod render;
 mod table;
@@ -118,6 +119,7 @@ impl Nu {
                 working.hide_decl(name);
             }
             working.add_decl(Box::new(print::Print));
+            working.add_decl(Box::new(external::RunExternal));
             working.render()
         };
         engine.merge_delta(delta).map_err(start)?;

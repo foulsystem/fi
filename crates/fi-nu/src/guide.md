@@ -4,7 +4,7 @@ between calls, but may be reset when the user sends a new message.
 Output
 - Only the last pipeline's value is shown. `print` the earlier ones.
 - A failing external command stops the rest. To go on, use `try { ^cmd }`, or
-  `^cmd | complete`, which returns stdout, stderr and exit_code.
+  `^cmd | complete`, which returns stdout, stderr and exit_code. `rg` without a match does not fail.
 - Commands have no terminal and no stdin.
 
 Search
