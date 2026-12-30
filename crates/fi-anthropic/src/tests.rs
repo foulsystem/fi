@@ -107,7 +107,7 @@ fn text(id: &str) -> BetaMessage {
     reply(id, &json!([{"type": "text", "text": "done"}]), "end_turn")
 }
 
-/// Runs the loop on a new user message. Returns what it showed.
+/// Runs the loop on a new user message, which ends with `Done`. Returns what it showed.
 async fn converse(
     provider: &Anthropic,
     system: &str,
@@ -115,6 +115,19 @@ async fn converse(
     journal: &mut Memory,
     message: &str,
 ) -> Vec<Event> {
+    let (outcome, shown) = converse_to_end(provider, system, tools, journal, message).await;
+    assert_eq!(outcome, Outcome::Done);
+    shown
+}
+
+/// `converse`, whatever the outcome.
+async fn converse_to_end(
+    provider: &Anthropic,
+    system: &str,
+    tools: &impl Tools,
+    journal: &mut Memory,
+    message: &str,
+) -> (Outcome, Vec<Event>) {
     let preamble = Preamble {
         session: SESSION,
         system,
@@ -137,8 +150,7 @@ async fn converse(
     let outcome = fi_core::run(provider, tools, journal, preamble, &mut limits, &user)
         .await
         .unwrap();
-    assert_eq!(outcome, Outcome::Done);
-    iter::from_fn(|| shown.try_recv().ok()).collect()
+    (outcome, iter::from_fn(|| shown.try_recv().ok()).collect())
 }
 
 /// `converse` with the mock.
@@ -547,7 +559,8 @@ async fn thinking_is_shown_as_it_comes_and_no_empty_piece_is() {
             | Event::Retry { .. }
             | Event::Usage(_)
             | Event::Compacted { .. }
-            | Event::CacheMiss { .. } => None,
+            | Event::CacheMiss { .. }
+            | Event::Refused { .. } => None,
         })
         .collect();
     assert_eq!(shown, ["thinking Let me ", "thinking see.", "text done"]);
@@ -591,6 +604,66 @@ async fn diagnostics_name_the_previous_response() {
     let shown = say(&mock, &echo(), &mut journal, "once more").await;
     let missed = |event: &Event| matches!(*event, Event::CacheMiss { .. });
     assert!(!shown.iter().any(missed));
+}
+
+#[tokio::test]
+async fn a_refusal_is_told_and_left_out_of_later_requests() {
+    let mock = MockHttpClient::new();
+    let calls = json!([
+        {"type": "text", "text": "partial"},
+        {"type": "tool_use", "id": "t1", "name": "echo", "input": {"n": 1_i32}},
+    ]);
+    let mut refused = reply("msg_1", &calls, "refusal");
+    refused.stop_details = serde_json::from_value(json!({
+        "type": "refusal", "category": "cyber", "explanation": "no", "fallback_credit_token": null
+    }))
+    .unwrap();
+    mock.push_message_stream(refused);
+    // Neither text.
+    let mut bare = reply("msg_2", &json!([]), "refusal");
+    bare.stop_details = serde_json::from_value(json!({
+        "type": "refusal", "category": null, "explanation": null, "fallback_credit_token": null
+    }))
+    .unwrap();
+    mock.push_message_stream(bare);
+    mock.push_message_stream(text("msg_3"));
+    let mut journal = session();
+    let told = |shown: &[Event]| -> Vec<(Option<String>, Option<String>)> {
+        shown
+            .iter()
+            .filter_map(|event| {
+                if let Event::Refused {
+                    ref category,
+                    ref explanation,
+                } = *event
+                {
+                    Some((category.clone(), explanation.clone()))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    };
+    let provider = Anthropic::new(mock.client(), DEFAULT_MODEL);
+    let (outcome, shown) =
+        converse_to_end(&provider, "Be brief.", &echo(), &mut journal, "go").await;
+    assert_eq!(outcome, Outcome::Refusal);
+    assert_eq!(
+        told(&shown),
+        [(Some("cyber".to_owned()), Some("no".to_owned()))]
+    );
+    let (_, shown) = converse_to_end(&provider, "Be brief.", &echo(), &mut journal, "again").await;
+    assert_eq!(told(&shown), [(None, None)]);
+    say(&mock, &echo(), &mut journal, "last").await;
+
+    let last = &bodies(&mock)[2]["messages"];
+    let texts: Vec<&str> = last
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|message| message["content"][0]["text"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(texts, ["go", "again", "last"]);
 }
 
 #[test]

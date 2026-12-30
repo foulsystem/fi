@@ -6,7 +6,7 @@
 
 use anthropic::{
     CallError, ErrorType, StreamError,
-    types::beta::messages::{BetaContentBlock, BetaMessage, BetaStopReason},
+    types::beta::messages::{BetaContentBlock, BetaMessage, BetaStopDetails, BetaStopReason},
 };
 use fi_core::{
     CacheMiss, Call, CallId, ErrorName, Event, Events, Failure, Part, Stop, Tokens, ToolSpec, Try,
@@ -41,6 +41,22 @@ pub(crate) fn turn(
         }));
     }
     let stop = stop(message.stop_reason.as_ref().map(BetaStopReason::as_str))?;
+    if stop == Stop::Refusal {
+        let (category, explanation) = match message.stop_details {
+            Some(BetaStopDetails::Refusal(ref details)) => (
+                details
+                    .category
+                    .as_ref()
+                    .map(|kind| kind.as_str().to_owned()),
+                details.explanation.clone(),
+            ),
+            _ => (None, None),
+        };
+        drop(events.send(Event::Refused {
+            category,
+            explanation,
+        }));
+    }
     let mut parts: Vec<Part> = Vec::new();
     for block in &message.content {
         if let BetaContentBlock::Text(ref text) = *block {

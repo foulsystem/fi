@@ -15,14 +15,16 @@ use anthropic::{
             BetaCacheControl, BetaCacheControlEphemeral, BetaCacheControlEphemeralTtl,
             BetaContentBlock, BetaContentBlockParam, BetaDiagnosticsParam, BetaEffortLevel,
             BetaImageBlockParam, BetaMessage, BetaMessageParam, BetaOutputConfig,
-            BetaRequestDocumentBlock, BetaSystemMessageOutputConfig, BetaSystemMessageParam,
-            BetaSystemMessageParamContentBlock, BetaTextBlockParam, BetaThinkingConfigAdaptive,
-            BetaThinkingConfigParam, BetaThinkingDisplayMode, BetaTool, BetaToolInputSchema,
-            BetaToolResultBlockParam, BetaToolResultBlockParamContentItem, BetaToolUseBlockParam,
-            MessageCreateParams, MessageCreateSystem,
+            BetaRequestDocumentBlock, BetaStopReason, BetaSystemMessageOutputConfig,
+            BetaSystemMessageParam, BetaSystemMessageParamContentBlock, BetaTextBlockParam,
+            BetaThinkingConfigAdaptive, BetaThinkingConfigParam, BetaThinkingDisplayMode, BetaTool,
+            BetaToolInputSchema, BetaToolResultBlockParam, BetaToolResultBlockParamContentItem,
+            BetaToolUseBlockParam, MessageCreateParams, MessageCreateSystem,
         },
     },
 };
+use std::mem;
+
 use fi_core::{Compaction, Content, Effort, Entry, Part, Request, ToolResult, ToolSpec};
 
 use crate::{AnthropicError, CacheLifetime, Credential, claude_code};
@@ -40,7 +42,10 @@ pub(crate) fn params(
     let mut messages: Vec<BetaMessageParam> = Vec::new();
     let mut effort: Option<Effort> = None;
     let mut previous: Nullable<String> = Nullable::Null;
+    // The results of the calls of a refused response, which are left out with it.
+    let mut refused = false;
     for entry in request.entries {
+        let skipped = mem::take(&mut refused);
         match *entry {
             Entry::User(ref content) => push_user(&mut messages, blocks(content)?),
             Entry::Assistant {
@@ -52,6 +57,11 @@ pub(crate) fn params(
                 if origin.provider.as_str() == credential.id() {
                     let mut message: BetaMessage =
                         serde_json::from_str(native.get()).map_err(AnthropicError::Native)?;
+                    // The API says to discard the partial output of a refusal.
+                    if message.stop_reason.as_ref().map(BetaStopReason::as_str) == Some("refusal") {
+                        refused = true;
+                        continue;
+                    }
                     previous = Nullable::Some(message.id.clone());
                     message.content.retain(|block| {
                         !matches!(*block, BetaContentBlock::Text(ref text) if text.text.is_empty())
@@ -66,6 +76,7 @@ pub(crate) fn params(
                     }
                 }
             }
+            Entry::Results(_) if skipped => {}
             Entry::Results(ref results) => {
                 let blocks: Vec<BetaContentBlockParam> =
                     results.iter().map(result).collect::<Result<_, _>>()?;

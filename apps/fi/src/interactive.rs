@@ -438,7 +438,8 @@ impl Link {
             | Event::Call(_)
             | Event::Thinking(_)
             | Event::Retry { .. }
-            | Event::CacheMiss { .. } => {}
+            | Event::CacheMiss { .. }
+            | Event::Refused { .. } => {}
         }
         let sent = matches!(event, Event::Sent(_));
         // A command may have changed the branch, and a response has a cost.
