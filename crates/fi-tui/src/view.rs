@@ -29,6 +29,20 @@ pub(crate) fn draw(app: &mut App, area: Rect, buffer: &mut Buffer, now: Instant,
     let width = usize::from(area.width);
     let rows = area.height;
     let most = (rows.saturating_mul(3) / 10).max(5);
+    let border = Style::new().fg(theme::effort(app.footer.effort));
+    if let Some(ref mut review) = app.review {
+        let footer = footer::lines(&app.footer, &app.totals, width, wall);
+        let below = u16::try_from(footer.len()).unwrap_or(u16::MAX);
+        let above = Rect {
+            height: rows.saturating_sub(below),
+            ..area
+        };
+        review.draw(above, buffer, most, border);
+        for (y, line) in (above.bottom()..area.bottom()).zip(footer) {
+            put(buffer, area, y, &line);
+        }
+        return;
+    }
     // A list or the tree takes the place of the prompt.
     let picker = app.picker.as_mut();
     let picker = picker.map(|picker| picker.lines(width, rows, wall));
@@ -74,7 +88,6 @@ pub(crate) fn draw(app: &mut App, area: Rect, buffer: &mut Buffer, now: Instant,
         put(buffer, area, y, &line);
         y = y.saturating_add(1);
     }
-    let border = Style::new().fg(theme::effort(app.footer.effort));
     put(buffer, area, y, &top_border(app, width, border, now));
     y = y.saturating_add(1);
     if let Some(lines) = picker {
@@ -103,7 +116,7 @@ pub(crate) fn draw(app: &mut App, area: Rect, buffer: &mut Buffer, now: Instant,
 }
 
 /// Draws `line` in the row `y`, if the window has it.
-fn put(buffer: &mut Buffer, area: Rect, y: u16, line: &Line<'_>) {
+pub(crate) fn put(buffer: &mut Buffer, area: Rect, y: u16, line: &Line<'_>) {
     if y >= area.top() && y < area.bottom() {
         buffer.set_line(area.x, y, line, area.width);
     }

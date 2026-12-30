@@ -28,7 +28,7 @@ pub(crate) struct Named {
 }
 
 /// The commands, in the order the list shows them.
-pub(crate) const COMMANDS: [Named; 6] = [
+pub(crate) const COMMANDS: [Named; 7] = [
     Named {
         name: "/new",
         does: "start a new session",
@@ -46,6 +46,12 @@ pub(crate) const COMMANDS: [Named; 6] = [
         does: "go back to a point of the session",
         command: Command::Tree,
         waits: true,
+    },
+    Named {
+        name: "/review",
+        does: "see what changed in the files",
+        command: Command::Review,
+        waits: false,
     },
     Named {
         name: "/model",

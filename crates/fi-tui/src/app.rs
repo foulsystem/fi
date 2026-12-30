@@ -21,6 +21,7 @@ use crate::{
     list::Picker,
     menu::{COMMANDS, Menu, Word},
     prompt::Prompt,
+    review::Review,
     search::Search,
     text::clean,
     tools::{self, Invocation, State, Tool, UserRun},
@@ -99,6 +100,8 @@ pub(crate) struct App {
     pub(crate) menu: Option<Menu>,
     /// What is open in place of the prompt.
     pub(crate) picker: Option<Picker>,
+    /// What is open in place of all but the footer.
+    pub(crate) review: Option<Review>,
     files: Files,
     /// The last turn, until it is folded.
     turn: Option<Turn>,
@@ -225,6 +228,13 @@ impl App {
                     names.retain(|name| !name.chars().any(char::is_control));
                     self.files = Files::Known(names);
                     self.offer_files();
+                }
+            }
+            Update::Review(files) => {
+                if let Some(review) = Review::new(files) {
+                    self.close_menu();
+                    self.selection = None;
+                    self.review = Some(review);
                 }
             }
             Update::Sessions(rows) => {
@@ -490,7 +500,10 @@ impl App {
             Input::Mouse(mouse) => self.mouse(mouse, now),
             Input::Paste(text) => {
                 let text = clean(&text.replace("\r\n", "\n").replace('\r', "\n"));
-                if let Some(ref mut picker) = self.picker {
+                if let Some(ref mut review) = self.review {
+                    review.paste(&text);
+                    Vec::new()
+                } else if let Some(ref mut picker) = self.picker {
                     picker.paste(&text);
                     Vec::new()
                 } else if self.search.is_some() {
@@ -514,6 +527,10 @@ impl App {
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let cleared = self.cleared.take();
         let escaped = self.escaped.take();
+        if self.review.is_some() {
+            self.review_key(key);
+            return Vec::new();
+        }
         if self.picker.is_some() {
             return self.picker_key(key);
         }
@@ -615,6 +632,15 @@ impl App {
         self.close_menu();
         self.picker = Picker::of(&command);
         vec![Effect::Command(command)]
+    }
+
+    /// Takes a key for the review. Once closed, its comments are in the prompt, to be sent.
+    fn review_key(&mut self, key: KeyEvent) {
+        if let Some(review) = self.review.take_if(|review| review.key(key))
+            && let Some(message) = review.message()
+        {
+            self.prompt.prepend(&message);
+        }
     }
 
     /// Takes a key for what is open in place of the prompt.
@@ -846,7 +872,19 @@ impl App {
         }
     }
 
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "a review takes the wheel alone"
+    )]
     fn mouse(&mut self, mouse: MouseEvent, now: Instant) -> Vec<Effect> {
+        if let Some(ref mut review) = self.review {
+            match mouse.kind {
+                MouseEventKind::ScrollUp => review.scroll(-WHEEL),
+                MouseEventKind::ScrollDown => review.scroll(WHEEL),
+                _ => {}
+            }
+            return Vec::new();
+        }
         let (column, row) = (mouse.column, mouse.row);
         match mouse.kind {
             MouseEventKind::ScrollUp => self.scroll(-WHEEL, now),

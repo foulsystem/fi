@@ -27,7 +27,7 @@ use serde_json::{Value, json, value::to_raw_value};
 use tokio::{sync::Mutex, time};
 
 use crate::{
-    git::Workspace,
+    git::{Review, ReviewError, Workspace},
     input::{EDIT, Input, InputError, NU, READ, TIMEOUT, WRITE},
     messages::{TOLD, UserCommand},
     output::limited,
@@ -185,6 +185,8 @@ pub struct Toolbox {
     directory: PathBuf,
     /// Its directory is where a relative path starts.
     workspace: Workspace,
+    /// The repository of the snapshots of the files, which one call at a time writes.
+    snapshot: Arc<Mutex<PathBuf>>,
     /// What the entries of the session say is checked out.
     checkout: Checkout,
     /// Whether the next command that runs has to say that the shell is new.
@@ -218,6 +220,7 @@ impl Toolbox {
             skip_shown,
             extensions,
             directory: session.directory().to_owned(),
+            snapshot: Arc::new(Mutex::new(session.directory().join("snapshot"))),
             workspace,
             checkout: session.checkout(),
             new_shell: AtomicBool::new(resumed),
@@ -227,6 +230,24 @@ impl Toolbox {
     /// Asks git what is checked out, which the entries stored from now on say.
     pub(crate) async fn look(&self) {
         self.checkout.set(self.workspace.commit().await);
+    }
+
+    /// Takes the base of the next review.
+    pub(crate) async fn keep(&self) {
+        let own = self.snapshot.lock().await;
+        self.workspace.keep(&own).await;
+    }
+
+    /// What changed in the files since the last prompt started. It does not borrow the tools, so
+    /// that fi can go on meanwhile.
+    ///
+    /// # Errors
+    ///
+    /// When git fails, is too slow, or the snapshot cannot be written.
+    pub fn review(&self) -> impl Future<Output = Result<Review, ReviewError>> + Send + 'static {
+        let workspace = self.workspace.clone();
+        let snapshot = Arc::clone(&self.snapshot);
+        async move { workspace.review(&snapshot.lock().await).await }
     }
 
     fn files(&self) -> MutexGuard<'_, Files> {

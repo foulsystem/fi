@@ -136,6 +136,7 @@ impl Picker {
             | Command::Shell { .. }
             | Command::StopShell
             | Command::Files
+            | Command::Review
             | Command::Quit => None,
         }
     }

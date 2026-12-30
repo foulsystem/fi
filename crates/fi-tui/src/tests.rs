@@ -11,6 +11,7 @@ mod markdown;
 mod menu;
 mod mouse;
 mod pickers;
+mod review;
 mod scroll;
 mod search;
 mod shell;

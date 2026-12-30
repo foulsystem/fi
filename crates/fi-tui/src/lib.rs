@@ -19,6 +19,7 @@ mod markdown;
 mod menu;
 mod print;
 mod prompt;
+mod review;
 mod search;
 mod term;
 #[cfg(test)]
@@ -38,6 +39,7 @@ use fi_core::{Effort, Entry, Event};
 pub use crate::{
     footer::Footer,
     list::{ModelRow, SessionRow},
+    review::{ReviewFile, ReviewKind, ReviewLine, ReviewSign},
     term::{Error, restore, run},
     tree::TreeEntry,
 };
@@ -79,6 +81,9 @@ pub enum Update {
     },
     /// The files of the working directory, asked for by [`Command::Files`].
     Files(Vec<String>),
+    /// What changed in the files, asked for by [`Command::Review`]. Without a file, nothing is
+    /// opened.
+    Review(Vec<ReviewFile>),
     /// The sessions, asked for by [`Command::Sessions`].
     Sessions(Vec<SessionRow>),
     /// The models, asked for by [`Command::Models`].
@@ -138,6 +143,8 @@ pub enum Command {
     Tree,
     /// Go back to after the entry of this number, or before the first one.
     Branch(Option<i64>),
+    /// Show what changed in the files since the last prompt, as [`Update::Review`].
+    Review,
     /// The UI ends.
     Quit,
 }
