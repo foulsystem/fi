@@ -1532,6 +1532,7 @@ dependencies = [
  "fi-nu",
  "fi-store",
  "fi-tools",
+ "git2",
  "globset",
  "ignore",
  "metrics",

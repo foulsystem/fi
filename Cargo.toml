@@ -26,6 +26,8 @@ fi-store = { path = "crates/fi-store" }
 fi-tools = { path = "crates/fi-tools" }
 fi-tui = { path = "crates/fi-tui" }
 futures-core = { version = "0.3", default-features = false }
+# With the copy of libgit2 that Nushell brings: there can be only one, so its version follows Nushell's.
+git2 = { version = "0.21", default-features = false, features = ["vendored-libgit2"] }
 globset = { version = "0.4.22", default-features = false }
 getrandom = { version = "0.4", default-features = false }
 http-body-util = { version = "0.1", default-features = false }

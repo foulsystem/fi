@@ -384,7 +384,20 @@ You asked on 2026-12-29 for projects, commits, exact times, tokens for each mess
 | with a copy | 30 MB | 0.2 s | 0.3 ms |
 | any part of a word (trigram) | 51 MB | 1.2 s | 1.3 ms |
 
-**Git.** Commit, subject and changed files take 17 ms on fi.
+**Git.** You asked on 2026-12-30 to read repositories with a library instead of the `git` command, first with [jj](https://github.com/jj-vcs/jj)'s, then with `git2`. Compared on the 1,047 repositories of your `~/src`:
+
+| | `git` | `git2` | `gix`, which jj uses |
+|---|---|---|---|
+| New packages | none | none, Nushell brings it | 73, and 112 for `jj-lib` |
+| What is checked out, median and 99% | 42 ms, 0.58 s | 7 ms, 0.49 s | not measured alone |
+| Not read | none | 1 in the reftable format, 1 too slow | 2 |
+
+- `jj-lib` opens only a directory that has a `.jj`, and fi must not create one.
+- For everything else the two versions of fi gave the same project, languages and commit, but for the spaces in one subject.
+- `git2` counts files that a sparse checkout leaves out as deleted, and untracked files of a submodule as changes. fi corrects both.
+- libgit2 does not read the reftable, SHA-256, split index and sparse index formats. Reading SHA-256 needs an unstable feature. Partial and shallow clones work.
+- It runs no filter, so a file of Git LFS that was touched but not changed counts as changed until the next `git status`.
+- A thread cannot be killed as a process can. One that takes too long goes on until it ends or fi does, and no other is started.
 
 **The import, tried on 2026-12-30** on a copy of the database, with your 496 pi sessions (1.04 GB):
 

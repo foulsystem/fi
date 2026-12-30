@@ -2,44 +2,61 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! What git says of the working directory of a session: its project and what is checked out. Each
-//! answer is one or more runs of `git`, which may take [`PATIENCE`] together. After one that takes
-//! longer, git is not asked again.
+//! What the git repository of a session says: its project and what is checked out. It is read with
+//! libgit2, which starts no program and writes nothing here. One answer may take [`PATIENCE`]:
+//! after one that takes longer, the repository is not read again.
 
 use std::{
     cmp::Reverse,
     collections::BTreeMap,
     ffi::OsStr,
-    fmt,
+    fmt, fs,
     os::unix::ffi::OsStrExt as _,
     path::{Path, PathBuf},
-    process::Stdio,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    thread,
     time::Duration,
 };
 
 use fi_store::{Commit, Places};
-use tokio::{process::Command, time};
-use tracing::warn;
+use git2::{
+    IndexEntryExtendedFlag, Repository, Status, StatusEntry, StatusOptions, SubmoduleIgnore,
+    SubmoduleStatus,
+};
+use tokio::{sync::oneshot, time};
+use tracing::{debug, warn};
 
 #[cfg(test)]
 pub(crate) mod tests;
 
-/// How long git may take for one answer.
+/// How long one answer may take.
 const PATIENCE: Duration = Duration::from_secs(2);
+
+/// The mode of a submodule in the index.
+const SUBMODULE: u32 = 0o160_000;
+
+/// What git says of a submodule that has a change, untracked files aside.
+const CHANGED_SUBMODULE: SubmoduleStatus = SubmoduleStatus::INDEX_ADDED
+    .union(SubmoduleStatus::INDEX_DELETED)
+    .union(SubmoduleStatus::INDEX_MODIFIED)
+    .union(SubmoduleStatus::WD_ADDED)
+    .union(SubmoduleStatus::WD_DELETED)
+    .union(SubmoduleStatus::WD_MODIFIED)
+    .union(SubmoduleStatus::WD_INDEX_MODIFIED)
+    .union(SubmoduleStatus::WD_WD_MODIFIED);
 
 /// How many languages a project is tagged with.
 const LANGUAGES: usize = 3;
 
-/// The directory a session works in and the variables its commands get, with which git is run.
+/// The directory a session works in and the variables its commands get.
 #[derive(Clone)]
 pub struct Workspace {
     directory: PathBuf,
     env: Vec<(String, String)>,
-    /// An answer of git took too long. Clones share it.
+    /// An answer took too long. Clones share it.
     slow: Arc<AtomicBool>,
 }
 
@@ -76,115 +93,131 @@ impl Workspace {
 
     /// What tells which project the directory is of. Nothing outside a repository.
     pub async fn places(&self) -> Places {
-        let places = async {
-            let common = self
-                .line(&["rev-parse", "--path-format=absolute", "--git-common-dir"])
-                .await?;
-            let url = self.line(&["remote", "get-url", "origin"]).await;
+        let places = self.answer(|repository| {
+            let common = fs::canonicalize(repository.commondir()).ok()?;
+            let origin = repository.find_remote("origin").ok();
             Some(Places {
-                directory: Some(main_directory(&common)?),
-                remote: url.as_deref().and_then(remote),
+                directory: main_directory(&common),
+                remote: origin.and_then(|origin| remote(origin.url().ok()?)),
             })
-        };
-        self.answer(places).await.unwrap_or_default()
+        });
+        places.await.unwrap_or_default()
     }
 
     /// The languages of most of the tracked files of the repository, at most [`LANGUAGES`].
     pub(crate) async fn languages(&self) -> Vec<&'static str> {
-        let files = async { self.run(&["ls-files", "-z", "--", ":/"]).await };
-        self.answer(files)
-            .await
-            .map_or_else(Vec::new, |files| languages(&files))
+        let languages = self.answer(|repository| {
+            let index = repository.index().ok()?;
+            Some(languages(index.iter().map(|entry| entry.path)))
+        });
+        languages.await.unwrap_or_default()
     }
 
     /// What is checked out. Nothing outside a repository, or before its first commit.
     pub(crate) async fn commit(&self) -> Option<Commit> {
-        let commit = async {
-            let status = self
-                .run(&[
-                    "status",
-                    "--porcelain=v2",
-                    "--branch",
-                    "--untracked-files=no",
-                    "--ignore-submodules=untracked",
-                ])
-                .await?;
-            let head = head(&status)?;
-            let subject = self
-                .run(&[
-                    "log",
-                    "-1",
-                    "--no-show-signature",
-                    "--format=%s",
-                    &head.hash,
-                ])
-                .await?;
-            Some(Commit {
-                subject: String::from_utf8_lossy(&subject).trim_end().to_owned(),
-                hash: head.hash,
-                branch: head.branch,
-                dirty: head.dirty,
-            })
-        };
-        self.answer(commit).await
+        self.answer(|repository| checked_out(repository).ok().flatten())
+            .await
     }
 
-    /// `answer`, unless it takes too long, or one did before.
-    async fn answer<T>(&self, answer: impl Future<Output = Option<T>>) -> Option<T> {
+    /// What `ask` finds in the repository of the directory, unless it takes too long, or an answer
+    /// did before.
+    async fn answer<T: Send + 'static>(
+        &self,
+        ask: impl FnOnce(&Repository) -> Option<T> + Send + 'static,
+    ) -> Option<T> {
         if self.slow.load(Ordering::Relaxed) {
             return None;
         }
+        let (sender, answer) = oneshot::channel();
+        let directory = self.directory.clone();
+        // Nothing can stop it. It has its own thread because fi would wait for one of tokio's
+        // before it ends.
+        let asked = thread::Builder::new()
+            .name("git".to_owned())
+            .spawn(move || {
+                let found = match Repository::discover(directory) {
+                    Ok(repository) => ask(&repository),
+                    Err(error) => {
+                        debug!(class = ?error.class(), code = ?error.code(), "no repository");
+                        None
+                    }
+                };
+                // Nobody waits any more for an answer that comes too late.
+                drop(sender.send(found));
+            });
+        asked.ok()?;
         if let Ok(answered) = time::timeout(PATIENCE, answer).await {
-            answered
+            answered.ok().flatten()
         } else {
             self.slow.store(true, Ordering::Relaxed);
-            warn!("git took too long: it is not asked again in this session");
+            warn!("the git repository is slow: it is not read again in this session");
             None
         }
-    }
-
-    /// What `git` prints with `arguments`, if it succeeds.
-    async fn run(&self, arguments: &[&str]) -> Option<Vec<u8>> {
-        // It writes nothing, and `core.fsmonitor` could start a program.
-        let output = Command::new("git")
-            .args(["--no-optional-locks", "-c", "core.fsmonitor=false"])
-            .args(arguments)
-            .env_clear()
-            .envs(self.env())
-            .current_dir(&self.directory)
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .output()
-            .await
-            .ok()?;
-        output.status.success().then_some(output.stdout)
-    }
-
-    /// The same as text, without the end of its last line.
-    async fn line(&self, arguments: &[&str]) -> Option<String> {
-        let mut text = String::from_utf8(self.run(arguments).await?).ok()?;
-        if text.ends_with('\n') {
-            text.pop();
-        }
-        Some(text)
     }
 }
 
 /// The main directory of the repository whose common git directory is `common`: that which holds
 /// it, when it is named `.git`, else itself, as that of a submodule or of a bare repository. Every
 /// worktree has the same.
-fn main_directory(common: &str) -> Option<String> {
-    let path = Path::new(common);
-    // A git too old for `--path-format` prints it back.
-    if !path.is_absolute() {
-        return None;
-    }
-    let main = match path.parent() {
-        Some(parent) if path.file_name() == Some(OsStr::new(".git")) => parent,
-        _ => path,
+fn main_directory(common: &Path) -> Option<String> {
+    let main = match common.parent() {
+        Some(parent) if common.file_name() == Some(OsStr::new(".git")) => parent,
+        _ => common,
     };
     main.to_str().map(str::to_owned)
+}
+
+/// What `repository` has checked out. Nothing for a bare one.
+fn checked_out(repository: &Repository) -> Result<Option<Commit>, git2::Error> {
+    if repository.is_bare() {
+        return Ok(None);
+    }
+    let commit = repository.head()?.peel_to_commit()?;
+    let head = repository.find_reference("HEAD")?;
+    let branch = head
+        .symbolic_target()?
+        .and_then(|name| name.strip_prefix("refs/heads/"));
+    Ok(Some(Commit {
+        hash: commit.id().to_string(),
+        subject: String::from_utf8_lossy(commit.summary_bytes().unwrap_or_default()).into_owned(),
+        branch: branch.map(str::to_owned),
+        dirty: dirty(repository)?,
+    }))
+}
+
+/// Whether a tracked file of `repository` or of one of its submodules has a change.
+fn dirty(repository: &Repository) -> Result<bool, git2::Error> {
+    let index = repository.index()?;
+    // libgit2 says that the files a sparse checkout leaves out are deleted.
+    let left_out = |entry: &StatusEntry<'_>| {
+        entry.status() == Status::WT_DELETED
+            && index
+                .get_path(Path::new(OsStr::from_bytes(entry.path_bytes())), 0)
+                .is_some_and(|entry| {
+                    IndexEntryExtendedFlag::from_bits_retain(entry.flags_extended)
+                        .is_skip_worktree()
+                })
+    };
+    let mut options = StatusOptions::new();
+    // It would count the untracked files of a submodule.
+    options
+        .include_untracked(false)
+        .include_ignored(false)
+        .exclude_submodules(true);
+    let files = repository.statuses(Some(&mut options))?;
+    if files.iter().any(|entry| !left_out(&entry)) {
+        return Ok(true);
+    }
+    Ok(index
+        .iter()
+        .filter(|entry| entry.mode == SUBMODULE)
+        .filter_map(|entry| String::from_utf8(entry.path).ok())
+        .filter_map(|path| {
+            repository
+                .submodule_status(&path, SubmoduleIgnore::Untracked)
+                .ok()
+        })
+        .any(|status| status.intersects(CHANGED_SUBMODULE)))
 }
 
 /// The remote that `written` names, as [`Workspace::places`] gives it: a URL that git reads, or
@@ -249,46 +282,16 @@ fn without_port(host: &str) -> Option<&str> {
     }
 }
 
-/// What `git status` says of the head.
-struct Head {
-    hash: String,
-    branch: Option<String>,
-    dirty: bool,
-}
-
-/// The head of `status`, as `git status --porcelain=v2 --branch` prints it. Nothing before the
-/// first commit.
-fn head(status: &[u8]) -> Option<Head> {
-    let mut hash: Option<String> = None;
-    let mut branch: Option<String> = None;
-    let mut dirty = false;
-    // Only a path may not be UTF-8, and no path is kept.
-    for line in String::from_utf8_lossy(status).lines() {
-        if let Some(oid) = line.strip_prefix("# branch.oid ") {
-            hash = (oid != "(initial)").then(|| oid.to_owned());
-        } else if let Some(name) = line.strip_prefix("# branch.head ") {
-            branch = (name != "(detached)").then(|| name.to_owned());
-        } else {
-            // Every other line that starts with no `#` is a file that changed.
-            dirty |= !line.starts_with('#');
-        }
-    }
-    Some(Head {
-        hash: hash?,
-        branch,
-        dirty,
-    })
-}
-
-/// The languages of most of `files`, names that each end with a zero byte, the most used first.
-fn languages(files: &[u8]) -> Vec<&'static str> {
+/// The languages of most of `files`, the most used first.
+fn languages(files: impl IntoIterator<Item: AsRef<[u8]>>) -> Vec<&'static str> {
     let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
-    let extensions = files.split(|byte| *byte == 0).filter_map(|file| {
-        Path::new(OsStr::from_bytes(file))
+    let known = files.into_iter().filter_map(|file| {
+        Path::new(OsStr::from_bytes(file.as_ref()))
             .extension()
             .and_then(OsStr::to_str)
+            .and_then(language)
     });
-    for language in extensions.filter_map(language) {
+    for language in known {
         let count = counts.entry(language).or_default();
         *count = count.saturating_add(1);
     }
