@@ -626,9 +626,9 @@ The measurements: [Prompt cache](docs/THINKING.md#prompt-cache).
 | Credential | How |
 |---|---|
 | Claude subscription | `fi login`, removed by `fi logout` |
-| API key | `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` |
+| API key | `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, or the profile of `ant auth login` |
 
-A stored login wins over the environment, as in pi, and a failed refresh is an error, not a fallback to the key. fi prints which one it uses when a session starts.
+`[anthropic] credential` in `config.toml` chooses: `"login"` (default) lets a stored login win over the environment, as in pi; `"key"` ignores the login. A failed refresh is an error, not a fallback to the key. Without any credential, the error comes before a session is stored. fi prints which one it uses when a session starts.
 
 `fi-anthropic` receives the directory of `auth.json` and a callback that shows the URL and asks for the code. It never prints.
 

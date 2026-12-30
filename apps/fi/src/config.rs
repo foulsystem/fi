@@ -107,6 +107,18 @@ pub(crate) struct Log {
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Anthropic {
     pub(crate) cache: CacheLifetime,
+    pub(crate) credential: CredentialChoice,
+}
+
+/// `credential` of `[anthropic]`: what a session signs in with.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum CredentialChoice {
+    /// The stored subscription login, else the key.
+    #[default]
+    Login,
+    /// `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` or the profile of `ant auth login`.
+    Key,
 }
 
 impl Default for Config {
@@ -163,6 +175,7 @@ pub(crate) fn read<T: DeserializeOwned + Default>(path: &Path) -> Result<T, Conf
 mod tests {
     use std::{error::Error as _, fs, process};
 
+    use super::CredentialChoice;
     use fi::log::Level;
     use fi_anthropic::CacheLifetime;
     use fi_core::Effort;
@@ -200,6 +213,7 @@ mod tests {
             read: Read { skip_shown: true },
             anthropic: Anthropic {
                 cache: CacheLifetime::OneHour,
+                credential: CredentialChoice::Login,
             },
             log: Log { level: Level::Info },
         };
@@ -220,6 +234,7 @@ mod tests {
             skip_shown = false
             [anthropic]
             cache = "5m"
+            credential = "key"
             [log]
             level = "trace"
         "#;
@@ -234,6 +249,7 @@ mod tests {
             read: Read { skip_shown: false },
             anthropic: Anthropic {
                 cache: CacheLifetime::FiveMinutes,
+                credential: CredentialChoice::Key,
             },
             log: Log {
                 level: Level::Trace,
