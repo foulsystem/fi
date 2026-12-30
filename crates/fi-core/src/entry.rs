@@ -114,6 +114,9 @@ pub struct ProviderId(String);
 pub struct CallId(String);
 
 impl Effort {
+    /// All of them, from the least.
+    pub const ALL: [Self; 5] = [Self::Low, Self::Medium, Self::High, Self::Xhigh, Self::Max];
+
     /// The word for it, as it is stored.
     #[must_use]
     pub const fn name(self) -> &'static str {
@@ -211,13 +214,7 @@ mod tests {
 
     #[test]
     fn an_effort_and_a_provider_are_stored_as_their_words() {
-        for effort in [
-            Effort::Low,
-            Effort::Medium,
-            Effort::High,
-            Effort::Xhigh,
-            Effort::Max,
-        ] {
+        for effort in Effort::ALL {
             let stored = serde_json::to_string(&effort).unwrap();
             assert_eq!(stored, format!("\"{}\"", effort.name()));
         }

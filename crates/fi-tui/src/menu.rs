@@ -29,17 +29,19 @@ pub(crate) struct Named {
 
 /// What a command does.
 pub(crate) enum Action {
-    /// Asks this of fi.
+    /// Asks this of fi. The command has no argument, unlike the others.
     Ask(Command),
-    /// Asks a side question: the only command with an argument.
+    /// Asks a side question.
     Side,
+    /// Changes the effort.
+    Effort,
 }
 
 /// The command that is followed by a side question.
 pub(crate) const SIDE: &str = "/btw";
 
 /// The commands, in the order the list shows them.
-pub(crate) const COMMANDS: [Named; 10] = [
+pub(crate) const COMMANDS: [Named; 11] = [
     Named {
         name: "/new",
         does: "start a new session",
@@ -68,6 +70,12 @@ pub(crate) const COMMANDS: [Named; 10] = [
         name: "/model",
         does: "choose the model",
         action: Action::Ask(Command::Models),
+        waits: false,
+    },
+    Named {
+        name: "/thinking",
+        does: "choose the effort",
+        action: Action::Effort,
         waits: false,
     },
     Named {
@@ -101,6 +109,15 @@ pub(crate) const COMMANDS: [Named; 10] = [
         waits: false,
     },
 ];
+
+/// The command that `text` names, and its argument, which may be empty. None when it is a message.
+pub(crate) fn named(text: &str) -> Option<(&'static Named, &str)> {
+    let (name, argument) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+    let named = COMMANDS.iter().find(|named| named.name == name)?;
+    let argument = argument.trim();
+    let fits = argument.is_empty() || !matches!(named.action, Action::Ask(_));
+    fits.then_some((named, argument))
+}
 
 /// What the list completes.
 #[derive(Debug, Clone, Copy)]
@@ -138,7 +155,7 @@ impl Menu {
             .filter(|named| named.name.starts_with(prompt))
             .map(|named| Choice {
                 text: named.name.to_owned(),
-                label: format!("{:<8}  {}", named.name, named.does),
+                label: format!("{:<9}  {}", named.name, named.does),
             })
             .collect();
         Self::open(Word::Command, choices)

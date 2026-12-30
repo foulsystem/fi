@@ -3,12 +3,13 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! What takes the place of the prompt while it is open: the tree of the session, a side question, the
-//! tables, and the list of sessions, of models and of what fills the context, which are one
-//! [`List`].
+//! tables, and the list of sessions, of models, of efforts and of what fills the context, which are
+//! one [`List`].
 
 use std::time::{Duration, SystemTime};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use fi_core::Effort;
 use nucleo_matcher::{
     Config, Matcher,
     pattern::{AtomKind, CaseMatching, Normalization, Pattern},
@@ -87,11 +88,19 @@ pub(crate) struct Held {
     total: u64,
 }
 
+/// An effort, and whether it is that of the next prompt.
+#[derive(Debug)]
+pub(crate) struct EffortRow {
+    effort: Effort,
+    current: bool,
+}
+
 /// Something that is open in place of the prompt.
 #[derive(Debug)]
 pub(crate) enum Picker {
     Sessions(List<SessionRow>),
     Models(List<ModelRow>),
+    Efforts(List<EffortRow>),
     Context(List<Held>),
     Tree(Box<Tree>),
     Side(Box<Side>),
@@ -171,6 +180,17 @@ impl Picker {
         }
     }
 
+    /// The efforts, of which `current` is that of the next prompt.
+    pub(crate) fn efforts(current: Effort) -> Self {
+        let mut list = List::default();
+        let rows = Effort::ALL.map(|effort| EffortRow {
+            effort,
+            current: effort == current,
+        });
+        list.fill(rows.into(), false);
+        Self::Efforts(list)
+    }
+
     /// Takes a key. `Some` once it is done with.
     pub(crate) fn key(&mut self, key: KeyEvent) -> Option<Picked> {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -189,6 +209,7 @@ impl Picker {
         match *self {
             Self::Sessions(ref mut list) => list.key(key),
             Self::Models(ref mut list) => list.key(key),
+            Self::Efforts(ref mut list) => list.key(key),
             Self::Context(ref mut list) => list.key(key),
             Self::Tree(ref mut tree) => tree.key(key),
             Self::Side(ref mut side) => {
@@ -208,6 +229,7 @@ impl Picker {
         match *self {
             Self::Sessions(ref mut list) => list.typed(|query| query.push_str(&text)),
             Self::Models(ref mut list) => list.typed(|query| query.push_str(&text)),
+            Self::Efforts(ref mut list) => list.typed(|query| query.push_str(&text)),
             Self::Context(ref mut list) => list.typed(|query| query.push_str(&text)),
             Self::Tree(ref mut tree) => tree.typed(|query| query.push_str(&text)),
             // Nothing is typed there.
@@ -228,6 +250,7 @@ impl Picker {
         match *self {
             Self::Sessions(ref mut list) => list.lines(width, most(height / 2), wall),
             Self::Models(ref mut list) => list.lines(width, most(height / 2), wall),
+            Self::Efforts(ref mut list) => list.lines(width, most(height / 2), wall),
             // It has a line under its title.
             Self::Context(ref mut list) => {
                 list.lines(width, most((height / 2).saturating_sub(1)), wall)
@@ -396,6 +419,38 @@ impl Item for ModelRow {
 
     fn take(&self) -> Option<Command> {
         Some(Command::Model(self.id.clone()))
+    }
+}
+
+impl Item for EffortRow {
+    const KEYS: &'static str = ModelRow::KEYS;
+
+    fn title(_: bool) -> &'static str {
+        "Select the effort"
+    }
+
+    fn same(&self, other: &Self) -> bool {
+        self.effort == other.effort
+    }
+
+    fn current(&self) -> bool {
+        self.current
+    }
+
+    fn words(&self) -> String {
+        self.effort.name().to_owned()
+    }
+
+    fn listed(&self) -> bool {
+        true
+    }
+
+    fn cells(&self, _: bool, _: SystemTime) -> Vec<String> {
+        vec![self.words()]
+    }
+
+    fn take(&self) -> Option<Command> {
+        Some(Command::Effort(self.effort))
     }
 }
 

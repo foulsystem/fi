@@ -698,3 +698,54 @@ fn escape_twice_while_fi_works_only_stops_it() {
     }
     assert!(window.app.picker.is_none());
 }
+
+fn enter(window: &mut Window) -> Option<Command> {
+    window.command(KeyCode::Enter, KeyModifiers::NONE)
+}
+
+#[test]
+fn thinking_lists_the_efforts_from_the_current_one() {
+    for width in WIDTHS {
+        let mut window = Window::new(width, 40);
+        // It is not refused while fi works.
+        window.update(Update::Working(true));
+        window.write("/thinking");
+        assert_eq!(enter(&mut window), None);
+        assert!(window.app.prompt.is_empty());
+        let listed = rows(&mut window).join("\n");
+        for effort in Effort::ALL {
+            assert!(listed.contains(effort.name()), "{listed}");
+        }
+        assert!(chosen(&mut window).contains("high"));
+        window.key(KeyCode::Down);
+        assert_eq!(enter(&mut window), Some(Command::Effort(Effort::Xhigh)));
+        assert_eq!(window.app.footer.effort, Effort::Xhigh);
+        assert_eq!(rows(&mut window).len(), 0);
+
+        // Escape changes nothing.
+        window.write("/thinking");
+        enter(&mut window);
+        window.key(KeyCode::Up);
+        assert!(window.key(KeyCode::Esc).is_empty());
+        assert_eq!(window.app.footer.effort, Effort::Xhigh);
+    }
+}
+
+#[test]
+fn thinking_takes_an_effort_by_its_name() {
+    let mut window = Window::new(80, 24);
+    for (typed, effort) in [
+        ("/thinking low", Effort::Low),
+        ("/thinking  MAX ", Effort::Max),
+    ] {
+        window.write(typed);
+        assert_eq!(enter(&mut window), Some(Command::Effort(effort)));
+        assert_eq!(window.app.footer.effort, effort);
+        assert!(window.app.prompt.is_empty());
+    }
+    window.write("/thinking lots");
+    assert_eq!(enter(&mut window), None);
+    assert_eq!(window.app.footer.effort, Effort::Max);
+    let text = window.text();
+    assert!(text.contains("low, medium, high, xhigh, max"), "{text}");
+}
