@@ -4,7 +4,6 @@
 
 //! What the fuzz targets check.
 #![expect(
-    clippy::panic,
     clippy::expect_used,
     reason = "a panic is how a target reports a failure"
 )]
@@ -19,11 +18,16 @@ thread_local! {
     static NU: Nu = Nu::new(
         Path::new("/"),
         [("PATH".to_owned(), env::var("PATH").unwrap_or_default())],
+        "",
     )
     .expect("an engine");
 }
 
 /// The externals of any source are parts of it: in order, apart from each other, and never empty.
+///
+/// # Panics
+///
+/// When they are not.
 pub fn externals(data: &[u8]) {
     let Ok(source) = str::from_utf8(data) else {
         return;
@@ -43,6 +47,10 @@ pub fn externals(data: &[u8]) {
 }
 
 /// An entry that can be read is written back as JSON that reads as the same entry.
+///
+/// # Panics
+///
+/// When it is not.
 pub fn entry(data: &[u8]) {
     let Ok(entry) = serde_json::from_slice::<Entry>(data) else {
         return;

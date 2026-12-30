@@ -61,6 +61,6 @@ unreachable = "warn"
 unused_result_ok = "warn"
 unwrap_used = "warn"
 wildcard_enum_match_arm = "warn"
-# Instrumented and optimised in one unit, this crate alone needs more than 8 GB to build. No target runs its commands.
+# The largest crate by far, and no target runs its commands.
 [profile.release.package.nu-command]
 opt-level = 0
