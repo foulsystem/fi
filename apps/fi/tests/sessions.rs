@@ -510,6 +510,23 @@ fn a_prompt_out_of_turns_is_continued() {
 }
 
 #[test]
+fn a_request_is_stored_with_the_commit_of_the_program() {
+    let sandbox = Sandbox::new("commit");
+    let database = sandbox.root.join("data/fi/fi.db");
+    let read = format!(
+        "open '{}' | query db 'select fi_version, fi_commit from request' | first | values | to json --raw",
+        database.display()
+    );
+    let replies = [nu("t1", &read), done()];
+    let (code, said, requests) = sandbox.answered(&mut sandbox.fi(&["go"]), &replies);
+    assert_eq!(code, Some(0_i32), "{said}");
+    // Without git there is no commit.
+    let stored = json!([env!("CARGO_PKG_VERSION"), option_env!("FI_COMMIT")]);
+    assert_eq!(result(&requests[1], "t1"), (format!("{stored}\n"), false));
+    sandbox.remove();
+}
+
+#[test]
 fn the_first_command_of_a_continued_session_says_its_shell_is_new() {
     let sandbox = Sandbox::new("shell");
     fs::create_dir(sandbox.work.join("sub")).unwrap();

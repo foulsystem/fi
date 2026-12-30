@@ -105,6 +105,24 @@ fn each_try_is_a_row_and_the_reply_has_the_last_that_did_not_fail() {
 }
 
 #[test]
+fn a_try_says_which_fi_made_it() {
+    let scratch = Scratch::new("tries-fi");
+    for commit in [None, Some("abc-dirty")] {
+        let store = scratch.store().built_from(commit);
+        let mut session = create(store, &[]).unwrap();
+        session.tries(&[made(Ok(Stop::Done))], false).unwrap();
+    }
+    let version = env!("CARGO_PKG_VERSION");
+    assert_eq!(
+        rows(&scratch, "request", "fi_version, fi_commit"),
+        [
+            format!(r#"["{version}",null]"#),
+            format!(r#"["{version}","abc-dirty"]"#),
+        ]
+    );
+}
+
+#[test]
 fn without_a_reply_no_try_has_an_entry() {
     let scratch = Scratch::new("tries-alone");
     let mut session = scratch.session();

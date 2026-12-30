@@ -19,6 +19,7 @@ use super::{
 use crate::StoreError;
 
 mod version_3;
+mod version_4;
 
 fn uuids(database: &mut SqliteConnection) -> Vec<Uuid> {
     let stored: Vec<String> = session::table

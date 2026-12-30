@@ -400,6 +400,16 @@ create table git_commit (
   unique (project, hash)
 ) strict;
 
+create table machine (
+  id         integer primary key,
+  uid        text    not null unique,  -- as the system names it
+  name       text    not null,         -- its host name
+  os         text    not null,
+  arch       text    not null,
+  first_seen integer not null,
+  last_seen  integer not null
+) strict;
+
 create table session (
   id             integer primary key,
   uuid           text    not null unique,
@@ -415,6 +425,7 @@ create table session (
   system         text    not null,
   tools          text    not null,
   head           integer references entry(id),
+  machine        integer references machine(id),  -- where it was stored first
   unique (origin, imported_id)
 ) strict;
 
@@ -458,7 +469,9 @@ create table request (
   cache_write_1h    integer,
   cache_miss        text,
   cache_miss_tokens integer,
-  reported_cost     integer                        -- millionths of a dollar, from an import
+  reported_cost     integer,                       -- millionths of a dollar, from an import
+  fi_version        text,                          -- the fi that sent it, null for an import
+  fi_commit         text                           -- ends in -dirty with uncommitted changes
 ) strict;
 
 create table tool_call (
@@ -510,6 +523,7 @@ create virtual table search using fts5(
 create index session_project on session(project);
 create index session_cwd on session(cwd, last_active_at);
 create index session_head on session(head);
+create index session_machine on session(machine);
 create index session_parent on session(parent);
 create index entry_session on entry(session);
 create index entry_parent on entry(parent);
@@ -548,6 +562,10 @@ where r.input is not null or r.reported_cost is not null;
 | new, or none | new | a new project |
 
 What this cannot tell, such as a directory without a remote that moved, is joined by hand with `fi project merge`. A directory reused for another repository is wrongly taken for a renamed remote.
+
+**Machines.** Each session says which machine it was stored on, so that several databases can be read together. The id is the one the system got at its installation: `/etc/machine-id` on Linux, the hardware's UUID on macOS. It is stored as it is, to match what other programs say. `machine-id(5)` calls it confidential, so it is not sent to a provider or logged. Most containers have none: their sessions have no machine, or all of them would seem to be one.
+
+**Builds.** Each request says the version and the commit of the fi that sent it, so that two builds can be compared. The build script of `apps/fi` asks git for the commit, so a commit rebuilds the binary and no library.
 
 **Commits.** Each entry says which commit was checked out when it was stored. The subject is kept because a rebase makes commits disappear. fi reads the repository before a message of the user and after each call of `nu`, `edit` or `write`, with `git2`: no program is started and nothing is written. After one answer that takes more than 2 s, fi stops asking for that session. A repository that libgit2 cannot read, such as one in the reftable or SHA-256 format, counts as none.
 

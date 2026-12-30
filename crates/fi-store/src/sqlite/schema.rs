@@ -31,6 +31,18 @@ diesel::table! {
 }
 
 diesel::table! {
+    machine (id) {
+        id -> BigInt,
+        uid -> Text,
+        name -> Text,
+        os -> Text,
+        arch -> Text,
+        first_seen -> BigInt,
+        last_seen -> BigInt,
+    }
+}
+
+diesel::table! {
     session (id) {
         id -> BigInt,
         uuid -> Text,
@@ -46,6 +58,7 @@ diesel::table! {
         system -> Text,
         tools -> Text,
         head -> Nullable<BigInt>,
+        machine -> Nullable<BigInt>,
     }
 }
 
@@ -90,6 +103,8 @@ diesel::table! {
         cache_miss -> Nullable<Text>,
         cache_miss_tokens -> Nullable<BigInt>,
         reported_cost -> Nullable<BigInt>,
+        fi_version -> Nullable<Text>,
+        fi_commit -> Nullable<Text>,
     }
 }
 
