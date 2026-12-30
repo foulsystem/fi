@@ -405,5 +405,5 @@ fn the_sessions_listed_are_those_with_a_title_the_one_used_last_first() {
             (1, "one", 1, "app", Path::new("/work/app"), at(1)),
         ]
     );
-    assert_eq!(scratch.resume(1).unwrap().project().unwrap(), 1);
+    assert_eq!(scratch.resume(2).unwrap().project().unwrap(), 2);
 }

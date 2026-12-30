@@ -19,11 +19,11 @@ fn user(text: &str) -> Entry {
     Entry::User(vec![Content::Text(text.to_owned())])
 }
 
-/// A response that holds `part`, read as stored: `native` holds any JSON.
-fn response(part: &serde_json::Value) -> Entry {
+/// A response that holds `parts`, read as stored: `native` holds any JSON.
+fn response(parts: &serde_json::Value) -> Entry {
     let response = json!({"assistant": {
         "origin": {"provider": "p", "model": "m"},
-        "parts": [part],
+        "parts": parts,
         "native": null,
         "usage": Usage::default(),
     }});
@@ -31,19 +31,20 @@ fn response(part: &serde_json::Value) -> Entry {
 }
 
 fn answer(text: &str) -> Entry {
-    response(&json!({ "text": text }))
+    response(&json!([{ "text": text }]))
 }
 
 fn read(id: &str, path: &str) -> Entry {
-    response(&json!({"call": {"id": id, "name": "read", "input": {"path": path}}}))
+    response(&json!([{"call": {"id": id, "name": "read", "input": {"path": path}}}]))
 }
 
-fn results(id: &str) -> Entry {
-    Entry::Results(vec![ToolResult {
-        call: CallId::new(id),
+fn results(ids: &[&str]) -> Entry {
+    let result = |id: &&str| ToolResult {
+        call: CallId::new(*id),
         content: vec![Content::Text("text".to_owned())],
         failed: false,
-    }])
+    };
+    Entry::Results(ids.iter().map(result).collect())
 }
 
 fn stored(entries: Vec<(i64, Option<i64>, Entry)>) -> Vec<TreeEntry> {
@@ -61,7 +62,7 @@ fn entries() -> Vec<TreeEntry> {
         (3, Some(2), answer("hello")),
         (4, Some(3), user("left")),
         (5, Some(4), read("a", "src/a.rs")),
-        (6, Some(5), results("a")),
+        (6, Some(5), results(&["a"])),
         (7, Some(6), answer("done left")),
         (8, Some(3), user("right")),
         (9, Some(8), answer("done right")),
@@ -127,6 +128,11 @@ fn the_tree_draws_its_branches_and_opens_where_the_session_stands() {
         ]
     );
     assert!(window.text().contains("Session tree"));
+    // Down from the last row goes to the first.
+    for _ in 0_u8..7 {
+        window.key(KeyCode::Down);
+    }
+    assert_eq!(chosen(&mut window), "→ • user: start");
     // At 30 columns the rows are cut, and the deep ones keep their entry.
     let mut narrow = tree(30, entries(), Some(7));
     assert!(
@@ -138,6 +144,56 @@ fn the_tree_draws_its_branches_and_opens_where_the_session_stands() {
         rows(&mut narrow)
             .iter()
             .all(|row| row.chars().count() <= 30)
+    );
+}
+
+/// A branch in a branch, `depth` times: the message of each level says which.
+fn forks(depth: i64) -> Vec<TreeEntry> {
+    let mut entries = vec![(1, None, user("0"))];
+    for level in 1..=depth {
+        let above = if level > 1 { 2 * (level - 1) } else { 1 };
+        entries.push((2 * level, Some(above), user(&level.to_string())));
+        entries.push((2 * level + 1, Some(above), user("leaf")));
+    }
+    stored(entries)
+}
+
+#[test]
+fn a_deep_branch_loses_the_left_side_of_what_is_over_half_of_the_width() {
+    let mut narrow = tree(30, forks(13), None);
+    let rows_of_narrow = rows(&mut narrow);
+    // Five levels take half of the width, and the sixth is cut to the same.
+    for level in [5_u8, 6] {
+        let row = format!("  │  │  │  │  ├─ user: {level}");
+        assert!(rows_of_narrow.contains(&row), "{rows_of_narrow:?}");
+    }
+    let mut wide = tree(80, forks(13), None);
+    let row = format!("  {}├─ user: 13", "│  ".repeat(12));
+    assert!(rows(&mut wide).contains(&row), "{}", wide.text());
+}
+
+#[test]
+fn a_row_says_the_first_text_of_a_response_and_how_many_results_there_are() {
+    let entries = stored(vec![
+        (1, None, user("go")),
+        (
+            2,
+            Some(1),
+            response(&json!([{"text": "first"}, {"text": "second"}])),
+        ),
+        (3, Some(2), read("a", "src/a.rs")),
+        (4, Some(3), results(&["a", "b"])),
+        // A response without text is not shown.
+        (5, Some(4), answer(" ")),
+    ]);
+    let mut window = tree(80, entries, Some(5));
+    assert_eq!(
+        rows(&mut window),
+        [
+            "  • user: go",
+            "  • assistant: first",
+            "→ • read: src/a.rs +1",
+        ]
     );
 }
 
@@ -188,12 +244,18 @@ fn what_is_typed_keeps_the_rows_with_every_word() {
             window.key(KeyCode::Backspace);
         }
         assert_eq!(rows(&mut window).len(), 11);
+        // The letters that filter with Control are typed without it.
+        window.write("dua");
+        assert!(window.text().contains("> dua"));
     }
 }
 
 #[test]
 fn alt_left_folds_the_branch_and_alt_right_opens_it() {
     let mut window = tree(80, entries(), Some(7));
+    // Without Alt, the arrow does nothing.
+    window.key(KeyCode::Left);
+    assert_eq!(rows(&mut window).len(), 11);
     alt(&mut window, KeyCode::Left);
     assert_eq!(chosen(&mut window), "→ ├─ ⊞ • user: left");
     assert!(
@@ -201,6 +263,8 @@ fn alt_left_folds_the_branch_and_alt_right_opens_it() {
             .iter()
             .any(|row| row.contains("done left"))
     );
+    window.key(KeyCode::Right);
+    assert!(chosen(&mut window).contains('⊞'));
     alt(&mut window, KeyCode::Right);
     assert!(
         rows(&mut window)
@@ -210,6 +274,15 @@ fn alt_left_folds_the_branch_and_alt_right_opens_it() {
     // Control folds too.
     window.press(KeyCode::Left, KeyModifiers::CONTROL);
     assert!(chosen(&mut window).contains('⊞'));
+
+    // An entry with nothing below it folds the branch it is in.
+    let mut window = tree(80, entries(), Some(7));
+    for _ in 0_u8..3 {
+        window.key(KeyCode::Down);
+    }
+    assert!(chosen(&mut window).contains("user: deeper"));
+    alt(&mut window, KeyCode::Left);
+    assert_eq!(chosen(&mut window), "→ └─ ⊞ user: right");
 }
 
 #[test]
@@ -421,7 +494,9 @@ fn sessions_of_the_project_are_listed_and_tab_shows_all() {
         assert!(!window.text().contains("Resume a session"));
 
         let mut window = sessions(width);
+        assert!(window.text().contains("Resume a session (this"));
         window.key(KeyCode::Tab);
+        assert!(window.text().contains("Resume a session (all"));
         assert_eq!(rows(&mut window).len(), 3);
         assert!(window.text().contains("theirs"));
         window.write("docs");
@@ -429,6 +504,23 @@ fn sessions_of_the_project_are_listed_and_tab_shows_all() {
         let taken = window.command(KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(taken, Some(Command::Resume(2)));
     }
+}
+
+#[test]
+fn a_list_goes_round_and_keeps_its_choice_when_it_comes_again() {
+    let mut window = sessions(80);
+    // From the last row, down goes to the first.
+    window.key(KeyCode::Down);
+    assert!(chosen(&mut window).contains("fix the parser"));
+    // A letter with Control or Alt is not typed.
+    window.control('x');
+    alt(&mut window, KeyCode::Char('x'));
+    assert_eq!(rows(&mut window).len(), 2);
+    window.update(Update::Sessions(vec![
+        session(4, "newer", true),
+        session(1, "fix the parser", true),
+    ]));
+    assert!(chosen(&mut window).contains("fix the parser"));
 }
 
 #[test]
@@ -455,6 +547,17 @@ fn models_are_listed_and_a_list_that_comes_later_keeps_the_choice() {
             loading: true,
         });
         assert!(chosen(&mut window).contains("✓ ONE"));
+        assert!(window.text().contains("Select a model"));
+        // While more are to come, a list with rows still says that none matches.
+        window.write("zz");
+        assert!(rows(&mut window)[0].contains("no match"));
+        window.key(KeyCode::Backspace);
+        window.key(KeyCode::Backspace);
+        window.write("tw");
+        assert_eq!(rows(&mut window).len(), 1);
+        assert!(chosen(&mut window).contains("TWO"));
+        window.key(KeyCode::Backspace);
+        window.key(KeyCode::Backspace);
         window.key(KeyCode::Down);
         window.update(Update::Models {
             models: vec![model("new", false), model("one", true), model("two", false)],
@@ -462,8 +565,7 @@ fn models_are_listed_and_a_list_that_comes_later_keeps_the_choice() {
         });
         assert!(chosen(&mut window).contains("TWO"));
         if width == 80 {
-            assert!(chosen(&mut window).contains("200k"));
-            assert!(chosen(&mut window).contains("$25 out"));
+            assert_eq!(chosen(&mut window), "→   TWO  two  200k  $5 in  $25 out");
         }
         let taken = window.command(KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(taken, Some(Command::Model("two".to_owned())));
@@ -524,10 +626,24 @@ fn a_list_takes_half_the_window_and_the_tree_two_thirds() {
         window.update(Update::Sessions(many));
         // With the borders, the title, what is typed and the keys: 12 rows of 24.
         assert_eq!(rows(&mut window).len(), 7);
-        window.key(KeyCode::PageDown);
-        window.key(KeyCode::PageDown);
+        for _ in 0_u8..3 {
+            window.key(KeyCode::PageDown);
+        }
+        window.key(KeyCode::PageUp);
+        // The chosen one is in the middle of the rows.
+        let middle = rows(&mut window).iter().position(|row| row.contains("→ "));
+        assert_eq!(middle, Some(3));
         let taken = window.command(KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(taken, Some(Command::Resume(15)));
+
+        let many = (0_u8..50).map(|n| model(&format!("m{n}"), false)).collect();
+        let mut window = Window::new(width, 24);
+        window.app.picker = crate::list::Picker::of(&Command::Models);
+        window.update(Update::Models {
+            models: many,
+            loading: false,
+        });
+        assert_eq!(rows(&mut window).len(), 7);
 
         let chain = (1..=50)
             .map(|id| (id, (id > 1).then(|| id - 1), user("u")))
@@ -539,6 +655,12 @@ fn a_list_takes_half_the_window_and_the_tree_two_thirds() {
             head: Some(50),
         });
         assert_eq!(rows(&mut window).len(), 11);
+        // A page is as many rows.
+        window.key(KeyCode::PageUp);
+        window.key(KeyCode::PageUp);
+        window.key(KeyCode::PageDown);
+        let taken = window.command(KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(taken, Some(Command::Branch(Some(38))));
     }
 }
 
@@ -553,11 +675,17 @@ fn a_session_says_how_long_ago_it_was_used() {
         row.used = wall - Duration::from_secs(seconds);
         row
     };
-    let listed = vec![used(1, 300), used(2, 3 * 3_600), used(3, 12 * 86_400)];
+    let mut long = used(3, 12 * 86_400);
+    long.title = "a".repeat(100);
+    let listed = vec![used(1, 300), used(2, 3 * 3_600), long];
     window.update(Update::Sessions(listed));
     for ago in ["5m", "3h", "12d"] {
         assert!(window.text().contains(ago), "{ago}");
     }
+    // A long title is cut to what the other columns leave of the width.
+    let row = &rows(&mut window)[2];
+    assert!(row.ends_with("a...  12d"), "{row}");
+    assert_eq!(row.chars().count(), 80);
 }
 
 #[test]

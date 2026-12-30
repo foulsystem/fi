@@ -547,11 +547,11 @@ fn listing() -> String {
         "effort": { "supported": true, "high": yes, "low": yes, "max": yes, "medium": yes },
         "thinking": { "supported": true, "types": { "adaptive": yes, "enabled": yes } },
     });
-    let models: Vec<Value> = ["claude-opus-5-6", "claude-haiku-5-5"]
+    let models: Vec<Value> = [("claude-opus-5-6", "Opus"), ("claude-haiku-5-5", "Haiku")]
         .into_iter()
-        .map(|id| {
+        .map(|(id, name)| {
             json!({
-                "type": "model", "id": id, "display_name": id,
+                "type": "model", "id": id, "display_name": name,
                 "created_at": "2026-01-01T00:00:00Z",
                 "max_input_tokens": 200_000_i32, "max_tokens": 128_000_i32,
                 "lifecycle": "active",
@@ -581,7 +581,8 @@ fn a_model_chosen_while_fi_works_answers_from_the_next_prompt_on() {
     sandbox.api.reply(listing());
     terminal.shows("claude-haiku-5-5");
     terminal.type_in("haiku\r");
-    terminal.shows("from the next prompt on");
+    // The first response took few tokens, which are said as one thousand.
+    terminal.shows("Haiku from the next prompt on: it has to write about 1k tokens");
     // 90% of its window, which is under the configured limit.
     terminal.shows("/180k");
     fs::write(sandbox.work.join("release"), "").unwrap();

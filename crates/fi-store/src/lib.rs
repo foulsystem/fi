@@ -1103,12 +1103,14 @@ mod tests {
         append(&mut session, &["c"]);
         // Before the first entry: a second root.
         session.branch(None).unwrap();
+        assert_eq!(session.head().unwrap(), None);
         assert_eq!(json(&session.context().unwrap()), json(&[]));
         append(&mut session, &["d"]);
 
         let entries = session.entries().unwrap();
 
         let numbers = scratch.numbers(id);
+        assert_eq!(session.head().unwrap(), Some(numbers[3]));
         let said: Vec<_> = entries.iter().map(|e| (e.id, e.parent)).collect();
         assert_eq!(
             said,

@@ -166,7 +166,7 @@ impl Tree {
         let mut index: HashMap<i64, usize> = HashMap::new();
         let mut calls: HashMap<CallId, String> = HashMap::new();
         self.nodes = Vec::with_capacity(entries.len());
-        for TreeEntry { id, parent, entry } in entries {
+        for (at, TreeEntry { id, parent, entry }) in entries.into_iter().enumerate() {
             let (kind, label) = described(entry, &mut calls);
             self.nodes.push(Node {
                 id,
@@ -178,7 +178,7 @@ impl Tree {
                 label,
                 current: false,
             });
-            index.insert(id, self.nodes.len() - 1);
+            index.insert(id, at);
         }
         self.head = head.and_then(|head| index.get(&head).copied());
         let mut at = self.head;
@@ -417,12 +417,11 @@ impl Tree {
                 return String::new();
             };
             // Half of the width is left to the entry.
-            let mut prefix = row.prefix.as_str();
-            while prefix.width() > width / 2 {
-                let mut chars = prefix.chars();
-                chars.next();
-                prefix = chars.as_str();
-            }
+            let starts = row.prefix.char_indices();
+            let prefix = starts
+                .filter_map(|(at, _)| row.prefix.get(at..))
+                .find(|prefix| prefix.width() <= width / 2)
+                .unwrap_or_default();
             let current = if node.current { "• " } else { "" };
             let folded = if self.folded.contains(&row.node) {
                 "⊞ "
