@@ -3,7 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! `fi` without a prompt, in a terminal: what the UI asks for is done on one provider, and on one
-//! toolbox and session until `/new`.
+//! toolbox and session until `/new` or `/resume`.
 
 mod shell;
 
@@ -13,25 +13,30 @@ use std::{
     path::{Path, PathBuf},
     process::ExitCode,
     sync::Arc,
-    time::{Duration, SystemTime},
+    time::SystemTime,
 };
 
-use fi_anthropic::Anthropic;
-use fi_core::{Cost, Effort, Entry, Event, Outcome};
+use fi_anthropic::{Anthropic, AnthropicError};
+use fi_core::{
+    Catalog as _, Cost, Effort, Entry, Event, Journal as _, Model, Outcome, Provider as _,
+};
 use fi_runtime::{Extended, Limits, Message, Queue, Toolbox, Trust, User, When};
 use fi_store::{Session, Store, StoreError};
-use fi_tui::{Command, Footer, Update};
+use fi_tui::{Command, Footer, ModelRow, SessionRow, TreeEntry, Update};
 use ignore::WalkBuilder;
 use tokio::{
     sync::{
         mpsc::{self, UnboundedReceiver, UnboundedSender},
         watch,
     },
-    task,
+    task::{self, JoinError, JoinSet},
 };
 
 use self::shell::Shell;
-use crate::{CANCELLED, FiError, Place, config, described, interrupt, stops, trust};
+use crate::{
+    CANCELLED, FiError, Place, Stored, capped, carry_on, config, described, interrupt, models,
+    session_model, stops, trust,
+};
 
 /// Said when the UI asks for what has to wait, before it knows that fi works.
 const BUSY: &str = "fi is working: press Esc to stop it first";
@@ -39,10 +44,15 @@ const BUSY: &str = "fi is working: press Esc to stop it first";
 /// How many files the UI is told about at most.
 const MOST_FILES: usize = 100_000;
 
+/// What the provider answers when asked for its models.
+type Listed = Result<Vec<Model>, AnthropicError>;
+
 /// What the UI starts with.
-pub(crate) struct Interactive<'a> {
+pub(crate) struct Interactive {
     pub(crate) place: Place,
-    pub(crate) provider: &'a Anthropic,
+    /// It asks for the model of `session`.
+    pub(crate) provider: Anthropic,
+    /// The configured model, which a new session has.
     pub(crate) model: String,
     pub(crate) session: Session,
     pub(crate) toolbox: Toolbox,
@@ -63,12 +73,18 @@ struct Link {
     cwd: PathBuf,
     /// The session, whose cost the footer shows.
     session: i64,
-    /// A connection that the session does not have, to read what it costs.
-    costs: Store,
-    /// How long the provider keeps its cache, from the start of a request.
-    cache_lifetime: Duration,
+    /// A connection that the session does not have, for what is not of the current one.
+    store: Store,
+    /// As configured: those of a prompt also depend on its model.
+    limits: Limits,
+    /// The size of the context as of the last response, which another model has to read anew.
+    context: Option<u64>,
     /// When what the next request is sent after was last stored.
     stored: SystemTime,
+    /// The provider, as asked for its models: a copy, since the loop has the other one.
+    catalog: Anthropic,
+    /// The question for the models, while it is not answered.
+    listing: JoinSet<Listed>,
 }
 
 impl Link {
@@ -79,10 +95,24 @@ impl Link {
         }
     }
 
-    /// Shows the footer, with the branch and the cost as they are now.
+    /// Says `update`, or why there is none.
+    fn answer(&self, update: Result<Update, StoreError>) {
+        self.say(update.unwrap_or_else(|error| Update::Error(described(&error))));
+    }
+
+    /// The limits of a prompt of the model the footer shows.
+    fn limits(&self) -> Limits {
+        capped(self.limits, &self.store, &self.footer.model).unwrap_or_else(|error| {
+            self.say(Update::Error(described(&error)));
+            self.limits
+        })
+    }
+
+    /// Shows the footer, with the branch, the limit and the cost as they are now.
     fn footer(&mut self) {
         self.footer.branch = branch(&self.cwd);
-        match self.costs.cost(self.session) {
+        self.footer.limit = self.limits().limit;
+        match self.store.cost(self.session) {
             Ok(cost) => self.footer.cost = cost,
             Err(error) => self.say(Update::Error(described(&error))),
         }
@@ -100,11 +130,18 @@ impl Link {
     fn show(&mut self, session: &Session) -> Result<(), StoreError> {
         let history = session.history(None)?;
         self.footer.cache = fi_runtime::requested(&history)
-            .and_then(|start| start.checked_add(self.cache_lifetime));
+            .and_then(|start| start.checked_add(self.limits.cache_lifetime));
         let shown = history
             .iter()
             .rposition(|record| matches!(record.entry, Entry::Compaction(_)))
             .unwrap_or(0);
+        self.context = history.iter().skip(shown).rev().find_map(|record| {
+            if let Entry::Assistant { usage, .. } = record.entry {
+                Some(usage.context())
+            } else {
+                None
+            }
+        });
         let entries = history
             .into_iter()
             .skip(shown)
@@ -112,6 +149,85 @@ impl Link {
             .collect();
         self.say(Update::Entries(entries));
         Ok(())
+    }
+
+    /// Takes the model the UI chose for the next prompt, and says what that costs.
+    fn model(&mut self, model: String) {
+        let said = self.chosen(&model).map(Update::Notice);
+        self.answer(said);
+        self.footer.model = model;
+        self.footer();
+    }
+
+    /// What is said as `model` is chosen: the whole context has to be written to its cache.
+    fn chosen(&self, model: &str) -> Result<String, StoreError> {
+        let listed = self.store.models(Anthropic::NAME)?;
+        let name = listed.iter().find(|listed| listed.id == model);
+        let name = name.map_or(model, |listed| &listed.name);
+        let said = format!("{name} from the next prompt on");
+        let Some(tokens) = self.context else {
+            return Ok(said);
+        };
+        let thousands = (tokens.saturating_add(500) / 1000).max(1);
+        let said = format!("{said}: it has to write about {thousands}k tokens to its cache");
+        let lifetime = self.limits.cache_lifetime;
+        let price = self
+            .store
+            .cache_write(Anthropic::NAME, model, tokens, lifetime)?;
+        Ok(match price {
+            Some(price) => format!("{said}, {price}"),
+            None => said,
+        })
+    }
+
+    /// Shows the stored models, and asks the provider for them unless it is being asked.
+    fn list_models(&mut self) {
+        if self.listing.is_empty() {
+            let catalog = self.catalog.clone();
+            self.listing.spawn(async move { catalog.models().await });
+        }
+        self.models(true);
+    }
+
+    /// Stores the models the provider answered with, and shows them.
+    fn listed(&self, answer: Result<Listed, JoinError>) {
+        let failed: Option<String> = match answer {
+            Ok(Ok(models)) => {
+                let stored = self.store.set_models(Anthropic::NAME, &models);
+                stored.err().map(|error| described(&error))
+            }
+            Ok(Err(error)) => Some(described(&error)),
+            Err(error) => Some(described(&error)),
+        };
+        if let Some(failed) = failed {
+            self.say(Update::Notice(failed));
+        }
+        self.models(false);
+    }
+
+    /// Shows the stored models that fi can use.
+    fn models(&self, loading: bool) {
+        let models = self.store.models(Anthropic::NAME).map(|listed| {
+            let usable = listed
+                .iter()
+                .filter(|model| Anthropic::usable(&model.details));
+            let models = usable
+                .map(|model| {
+                    let [name, id, context, input, output, _] = models::row(model);
+                    let current = id == self.footer.model;
+                    ModelRow {
+                        id,
+                        name,
+                        context,
+                        input,
+                        output,
+                        current,
+                    }
+                })
+                .collect();
+            Update::Models { models, loading }
+        });
+        self.answer(models);
     }
 
     /// Lists the files of the working directory for the UI, off this thread, which answers it
@@ -174,12 +290,15 @@ impl Link {
     fn event(&mut self, event: Event, queue: &Queue, shell: &Shell) {
         match event {
             // What a request is sent after.
-            Event::Sent(_) | Event::Ran(_) | Event::Compacted { .. } => {
+            Event::Sent(_) | Event::Ran(_) => self.stored = SystemTime::now(),
+            Event::Compacted { .. } => {
+                self.context = None;
                 self.stored = SystemTime::now();
             }
             // The request of this response was sent after what was stored before it.
-            Event::Usage(_) => {
-                self.footer.cache = self.stored.checked_add(self.cache_lifetime);
+            Event::Usage(usage) => {
+                self.context = Some(usage.context());
+                self.footer.cache = self.stored.checked_add(self.limits.cache_lifetime);
                 self.stored = SystemTime::now();
             }
             Event::Text(_)
@@ -208,12 +327,13 @@ enum Flow {
     End,
 }
 
-struct App<'a> {
+struct App {
     place: Place,
-    provider: &'a Anthropic,
+    provider: Anthropic,
+    /// The configured model, which a new session has.
+    model: String,
     session: Session,
     toolbox: Arc<Toolbox>,
-    limits: Limits,
     queue: Queue,
     shell: Shell,
     link: Link,
@@ -223,8 +343,8 @@ struct App<'a> {
 }
 
 /// Runs the UI until the user quits or a signal asks to stop, then says how to go on.
-pub(crate) async fn run(start: Interactive<'_>) -> Result<ExitCode, FiError> {
-    let costs = Store::open(&start.place.data)?;
+pub(crate) async fn run(start: Interactive) -> Result<ExitCode, FiError> {
+    let store = Store::open(&start.place.data)?;
     let (signal, signalled) = watch::channel(false);
     // Before the UI takes the terminal, so that a `kill` meanwhile gives it back.
     tokio::spawn(interrupt(stops(true).map_err(FiError::Signals)?, signal));
@@ -237,22 +357,25 @@ pub(crate) async fn run(start: Interactive<'_>) -> Result<ExitCode, FiError> {
             updates: Some(updates),
             footer: footer(
                 &start.place.cwd,
-                start.model,
+                start.provider.model().to_owned(),
                 start.effort,
                 start.limits,
                 start.provider.subscription(),
             ),
             cwd: start.place.cwd.clone(),
             session: start.session.id(),
-            costs,
-            cache_lifetime: start.limits.cache_lifetime,
+            store,
+            limits: start.limits,
+            context: None,
             stored: SystemTime::now(),
+            catalog: start.provider.clone(),
+            listing: JoinSet::new(),
         },
         place: start.place,
         provider: start.provider,
+        model: start.model,
         session: start.session,
         toolbox: Arc::new(start.toolbox),
-        limits: start.limits,
         queue: Queue::default(),
         shell: Shell::default(),
         commands,
@@ -281,7 +404,7 @@ async fn stopped(signalled: &mut watch::Receiver<bool>) {
     drop(signalled.wait_for(|stop| *stop).await);
 }
 
-impl App<'_> {
+impl App {
     /// Shows the session, then does what the UI asks for until it ends.
     async fn serve(&mut self, go_on: bool) -> Result<(), FiError> {
         self.link.show(&self.session)?;
@@ -304,6 +427,10 @@ impl App<'_> {
                     self.link.ran(ran);
                     continue;
                 }
+                Some(listed) = self.link.listing.join_next() => {
+                    self.link.listed(listed);
+                    continue;
+                }
                 command = self.commands.recv() => command,
             };
             match command {
@@ -320,6 +447,16 @@ impl App<'_> {
                 Some(Command::Effort(effort)) => self.link.effort(effort),
                 Some(Command::Compact) => self.compact(),
                 Some(Command::New) => self.new_session().await,
+                Some(Command::Sessions) => self.link.answer(self.sessions()),
+                Some(Command::Resume(id)) => self.resume(id).await,
+                Some(Command::Models) => self.link.list_models(),
+                Some(Command::Model(model)) => self.link.model(model),
+                Some(Command::Tree) => self.link.answer(tree(&self.session)),
+                Some(Command::Branch(to)) => {
+                    if let Err(error) = self.branch(to) {
+                        self.link.say(Update::Error(described(&error)));
+                    }
+                }
                 Some(Command::Quit) | None => return Ok(()),
             }
         }
@@ -333,12 +470,14 @@ impl App<'_> {
 
     /// Answers `message`, or goes on without one, while taking what the UI asks for.
     async fn work(&mut self, message: Option<Message>) -> Flow {
+        // A model chosen since the last prompt counts from this one on.
+        self.provider.set_model(self.link.footer.model.clone());
         let Self {
             ref place,
-            provider,
+            ref provider,
+            model: _,
             ref mut session,
             ref toolbox,
-            limits,
             ref queue,
             ref mut shell,
             ref mut link,
@@ -370,6 +509,7 @@ impl App<'_> {
             cancel: &cancelled,
             queue,
         };
+        let limits = link.limits();
         let mut flow = Flow::Continue;
         let ended = {
             let answer = fi_runtime::prompt(provider, &tools, session, message, limits, user);
@@ -395,6 +535,7 @@ impl App<'_> {
                         link.event(event, queue, shell);
                     }
                     ran = shell.ended() => link.ran(ran),
+                    Some(listed) = link.listing.join_next() => link.listed(listed),
                     command = commands.recv(), if flow == Flow::Continue => {
                         flow = asked_while_working(command, link, shell, queue, &cancel);
                     }
@@ -431,7 +572,8 @@ impl App<'_> {
     /// Compacts the session now.
     fn compact(&mut self) {
         let (events, mut happened) = mpsc::unbounded_channel();
-        let compacted = fi_runtime::compact(&mut self.session, &self.toolbox, self.limits, &events);
+        let limits = self.link.limits();
+        let compacted = fi_runtime::compact(&mut self.session, &self.toolbox, limits, &events);
         while let Ok(event) = happened.try_recv() {
             self.link.event(event, &self.queue, &self.shell);
         }
@@ -446,25 +588,48 @@ impl App<'_> {
 
     /// Starts a new session. The current one stays if that fails.
     async fn new_session(&mut self) {
-        let said = match self.fresh().await {
-            Ok((session, toolbox, said)) => {
-                let held = self.shell.unhold();
-                if !held.is_empty() {
-                    self.link.say(Update::Restore(held.join("\n\n")));
-                }
-                self.shell.close().await;
-                self.link.waiting(&self.queue, &self.shell);
-                self.link.session = session.id();
-                self.session = session;
-                self.toolbox = Arc::new(toolbox);
-                said
+        match self.fresh().await {
+            Ok(next) => self.enter(next).await,
+            Err(error) => self.link.say(Update::Error(described(&error))),
+        }
+    }
+
+    /// Opens session `id`. Unlike `fi -s`, it sends nothing by itself: a look at a session costs
+    /// nothing. The current one stays if that fails.
+    async fn resume(&mut self, id: i64) {
+        match self.stored(id).await {
+            Ok((place, next)) => {
+                self.place = place;
+                self.enter(next).await;
             }
-            Err(error) => return self.link.say(Update::Error(described(&error))),
-        };
+            Err(error) => self.link.say(Update::Error(described(&error))),
+        }
+    }
+
+    /// Leaves the current session for `next`, which works where `place` is.
+    async fn enter(&mut self, next: Next) {
+        let Next {
+            session,
+            toolbox,
+            model,
+            said,
+        } = next;
+        let held = self.shell.unhold();
+        if !held.is_empty() {
+            self.link.say(Update::Restore(held.join("\n\n")));
+        }
+        self.shell.close().await;
+        self.link.waiting(&self.queue, &self.shell);
+        self.link.footer.model = model;
+        self.link.footer.directory = in_home(&self.place.cwd);
+        self.link.cwd.clone_from(&self.place.cwd);
+        self.link.session = session.id();
+        self.session = session;
+        self.toolbox = Arc::new(toolbox);
         match self.link.show(&self.session) {
             Ok(()) => {
-                let new = format!("session {}", self.session.id());
-                for notice in std::iter::once(new).chain(said) {
+                let number = format!("session {}", self.session.id());
+                for notice in std::iter::once(number).chain(said) {
                     self.link.say(Update::Notice(notice));
                 }
                 self.link.footer();
@@ -473,14 +638,14 @@ impl App<'_> {
         }
     }
 
-    /// A new session, its toolbox, and what was left out of it.
-    async fn fresh(&self) -> Result<(Session, Toolbox, Vec<String>), FiError> {
+    /// A new session.
+    async fn fresh(&self) -> Result<Next, FiError> {
         let mut said: Vec<String> = Vec::new();
         let loaded: Trust;
         let trust: &Trust = if let Some(ref trust) = self.place.trust {
             trust
         } else {
-            loaded = self.load_trust(&mut said)?;
+            loaded = load_trust(&self.place, &mut said)?;
             &loaded
         };
         let store = crate::open_store(&self.place.data)?;
@@ -489,31 +654,122 @@ impl App<'_> {
         let (session, left) = self.place.start(store, &workspace, trust, effort).await?;
         said.extend(left.into_iter().map(crate::left_out));
         let toolbox = self.place.toolbox(&session, workspace, false)?;
-        Ok((session, toolbox, said))
+        Ok(Next {
+            session,
+            toolbox,
+            model: self.model.clone(),
+            said,
+        })
     }
 
-    /// What `trust.json` says, for a UI that did not start a session. The user cannot be asked any
-    /// more, so what would be asked is added to `said`, as without a terminal.
-    fn load_trust(&self, said: &mut Vec<String>) -> Result<Trust, FiError> {
-        let path = self.place.user.join(trust::FILE);
-        let home = config::home();
-        let mut trust: Trust = trust::load(&path, home.as_deref())?;
-        let skills = crate::skill_places(&self.place.user);
-        if let Some(undecided) = fi_runtime::undecided(&self.place.cwd, &skills, &trust) {
-            let mut line: Vec<u8> = Vec::new();
-            trust::settle(
-                &mut trust,
-                &undecided,
-                &path,
-                home.as_deref(),
-                None::<io::Empty>,
-                &mut line,
-            )
-            .map_err(FiError::Ask)?;
-            said.push(String::from_utf8_lossy(&line).trim_end().to_owned());
+    /// The stored session `id`, made ready as `fi -s` does, and where it works.
+    async fn stored(&self, id: i64) -> Result<(Place, Next), FiError> {
+        let mut said: Vec<String> = Vec::new();
+        let mut session = crate::open_store(&self.place.data)?.resume(id)?;
+        let place = self.place.moved(crate::directory(&session)?);
+        let workspace = place.workspace();
+        let adoption = if session.is_foreign() {
+            let trust = load_trust(&place, &mut said)?;
+            let (adoption, left) = place.adoption(&trust).await?;
+            said.extend(left.into_iter().map(crate::left_out));
+            Some(adoption)
+        } else {
+            None
+        };
+        let model = session_model(&session, None, &self.model)?;
+        let toolbox = place.toolbox(&session, workspace, true)?;
+        let stored = Stored {
+            adoption,
+            from: None,
+            effort: None,
+            ui: true,
+        };
+        if carry_on(&place, &mut session, &toolbox, stored).await? {
+            said.push("its last prompt has no answer yet: send a message to go on".to_owned());
         }
-        Ok(trust)
+        let next = Next {
+            session,
+            toolbox,
+            model,
+            said,
+        };
+        Ok((place, next))
     }
+
+    /// The sessions, as the UI lists them.
+    fn sessions(&self) -> Result<Update, StoreError> {
+        let project: i64 = self.session.project()?;
+        let current: i64 = self.session.id();
+        let sessions = self.link.store.sessions()?.into_iter();
+        let rows = sessions.map(|session| SessionRow {
+            id: session.id,
+            title: session.title,
+            project: session.project_name,
+            used: session.last_active_at,
+            here: session.project == project,
+            current: session.id == current,
+        });
+        Ok(Update::Sessions(rows.collect()))
+    }
+
+    /// Goes back to after entry `to`, or to before the first one. The files and the shell stay.
+    fn branch(&mut self, to: Option<i64>) -> Result<(), StoreError> {
+        self.session.branch(to)?;
+        self.toolbox.restore(&self.session.context()?);
+        self.link.show(&self.session)?;
+        let notice = "files and shell are as they were".to_owned();
+        self.link.say(Update::Notice(notice));
+        self.link.footer();
+        Ok(())
+    }
+}
+
+/// A session that is ready to take the place of the current one.
+struct Next {
+    session: Session,
+    toolbox: Toolbox,
+    /// The model it keeps.
+    model: String,
+    /// What there is to say of it.
+    said: Vec<String>,
+}
+
+/// The entries of `session` on all its branches, as the UI shows them.
+fn tree(session: &Session) -> Result<Update, StoreError> {
+    let records = session.entries()?.into_iter();
+    let entries = records.map(|record| TreeEntry {
+        id: record.id,
+        parent: record.parent,
+        entry: record.entry,
+    });
+    Ok(Update::Tree {
+        entries: entries.collect(),
+        head: session.head()?,
+    })
+}
+
+/// What `trust.json` says of the directory of `place`, for a UI that did not start a session there.
+/// The user cannot be asked any more, so what would be asked is added to `said`, as without a
+/// terminal.
+fn load_trust(place: &Place, said: &mut Vec<String>) -> Result<Trust, FiError> {
+    let path = place.user.join(trust::FILE);
+    let home = config::home();
+    let mut trust: Trust = trust::load(&path, home.as_deref())?;
+    let skills = crate::skill_places(&place.user);
+    if let Some(undecided) = fi_runtime::undecided(&place.cwd, &skills, &trust) {
+        let mut line: Vec<u8> = Vec::new();
+        trust::settle(
+            &mut trust,
+            &undecided,
+            &path,
+            home.as_deref(),
+            None::<io::Empty>,
+            &mut line,
+        )
+        .map_err(FiError::Ask)?;
+        said.push(String::from_utf8_lossy(&line).trim_end().to_owned());
+    }
+    Ok(trust)
 }
 
 /// Does what the UI asks for while fi works.
@@ -541,7 +797,16 @@ fn asked_while_working(
             cancel.send_replace(true);
         }
         Some(Command::Effort(effort)) => link.effort(effort),
-        Some(Command::Compact | Command::New) => link.say(Update::Notice(BUSY.to_owned())),
+        Some(Command::Models) => link.list_models(),
+        Some(Command::Model(model)) => link.model(model),
+        Some(
+            Command::Compact
+            | Command::New
+            | Command::Sessions
+            | Command::Resume(_)
+            | Command::Tree
+            | Command::Branch(_),
+        ) => link.say(Update::Notice(BUSY.to_owned())),
         Some(Command::Quit) | None => {
             cancel.send_replace(true);
             // The call of the model may wait for the shell.
@@ -552,16 +817,20 @@ fn asked_while_working(
     Flow::Continue
 }
 
-/// The footer of a UI that starts in `cwd`.
-fn footer(cwd: &Path, model: String, effort: Effort, limits: Limits, subscription: bool) -> Footer {
-    let inside_home = config::home().and_then(|home| cwd.strip_prefix(home).ok());
-    let directory: String = match inside_home {
+/// `dir` as the footer shows it: from `~` when it is in the home directory.
+fn in_home(dir: &Path) -> String {
+    let inside_home = config::home().and_then(|home| dir.strip_prefix(home).ok());
+    match inside_home {
         Some(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
         Some(rest) => format!("~/{}", rest.display()),
-        None => cwd.display().to_string(),
-    };
+        None => dir.display().to_string(),
+    }
+}
+
+/// The footer of a UI that starts in `cwd`.
+fn footer(cwd: &Path, model: String, effort: Effort, limits: Limits, subscription: bool) -> Footer {
     Footer {
-        directory,
+        directory: in_home(cwd),
         // Read each time it is shown.
         branch: None,
         model,

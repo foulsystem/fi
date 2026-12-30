@@ -22,6 +22,9 @@ pub trait Catalog {
 
     /// The models its API offers now.
     fn models(&self) -> impl Future<Output = Result<Vec<Model>, Self::Error>> + Send;
+
+    /// Whether fi can use the model that `details` says, as [`Model::details`] has it.
+    fn usable(details: &RawValue) -> bool;
 }
 
 /// A model, as its provider lists it.

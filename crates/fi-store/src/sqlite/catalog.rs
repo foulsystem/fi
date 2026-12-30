@@ -4,12 +4,15 @@
 
 //! The rows of the models and of their prices.
 
+use std::time::Duration;
+
 use diesel::{
-    ExpressionMethods as _, QueryDsl as _, QueryResult, QueryableByName, RunQueryDsl as _,
-    sql_query,
-    sql_types::{BigInt, Nullable, Text},
+    ExpressionMethods as _, OptionalExtension as _, QueryDsl as _, QueryResult, QueryableByName,
+    RunQueryDsl as _, sql_query,
+    sql_types::{BigInt, Bool, Nullable, Text},
 };
 use fi_core::{Cost, Model, Money, Price};
+use serde_json::value::RawValue;
 
 use super::{Database, millis, schema::model, time, unsigned};
 use crate::{ListedModel, StoreError, catalog::since_1970};
@@ -26,7 +29,7 @@ where (input, output, cache_read, cache_write_5m, cache_write_1h) <> (?5, ?6, ?7
 
 /// The models of the provider `?1`, each with its price for a short prompt at the time `?2`.
 const MODELS: &str = "
-select m.id, m.name, m.context_window, date(m.retires_at / 1000, 'unixepoch') as retires,
+select m.id, m.name, m.context_window, m.details, date(m.retires_at / 1000, 'unixepoch') as retires,
   m.fetched_at, p.input, p.output
 from model m left join model_price p on p.provider = m.provider and p.model = m.id
   and p.above_prompt_tokens = 0 and p.valid_from = (
@@ -34,6 +37,23 @@ from model m left join model_price p on p.provider = m.provider and p.model = m.
       and q.model = m.id and q.above_prompt_tokens = 0 and q.valid_from <= ?2)
 where m.provider = ?1 order by m.released_at desc, m.id
 ";
+
+/// What writing `?3` tokens to the cache of the model `?2` of the provider `?1` costs at the time
+/// `?4`: for five minutes when `?5`, else for one hour. The price is that of a prompt of `?3`
+/// tokens, chosen as `request_cost` chooses it.
+const CACHE_WRITE: &str = "
+select (?3 * iif(?5, cache_write_5m, cache_write_1h) + 500000) / 1000000 as cost
+from model_price where provider = ?1 and model = ?2 and valid_from <= ?4
+  and (above_prompt_tokens = 0 or above_prompt_tokens < ?3)
+order by valid_from desc, above_prompt_tokens desc limit 1
+";
+
+/// The row of [`CACHE_WRITE`].
+#[derive(QueryableByName)]
+struct Written {
+    #[diesel(sql_type = BigInt)]
+    cost: i64,
+}
 
 /// What the requests of the session `?1` cost. Those without tokens are not in the view.
 const COST: &str = "
@@ -61,6 +81,8 @@ struct Row {
     name: String,
     #[diesel(sql_type = Nullable<BigInt>)]
     context_window: Option<i64>,
+    #[diesel(sql_type = Text)]
+    details: String,
     #[diesel(sql_type = Nullable<Text>)]
     retires: Option<String>,
     #[diesel(sql_type = BigInt)]
@@ -135,22 +157,44 @@ impl Database {
         })
     }
 
+    pub(crate) fn cache_write(
+        &self,
+        provider: &str,
+        model: &str,
+        tokens: u64,
+        lifetime: Duration,
+    ) -> Result<Option<Money>, StoreError> {
+        let row: Option<Written> = sql_query(CACHE_WRITE)
+            .bind::<Text, _>(provider)
+            .bind::<Text, _>(model)
+            .bind::<BigInt, _>(i64::try_from(tokens).unwrap_or(i64::MAX))
+            .bind::<BigInt, _>(time())
+            .bind::<Bool, _>(lifetime <= Duration::from_mins(5))
+            .get_result(&mut *self.0.get())
+            .optional()
+            .map_err(|source| StoreError::Models(source.into()))?;
+        Ok(row.map(|row| Money(unsigned(row.cost))))
+    }
+
     pub(crate) fn models(&self, provider: &str) -> Result<Vec<ListedModel>, StoreError> {
         let rows: Vec<Row> = sql_query(MODELS)
             .bind::<Text, _>(provider)
             .bind::<BigInt, _>(time())
             .load(&mut *self.0.get())
             .map_err(|source| StoreError::Models(source.into()))?;
-        Ok(rows
-            .into_iter()
-            .map(|row| ListedModel {
-                id: row.id,
-                name: row.name,
-                context_window: row.context_window.map(unsigned),
-                retires: row.retires,
-                price: row.input.map(unsigned).zip(row.output.map(unsigned)),
-                fetched_at: since_1970(unsigned(row.fetched_at)),
+        rows.into_iter()
+            .map(|row| {
+                Ok(ListedModel {
+                    id: row.id,
+                    name: row.name,
+                    context_window: row.context_window.map(unsigned),
+                    retires: row.retires,
+                    price: row.input.map(unsigned).zip(row.output.map(unsigned)),
+                    fetched_at: since_1970(unsigned(row.fetched_at)),
+                    details: RawValue::from_string(row.details)
+                        .map_err(|source| StoreError::Models(source.into()))?,
+                })
             })
-            .collect())
+            .collect()
     }
 }

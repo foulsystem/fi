@@ -175,8 +175,8 @@ pub fn resume(
     if effort.is_none() && !waits {
         return Err(ResumeError::Nothing);
     }
-    if let Some(entry) = from {
-        session.branch(entry)?;
+    if from.is_some() {
+        session.branch(from)?;
     }
     if !unanswered.is_empty() {
         session.append(&Entry::Results(unanswered))?;

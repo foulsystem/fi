@@ -165,9 +165,26 @@ def a_command_of_the_user_and_the_menus():
     key("C-c")
     typed("/")
     shows("compact the conversation now")
-    key("Down")
-    key("Down")
+    for _ in range(5):
+        key("Down")
     key("Enter")
+    ended(0)
+
+
+def the_tree_goes_to_a_message_and_another_is_sent():
+    start()
+    send("/tree")
+    shows("Session tree")
+    key("Up")
+    key("Enter")
+    # Before the first message of all, which is back in the prompt.
+    shows("went to None")
+    shows("first message")
+    assert "Session tree" not in screen(), "the tree is still open"
+    key("C-c")
+    send("short")
+    shows("short answer")
+    key("C-d")
     ended(0)
 
 
@@ -177,6 +194,7 @@ for scenario in (
     a_kill_while_text_arrives,
     the_editor_has_the_terminal_to_itself,
     a_command_of_the_user_and_the_menus,
+    the_tree_goes_to_a_message_and_another_is_sent,
 ):
     scenario()
     print("ok:", scenario.__name__.replace("_", " "))

@@ -213,3 +213,32 @@ fn the_models_of_a_provider_are_those_it_listed_last() {
     assert_eq!(first.context_window, Some(200_000));
     assert!(first.fetched_at >= before && first.fetched_at <= SystemTime::now());
 }
+
+#[test]
+fn writing_to_the_cache_has_the_price_of_its_lifetime_and_the_size_of_the_prompt() {
+    let scratch = Scratch::new("cache-write");
+    let store: Store = scratch.store();
+    let written = |above, five: u64, hour| Price {
+        cache_write_5m: five,
+        cache_write_1h: hour,
+        ..price(0, above, 0)
+    };
+    let prices = [
+        written(0, 1_000_000, 2_000_000),
+        written(100_000, 3_000_000, 4_000_000),
+    ];
+    store.set_prices("p", &prices).unwrap();
+    let five = Duration::from_secs(300);
+    let hour = Duration::from_secs(3600);
+    for (tokens, lifetime, cost) in [
+        (100_000, five, 100_000),
+        (100_001, five, 300_003),
+        (100_000, hour, 200_000),
+        (100_001, hour, 400_004),
+    ] {
+        let said = store.cache_write("p", "m", tokens, lifetime).unwrap();
+        assert_eq!(said, Some(Money(cost)), "{tokens} {lifetime:?}");
+    }
+    assert_eq!(store.cache_write("p", "other", 10, five).unwrap(), None);
+    assert_eq!(store.cache_write("q", "m", 10, five).unwrap(), None);
+}

@@ -18,6 +18,7 @@ use crate::{
     Command, Update,
     block::{Body, Detail, Look},
     footer::{Footer, Totals},
+    list::Picker,
     menu::{COMMANDS, Menu, Word},
     prompt::Prompt,
     search::Search,
@@ -28,8 +29,11 @@ use crate::{
     view,
 };
 
-/// The time within which a second `Ctrl+C` quits.
+/// The time within which a second `Ctrl+C` quits, and a second `Esc` opens the tree.
 const TWICE: Duration = Duration::from_millis(500);
+
+/// What is said of a thing that cannot be done while fi works.
+const BUSY: &str = "fi is working: press Esc to stop it first";
 
 /// The rows a turn of the wheel scrolls.
 const WHEEL: isize = 3;
@@ -93,6 +97,8 @@ pub(crate) struct App {
     pub(crate) selection: Option<Selection>,
     /// The list above the prompt, while it is open.
     pub(crate) menu: Option<Menu>,
+    /// What is open in place of the prompt.
+    pub(crate) picker: Option<Picker>,
     files: Files,
     /// The last turn, until it is folded.
     turn: Option<Turn>,
@@ -102,6 +108,8 @@ pub(crate) struct App {
     thinking_hidden: bool,
     /// When `Ctrl+C` was last pressed.
     cleared: Option<Instant>,
+    /// When `Esc` was last pressed and had nothing else to do.
+    escaped: Option<Instant>,
 }
 
 impl App {
@@ -217,6 +225,21 @@ impl App {
                     names.retain(|name| !name.chars().any(char::is_control));
                     self.files = Files::Known(names);
                     self.offer_files();
+                }
+            }
+            Update::Sessions(rows) => {
+                if let Some(Picker::Sessions(ref mut list)) = self.picker {
+                    list.fill(rows, false);
+                }
+            }
+            Update::Models { models, loading } => {
+                if let Some(Picker::Models(ref mut list)) = self.picker {
+                    list.fill(models, loading);
+                }
+            }
+            Update::Tree { entries, head } => {
+                if let Some(Picker::Tree(ref mut tree)) = self.picker {
+                    tree.fill(entries, head);
                 }
             }
         }
@@ -467,7 +490,10 @@ impl App {
             Input::Mouse(mouse) => self.mouse(mouse, now),
             Input::Paste(text) => {
                 let text = clean(&text.replace("\r\n", "\n").replace('\r', "\n"));
-                if self.search.is_some() {
+                if let Some(ref mut picker) = self.picker {
+                    picker.paste(&text);
+                    Vec::new()
+                } else if self.search.is_some() {
                     self.type_search(|query| query.push_str(&text), now);
                     Vec::new()
                 } else {
@@ -487,6 +513,10 @@ impl App {
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let cleared = self.cleared.take();
+        let escaped = self.escaped.take();
+        if self.picker.is_some() {
+            return self.picker_key(key);
+        }
         let command = |command| vec![Effect::Command(command)];
         match key.code {
             KeyCode::Char('f' | 'F') if control && shift => self.open_search(),
@@ -502,6 +532,7 @@ impl App {
             }
             KeyCode::Char('t') if control => self.thinking_hidden = !self.thinking_hidden,
             _ if self.search.is_some() => self.search_key(key, now),
+            KeyCode::Char('l') if control => return self.ask(Command::Models),
             KeyCode::Up if self.menu.is_some() && key.modifiers.is_empty() => self.step_menu(true),
             KeyCode::Down if self.menu.is_some() && key.modifiers.is_empty() => {
                 self.step_menu(false);
@@ -513,7 +544,15 @@ impl App {
             KeyCode::Esc if self.menu.is_some() => self.menu = None,
             KeyCode::Esc if self.shell_runs() => return command(Command::StopShell),
             KeyCode::Esc if self.working.is_some() => return command(Command::Stop),
-            KeyCode::Esc => self.selection = None,
+            KeyCode::Esc => {
+                self.selection = None;
+                if self.prompt.is_empty() {
+                    if escaped.is_some_and(|at| now.saturating_duration_since(at) <= TWICE) {
+                        return self.ask(Command::Tree);
+                    }
+                    self.escaped = Some(now);
+                }
+            }
             KeyCode::Char('c') if control => {
                 if cleared.is_some_and(|at| now.saturating_duration_since(at) <= TWICE) {
                     return command(Command::Quit);
@@ -557,11 +596,11 @@ impl App {
         }
         if let Some(named) = COMMANDS.iter().find(|named| named.name == trimmed) {
             if named.waits && self.working.is_some() {
-                self.notice("fi is working: press Esc to stop it first");
+                self.notice(BUSY);
                 return Vec::new();
             }
             self.prompt.clear();
-            return vec![Effect::Command(named.command.clone())];
+            return self.ask(named.command.clone());
         }
         self.transcript.follow();
         if let Some((command, told)) = shell(trimmed) {
@@ -569,6 +608,34 @@ impl App {
             return self.run(command.to_owned(), told, now);
         }
         vec![Effect::Command(message(self.prompt.submit()))]
+    }
+
+    /// Asks fi for `command`, and opens what shows the answer, if it has one.
+    fn ask(&mut self, command: Command) -> Vec<Effect> {
+        self.close_menu();
+        self.picker = Picker::of(&command);
+        vec![Effect::Command(command)]
+    }
+
+    /// Takes a key for what is open in place of the prompt.
+    fn picker_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        let Some(picked) = self.picker.as_mut().and_then(|picker| picker.key(key)) else {
+            return Vec::new();
+        };
+        self.picker = None;
+        // fi may have started to work since it was opened.
+        let waits = matches!(
+            picked.command,
+            Some(Command::Resume(_) | Command::Branch(_))
+        );
+        if waits && self.working.is_some() {
+            self.notice(BUSY);
+            return Vec::new();
+        }
+        if let Some(ref prompt) = picked.prompt {
+            self.prompt.prepend(prompt);
+        }
+        picked.command.map(Effect::Command).into_iter().collect()
     }
 
     /// Shows a command of the user, and asks fi to run it.

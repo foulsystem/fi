@@ -223,18 +223,38 @@ struct Stored {
     fi_version: Option<String>,
 }
 
-/// An entry of a history as stored: its number, when in milliseconds since 1970, its kind and its body.
-type Row = (i64, u64, String, String);
+/// An entry as stored: its number, that of its parent, when in milliseconds since 1970, its kind
+/// and its body.
+type Row = (i64, Option<i64>, u64, String, String);
 
 /// An entry of a session, with where and when it was stored.
 #[derive(Debug)]
 pub struct Record {
     /// Its number.
     pub id: i64,
+    /// The entry it follows. `None` for a first one.
+    pub parent: Option<i64>,
     /// When it was stored, to the millisecond.
     pub created_at: SystemTime,
     /// The entry.
     pub entry: Entry,
+}
+
+/// A session as a list of them shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedSession {
+    /// Its number.
+    pub id: i64,
+    /// What was first asked in it.
+    pub title: String,
+    /// The number of its project.
+    pub project: i64,
+    /// The name of its project.
+    pub project_name: String,
+    /// The directory it was created in.
+    pub cwd: PathBuf,
+    /// When it was last used, to the millisecond.
+    pub last_active_at: SystemTime,
 }
 
 /// All sessions.
@@ -359,6 +379,15 @@ impl Store {
             return Ok(None);
         };
         self.database.latest(cwd)
+    }
+
+    /// Every session in which something was asked, the one used last first.
+    ///
+    /// # Errors
+    ///
+    /// When the sessions cannot be listed.
+    pub fn sessions(&self) -> Result<Vec<ListedSession>, StoreError> {
+        self.database.sessions()
     }
 
     /// Deletes session `id`: from the database, then its directory. It also finishes a deletion
@@ -536,31 +565,47 @@ impl Session {
         {
             return Err(self.no_entry(to));
         }
-        stored
-            .into_iter()
-            .map(|(id, millis, kind, body)| {
-                let since = Duration::from_millis(millis);
-                Ok(Record {
-                    id,
-                    created_at: UNIX_EPOCH
-                        .checked_add(since)
-                        .ok_or(StoreError::Time(millis))?,
-                    entry: decode((kind, body))?,
-                })
-            })
-            .collect()
+        records(stored)
     }
 
-    /// Moves the head to `entry`: what is appended next follows it. No entry changes.
+    /// Every entry of the session, on all its branches, in the order of their numbers.
+    ///
+    /// # Errors
+    ///
+    /// When they cannot be read.
+    pub fn entries(&self) -> Result<Vec<Record>, StoreError> {
+        records(self.journal.entries()?)
+    }
+
+    /// The number of the project of the session.
+    ///
+    /// # Errors
+    ///
+    /// When it cannot be read.
+    pub fn project(&self) -> Result<i64, StoreError> {
+        self.journal.project()
+    }
+
+    /// The number of the entry that what is appended next follows. `None` before the first one.
+    ///
+    /// # Errors
+    ///
+    /// When it cannot be read.
+    pub fn head(&self) -> Result<Option<i64>, StoreError> {
+        self.journal.head()
+    }
+
+    /// Moves the head to `entry`, or to before the first entry: what is appended next follows it.
+    /// No entry changes.
     ///
     /// # Errors
     ///
     /// When the session has no such entry, or the head cannot be stored.
-    pub fn branch(&mut self, entry: i64) -> Result<(), StoreError> {
-        if self.journal.branch(entry)? {
-            Ok(())
-        } else {
-            Err(self.no_entry(entry))
+    pub fn branch(&mut self, entry: Option<i64>) -> Result<(), StoreError> {
+        let moved: bool = self.journal.branch(entry)?;
+        match entry {
+            Some(entry) if !moved => Err(self.no_entry(entry)),
+            _ => Ok(()),
         }
     }
 
@@ -580,6 +625,24 @@ impl Session {
             tools: &self.tools,
         }
     }
+}
+
+/// The records of `stored`.
+fn records(stored: Vec<Row>) -> Result<Vec<Record>, StoreError> {
+    stored
+        .into_iter()
+        .map(|(id, parent, millis, kind, body)| {
+            let since = Duration::from_millis(millis);
+            Ok(Record {
+                id,
+                parent,
+                created_at: UNIX_EPOCH
+                    .checked_add(since)
+                    .ok_or(StoreError::Time(millis))?,
+                entry: decode((kind, body))?,
+            })
+        })
+        .collect()
 }
 
 /// The entry of a kind and body as stored.
@@ -1001,7 +1064,7 @@ mod tests {
         let id = session.id();
         let numbers = scratch.numbers(id);
 
-        session.branch(numbers[0]).unwrap();
+        session.branch(Some(numbers[0])).unwrap();
 
         assert_eq!(json(&session.context().unwrap()), json(&[text("a")]));
         append(&mut session, &["d"]);
@@ -1021,12 +1084,45 @@ mod tests {
                 "{result:?}"
             );
         };
-        refused(session.branch(foreign));
+        refused(session.branch(Some(foreign)));
         refused(session.history(Some(foreign)).map(drop));
         assert_eq!(scratch.exported(id), before);
         drop(session);
         let resumed = scratch.resume(id).unwrap();
         assert_eq!(json(&resumed.context().unwrap()), branched);
+    }
+
+    #[test]
+    fn every_entry_of_a_session_is_read_with_its_parent() {
+        let scratch = Scratch::new("entries");
+        let mut session = scratch.session();
+        append(&mut session, &["a", "b"]);
+        let id = session.id();
+        let numbers = scratch.numbers(id);
+        session.branch(Some(numbers[0])).unwrap();
+        append(&mut session, &["c"]);
+        // Before the first entry: a second root.
+        session.branch(None).unwrap();
+        assert_eq!(json(&session.context().unwrap()), json(&[]));
+        append(&mut session, &["d"]);
+
+        let entries = session.entries().unwrap();
+
+        let numbers = scratch.numbers(id);
+        let said: Vec<_> = entries.iter().map(|e| (e.id, e.parent)).collect();
+        assert_eq!(
+            said,
+            [
+                (numbers[0], None),
+                (numbers[1], Some(numbers[0])),
+                (numbers[2], Some(numbers[0])),
+                (numbers[3], None),
+            ]
+        );
+        let texts: Vec<Entry> = entries.into_iter().map(|e| e.entry).collect();
+        let all = [text("a"), text("b"), text("c"), text("d")];
+        assert_eq!(json(&texts), json(&all));
+        assert_eq!(json(&session.context().unwrap()), json(&[text("d")]));
     }
 
     /// Every file under `directory`.
@@ -1346,7 +1442,7 @@ mod tests {
             (ids[..3].to_vec(), json(&entries[..3]))
         );
 
-        session.branch(ids[1]).unwrap();
+        session.branch(Some(ids[1])).unwrap();
         append(&mut session, &["d"]);
         let added = scratch.numbers(session.id())[5];
         assert_eq!(

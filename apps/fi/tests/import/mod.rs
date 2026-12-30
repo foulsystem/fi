@@ -8,7 +8,7 @@ use std::{fs, os::unix::fs::symlink, path::Path};
 
 use serde_json::{Value, json};
 
-use super::{Sandbox, done, nu, result};
+use super::{Sandbox, done, model, nu, result};
 
 /// A line of a session of pi.
 fn line(id: &str, parent: Option<&str>, second: u8, fields: Value) -> Value {
@@ -22,7 +22,7 @@ fn line(id: &str, parent: Option<&str>, second: u8, fields: Value) -> Value {
     line
 }
 
-fn said(id: &str, parent: Option<&str>, second: u8, text: &str) -> Value {
+pub(super) fn said(id: &str, parent: Option<&str>, second: u8, text: &str) -> Value {
     let message = json!({"role": "user", "content": text});
     line(
         id,
@@ -63,7 +63,7 @@ fn answered(id: &str, parent: &str, second: u8, call: &str) -> Value {
 }
 
 /// The file of the session `id`, started in `cwd`.
-fn write(path: &Path, id: &str, cwd: &Path, parent: Option<&Path>, lines: &[Value]) {
+pub(super) fn write(path: &Path, id: &str, cwd: &Path, parent: Option<&Path>, lines: &[Value]) {
     let head = json!({
         "type": "session", "version": 3_i32, "id": id, "cwd": cwd,
         "timestamp": "2026-01-02T12:00:00Z", "parentSession": parent,
@@ -133,6 +133,9 @@ fn an_imported_session_continues_with_a_request_the_api_accepts() {
     assert_eq!(code, Some(1_i32));
     assert!(said_.contains("no session in"), "{said_}");
 
+    // It has the configured model, and then keeps it.
+    let config = sandbox.root.join("config/fi/config.toml");
+    fs::write(&config, "model = \"claude-haiku-5-5\"\n").unwrap();
     let (code, said_, requests) = sandbox.answered(
         &mut sandbox.fi(&["-s", "1", "go on"]),
         &[nu("t1", "recall --all 'list files'"), done()],
@@ -156,8 +159,13 @@ fn an_imported_session_continues_with_a_request_the_api_accepts() {
     assert!(found.contains("please list the files"), "{found}");
 
     // Now it is one of fi.
-    let (code, said_, _) = sandbox.answered(&mut sandbox.fi(&["-c", "more"]), &[done()]);
+    fs::remove_file(&config).unwrap();
+    let (code, said_, more) = sandbox.answered(&mut sandbox.fi(&["-c", "more"]), &[done()]);
     assert_eq!(code, Some(0_i32), "{said_}");
+    assert!(said_.contains(", claude-haiku-5-5"), "{said_}");
+    for request in requests.iter().chain(&more) {
+        assert_eq!(model(request), "claude-haiku-5-5");
+    }
 
     let (_, out, _) = sandbox.ended(&["import", path]);
     assert_eq!(out, counts(0, 0, 1, 0, 0));

@@ -33,7 +33,9 @@ use clap::{
 };
 use fi::log::{self, Level, Log, LogError};
 use fi_anthropic::{Anthropic, AnthropicError, Login, LoginError, Method};
-use fi_core::{Catalog as _, Effort, Event, Journal as _, LoopError, Outcome, ToolSpec};
+use fi_core::{
+    Catalog as _, Effort, Event, Journal as _, LoopError, Outcome, Provider as _, ToolSpec,
+};
 use fi_extension::{Extensions, rtk};
 use fi_runtime::{
     Extended, LeftOut, Limits, NewSession, NuError, Queue, ResumeError, StartError, SystemError,
@@ -449,6 +451,9 @@ struct Place {
     fi: PathBuf,
     /// The variables of commands.
     env: Vec<(String, String)>,
+    /// Whether commands go through rtk.
+    rtk: bool,
+    /// Those of `cwd`.
     extensions: Arc<Extensions>,
     skip_shown: bool,
     /// What the user trusts, when the start needed to know.
@@ -459,6 +464,21 @@ impl Place {
     /// Where git and commands work, one for each session: git that is slow is not asked again in it.
     fn workspace(&self) -> Workspace {
         Workspace::new(&self.cwd, self.env.clone())
+    }
+
+    /// The same in `cwd`, where the trust is not read yet.
+    fn moved(&self, cwd: PathBuf) -> Self {
+        Self {
+            data: self.data.clone(),
+            user: self.user.clone(),
+            fi: self.fi.clone(),
+            env: self.env.clone(),
+            rtk: self.rtk,
+            extensions: extensions(&cwd, &self.env, self.rtk),
+            skip_shown: self.skip_shown,
+            trust: None,
+            cwd,
+        }
     }
 
     /// The session of `opened`, started in `workspace` when it is new.
@@ -482,7 +502,12 @@ impl Place {
                 }
             }
             Opened::Stored(session) if session.is_foreign() => {
-                let (adoption, left) = self.adoption().await?;
+                let path = self.user.join(trust::FILE);
+                let mut trust: Trust = trust::load(&path, config::home().as_deref())?;
+                // As for a new session, the user is asked about the project first.
+                decide(&self.cwd, &self.user, &mut trust)?;
+                let (adoption, left) = self.adoption(&trust).await?;
+                self.trust = Some(trust);
                 Ready {
                     session,
                     left,
@@ -518,16 +543,12 @@ impl Place {
     }
 
     /// What a session of another agent gets as it is first continued, and what was left out of
-    /// its prompt. As for a new session, the user is asked about the project first.
-    async fn adoption(&mut self) -> Result<(Adoption, Vec<LeftOut>), FiError> {
-        let path = self.user.join(trust::FILE);
-        let mut trust: Trust = trust::load(&path, config::home().as_deref())?;
-        decide(&self.cwd, &self.user, &mut trust)?;
+    /// its prompt.
+    async fn adoption(&self, trust: &Trust) -> Result<(Adoption, Vec<LeftOut>), FiError> {
         let skills = skill_places(&self.user);
         let (system, left) =
-            fi_runtime::system_prompt(&self.cwd, &self.user, &skills, &trust, &self.extensions)
+            fi_runtime::system_prompt(&self.cwd, &self.user, &skills, trust, &self.extensions)
                 .await?;
-        self.trust = Some(trust);
         let specs = specs()?;
         Ok((Adoption { system, specs }, left))
     }
@@ -568,7 +589,7 @@ async fn ask(target: Target) -> Result<ExitCode, FiError> {
     let data = data_dir()?;
     // Before the store, so that a missing credential leaves no empty session.
     let (provider, credential) = provider(Login::at(&data), config.model.clone())?;
-    let provider = provider.with_cache(config.anthropic.cache);
+    let mut provider = provider.with_cache(config.anthropic.cache);
     // A prompt is worth answering without its log.
     let log: Option<Log> = start_log(level)
         .inspect_err(|error| explain("warning", error))
@@ -578,15 +599,10 @@ async fn ask(target: Target) -> Result<ExitCode, FiError> {
     let (opened, from, prompt) = open(store, target, &here)?;
     let cwd: PathBuf = match opened {
         Opened::New(_) => here.clone(),
-        Opened::Stored(ref session) if session.cwd().is_dir() => session.cwd().to_owned(),
-        Opened::Stored(ref session) => return Err(FiError::Gone(session.cwd().to_owned())),
+        Opened::Stored(ref session) => directory(session)?,
     };
     let env = tool_env(env::vars_os());
-    let mut extensions = Extensions::default();
-    if rtk.enabled {
-        extensions.0.push(rtk::extension(&cwd, env.clone()));
-    }
-    let extensions = Arc::new(extensions);
+    let extensions = extensions(&cwd, &env, rtk.enabled);
     let resumed = matches!(opened, Opened::Stored(_));
     let mut place = Place {
         data,
@@ -594,6 +610,7 @@ async fn ask(target: Target) -> Result<ExitCode, FiError> {
         cwd,
         fi: env::current_exe().map_err(FiError::Exe)?,
         env,
+        rtk: rtk.enabled,
         extensions,
         skip_shown: config.read.skip_shown,
         trust,
@@ -604,35 +621,32 @@ async fn ask(target: Target) -> Result<ExitCode, FiError> {
         left,
         adoption,
     } = place.ready(opened, &workspace, config.effort).await?;
-    let elsewhere: String = if place.cwd == here {
-        String::new()
-    } else {
-        format!(" in {}", place.cwd.display())
-    };
-    eprintln!("session {}, {credential}{elsewhere}", session.id());
+    provider.set_model(session_model(&session, from, &config.model)?);
+    let apart = apart(provider.model(), &config.model, &place.cwd, &here);
+    eprintln!("session {}, {credential}{apart}", session.id());
     for left_out_of_prompt in left {
         eprintln!("{}", left_out(left_out_of_prompt));
     }
     let toolbox = place.toolbox(&session, workspace, resumed)?;
     let ui = prompt.is_none() && terminals();
-    // Whether a resumed session has something to go on with.
-    let mut go_on = false;
-    // Last of what can fail before the loop, since it is the first to write in the session.
-    if resumed {
-        let effort = prompt.is_some().then_some(config.effort);
-        go_on = resume(&mut session, from, effort, ui)?;
-        // Once nothing refuses the session any more, so that a refusal leaves it as it was.
-        if let Some(Adoption { system, specs }) = adoption {
-            fi_runtime::adopt(&mut session, &system, &specs, &place.workspace()).await?;
-        }
-        // After the branch: the model sees what is before it, and no more.
-        toolbox.restore(&session.context()?);
-    }
+    // Whether a resumed session has something to go on with. Last of what can fail before the
+    // loop, since it is the first to write in the session.
+    let go_on = if resumed {
+        let stored = Stored {
+            adoption,
+            from,
+            effort: prompt.is_some().then_some(config.effort),
+            ui,
+        };
+        carry_on(&place, &mut session, &toolbox, stored).await?
+    } else {
+        false
+    };
     let limits = limits(&config);
     let ended = if ui {
         let start = Interactive {
             place,
-            provider: &provider,
+            provider,
             model: config.model,
             session,
             toolbox,
@@ -657,6 +671,40 @@ async fn ask(target: Target) -> Result<ExitCode, FiError> {
     ended
 }
 
+/// What the session line says after the credential: the model, when the session keeps another one
+/// than the `configured` one, and its directory, when it is not `here`.
+fn apart(model: &str, configured: &str, cwd: &Path, here: &Path) -> String {
+    let model: String = if model == configured {
+        String::new()
+    } else {
+        format!(", {model}")
+    };
+    if cwd == here {
+        model
+    } else {
+        format!("{model} in {}", cwd.display())
+    }
+}
+
+/// The directory of a stored session, which has to be there still.
+fn directory(session: &Session) -> Result<PathBuf, FiError> {
+    let cwd = session.cwd();
+    if cwd.is_dir() {
+        Ok(cwd.to_owned())
+    } else {
+        Err(FiError::Gone(cwd.to_owned()))
+    }
+}
+
+/// The extensions of a session that works in `cwd`.
+fn extensions(cwd: &Path, env: &[(String, String)], rtk: bool) -> Arc<Extensions> {
+    let mut extensions = Extensions::default();
+    if rtk {
+        extensions.0.push(rtk::extension(cwd, env.to_vec()));
+    }
+    Arc::new(extensions)
+}
+
 /// The tools of every session.
 fn specs() -> Result<Vec<ToolSpec>, FiError> {
     fi_runtime::specs()
@@ -672,6 +720,21 @@ fn limits(config: &Config) -> Limits {
         idle_limit: config.compaction.idle_limit.0,
         cache_lifetime: config.anthropic.cache.duration(),
     }
+}
+
+/// `limits` for `model`: a compaction comes before 90% of its context window, when that is known.
+fn capped(limits: Limits, store: &Store, model: &str) -> Result<Limits, StoreError> {
+    let models = store.models(Anthropic::NAME)?;
+    let listed = models.iter().find(|listed| listed.id == model);
+    let Some(window) = listed.and_then(|listed| listed.context_window) else {
+        return Ok(limits);
+    };
+    let most: u64 = window / 10 * 9;
+    Ok(Limits {
+        limit: limits.limit.min(most),
+        idle_limit: limits.idle_limit.min(most),
+        ..limits
+    })
 }
 
 /// The session of `target`, as far as it is stored, with what else `target` asks of it. `here` is
@@ -692,27 +755,61 @@ fn open(
     })
 }
 
-/// Makes a stored session ready to go on, and returns whether it has something to go on with.
-/// Only the `ui` can do without.
-fn resume(
-    session: &mut Session,
+/// The model that `session` keeps as far as the entry `to`: that of its last response of Claude,
+/// else `configured`, as for a new session and an imported one.
+fn session_model(
+    session: &Session,
+    to: Option<i64>,
+    configured: &str,
+) -> Result<String, StoreError> {
+    let history = session.history(to)?;
+    let entries = history.iter().map(|record| &record.entry);
+    Ok(fi_anthropic::last_model(entries)
+        .unwrap_or(configured)
+        .to_owned())
+}
+
+/// What a stored session is made ready with.
+struct Stored {
+    /// What it gets first, when another agent made it.
+    adoption: Option<Adoption>,
+    /// The entry to branch from.
     from: Option<i64>,
+    /// The effort of the prompt that goes with it.
     effort: Option<Effort>,
+    /// Whether the UI is there to ask for what comes next.
     ui: bool,
+}
+
+/// Makes a stored session ready to go on, and returns whether it has something to go on with.
+/// Only the UI can do without.
+async fn carry_on(
+    place: &Place,
+    session: &mut Session,
+    toolbox: &Toolbox,
+    stored: Stored,
 ) -> Result<bool, FiError> {
-    match fi_runtime::resume(session, from, effort) {
+    let from = stored.from;
+    let go_on = match fi_runtime::resume(session, from, stored.effort) {
         // The UI waits for what to ask.
-        Err(ResumeError::Nothing) if ui => {
-            if let Some(entry) = from {
-                session.branch(entry)?;
+        Err(ResumeError::Nothing) if stored.ui => {
+            if from.is_some() {
+                session.branch(from)?;
             }
-            Ok(false)
+            false
         }
         resumed => {
             resumed?;
-            Ok(true)
+            true
         }
+    };
+    // Once nothing refuses the session any more, so that a refusal leaves it as it was.
+    if let Some(Adoption { system, specs }) = stored.adoption {
+        fi_runtime::adopt(session, &system, &specs, &place.workspace()).await?;
     }
+    // After the branch: the model sees what is before it, and no more.
+    toolbox.restore(&session.context()?);
+    Ok(go_on)
 }
 
 /// The user's places of skills, the one that wins first. `user` is fi's directory.
@@ -768,6 +865,7 @@ async fn run_loop(
 ) -> Result<Outcome, FiError> {
     // A connection that the session does not have, to read what it costs.
     let costs = Store::open(data)?;
+    let limits = capped(limits, &costs, provider.model())?;
     let id: i64 = session.id();
     let before = costs.cost(id)?;
     let (cancel, cancelled) = watch::channel(false);

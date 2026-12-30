@@ -96,6 +96,20 @@ impl Tool {
         }
     }
 
+    /// The name of the tool and what it was asked.
+    pub(crate) fn summary(&self) -> String {
+        match *self {
+            Self::Nu(ref nu) => format!("nu: {}", nu.command),
+            Self::Read(ref read) => format!("read: {}", read.path),
+            Self::Edit(ref edit) => format!("edit: {}", edit.path),
+            Self::Write(ref write) => format!("write: {}", write.path),
+            Self::Other {
+                ref name,
+                ref input,
+            } => format!("{name}: {input}"),
+        }
+    }
+
     fn other(name: &str, input: &str) -> Self {
         Self::Other {
             name: name.to_owned(),

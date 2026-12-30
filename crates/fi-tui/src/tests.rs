@@ -10,6 +10,7 @@ mod keys;
 mod markdown;
 mod menu;
 mod mouse;
+mod pickers;
 mod scroll;
 mod search;
 mod shell;

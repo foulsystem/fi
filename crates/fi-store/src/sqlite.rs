@@ -28,9 +28,9 @@ use std::{
 };
 
 use diesel::{
-    BoolExpressionMethods as _, Connection as _, ExpressionMethods as _, OptionalExtension as _,
-    QueryDsl as _, QueryResult, QueryableByName, RunQueryDsl as _, SelectableHelper as _,
-    SqliteConnection,
+    BoolExpressionMethods as _, Connection as _, ExpressionMethods as _, JoinOnDsl as _,
+    OptionalExtension as _, QueryDsl as _, QueryResult, QueryableByName, RunQueryDsl as _,
+    SelectableHelper as _, SqliteConnection,
     connection::SimpleConnection as _,
     dsl::{exists, max, select, sql},
     sql_query,
@@ -45,10 +45,11 @@ use uuid::Uuid;
 
 use self::{
     project::{commit_of, project_of},
-    schema::{entry, session},
+    schema::{entry, project as projects, session},
 };
 use crate::{
-    Commit, LOCK, NewSession, Places, Row, SESSIONS, StoreError, Stored, derived, entries,
+    Commit, LOCK, ListedSession, NewSession, Places, Row, SESSIONS, StoreError, Stored,
+    catalog::since_1970, derived, entries,
 };
 
 /// The version this fi reads, kept in `user_version`.
@@ -77,7 +78,19 @@ with recursive path(id, parent, created_at, kind, body) as (
   join entry e on e.id = coalesce(?2, s.head) and e.session = s.id where s.id = ?1
   union all
   select e.id, e.parent, e.created_at, e.kind, e.body from path p join entry e on e.id = p.parent
-) select id, created_at, kind, body from path order by id
+) select id, parent, created_at, kind, body from path order by id
+";
+
+/// Every entry of a session.
+const ENTRIES: &str = "
+select id, parent, created_at, kind, body from entry where session = ?1 order by id
+";
+
+/// Moves the head of the session `?1` to its entry `?2`, or to none. No row changes when `?2` is
+/// not one of its entries.
+const BRANCH: &str = "
+update session set head = ?2 where id = ?1
+  and (?2 is null or exists (select 1 from entry where id = ?2 and session = ?1))
 ";
 
 /// From an entry back to the response before it, or to a compaction: what was added since that
@@ -127,11 +140,13 @@ struct Current {
     body: String,
 }
 
-/// An entry as [`HISTORY`] gives it.
+/// An entry as [`HISTORY`] and [`ENTRIES`] give it.
 #[derive(QueryableByName)]
 struct Past {
     #[diesel(sql_type = BigInt)]
     id: i64,
+    #[diesel(sql_type = Nullable<BigInt>)]
+    parent: Option<i64>,
     #[diesel(sql_type = BigInt)]
     created_at: i64,
     #[diesel(sql_type = Text)]
@@ -238,6 +253,37 @@ impl Database {
             .first(&mut *self.0.get())
             .optional()
             .map_err(|source| StoreError::List(source.into()))
+    }
+
+    /// The sessions that have a title, the one used last first.
+    pub(crate) fn sessions(&self) -> Result<Vec<ListedSession>, StoreError> {
+        let rows: Vec<(i64, Option<String>, i64, String, String, i64)> = session::table
+            .inner_join(projects::table.on(projects::id.eq(session::project)))
+            .filter(session::title.is_not_null())
+            .order((session::last_active_at.desc(), session::id.desc()))
+            .select((
+                session::id,
+                session::title,
+                projects::id,
+                projects::name,
+                session::cwd,
+                session::last_active_at,
+            ))
+            .load(&mut *self.0.get())
+            .map_err(|source| StoreError::List(source.into()))?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(id, title, project, project_name, cwd, at)| {
+                Some(ListedSession {
+                    id,
+                    title: title?,
+                    project,
+                    project_name,
+                    cwd: cwd.into(),
+                    last_active_at: since_1970(unsigned(at)),
+                })
+            })
+            .collect())
     }
 
     /// Records that session `id` is continued.
@@ -423,19 +469,38 @@ impl Journal {
             .bind::<Nullable<BigInt>, _>(to)
             .load(&mut *self.connection.get())
             .map_err(|source| StoreError::Context(source.into()))?;
-        Ok(rows
-            .into_iter()
-            .map(|past| (past.id, unsigned(past.created_at), past.kind, past.body))
-            .collect())
+        Ok(rows.into_iter().map(row).collect())
     }
 
-    /// Moves the head to entry `id`. False when it is not one of the session.
-    pub(crate) fn branch(&self, id: i64) -> Result<bool, StoreError> {
-        let known = entry::table
-            .find(id)
-            .filter(entry::session.eq(self.session));
-        diesel::update(session::table.find(self.session).filter(exists(known)))
-            .set(session::head.eq(id))
+    pub(crate) fn entries(&self) -> Result<Vec<Row>, StoreError> {
+        let rows: Vec<Past> = sql_query(ENTRIES)
+            .bind::<BigInt, _>(self.session)
+            .load(&mut *self.connection.get())
+            .map_err(|source| StoreError::Context(source.into()))?;
+        Ok(rows.into_iter().map(row).collect())
+    }
+
+    pub(crate) fn project(&self) -> Result<i64, StoreError> {
+        session::table
+            .find(self.session)
+            .select(session::project)
+            .first(&mut *self.connection.get())
+            .map_err(|source| StoreError::Context(source.into()))
+    }
+
+    pub(crate) fn head(&self) -> Result<Option<i64>, StoreError> {
+        session::table
+            .find(self.session)
+            .select(session::head)
+            .first(&mut *self.connection.get())
+            .map_err(|source| StoreError::Context(source.into()))
+    }
+
+    /// Moves the head to entry `id`, or to none. False when it is not one of the session.
+    pub(crate) fn branch(&self, id: Option<i64>) -> Result<bool, StoreError> {
+        sql_query(BRANCH)
+            .bind::<BigInt, _>(self.session)
+            .bind::<Nullable<BigInt>, _>(id)
             .execute(&mut *self.connection.get())
             .map(|moved| moved == 1)
             .map_err(|source| StoreError::Append(source.into()))
@@ -489,6 +554,12 @@ impl Journal {
             })
             .map_err(|source: diesel::result::Error| StoreError::Append(source.into()))
     }
+}
+
+/// The row of `past`.
+fn row(past: Past) -> Row {
+    let created_at: u64 = unsigned(past.created_at);
+    (past.id, past.parent, created_at, past.kind, past.body)
 }
 
 /// Deletes the entries of session `id`, and all that is of them.

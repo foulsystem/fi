@@ -7,7 +7,7 @@
 //! thread that catches it, `panic` ends the program by one, `short` answers at once, `stay` works
 //! without a word, `call` makes a call that never ends, `burst` says much in a short time, and
 //! after `hold` the program does not end the UI when the user quits. A command of the user ends at
-//! once, and there is one file for `@`. `SIGTERM` ends the UI, as in fi.
+//! once, there is one file for `@`, and the tree has two messages. `SIGTERM` ends the UI, as in fi.
 #![expect(
     clippy::unwrap_used,
     clippy::panic,
@@ -19,8 +19,8 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use fi_core::{Call, CallId, Event};
-use fi_tui::{Command, Footer, Update};
+use fi_core::{Call, CallId, Content, Entry, Event};
+use fi_tui::{Command, Footer, TreeEntry, Update};
 use serde_json::value::RawValue;
 use tokio::{
     signal::unix::{SignalKind, signal},
@@ -41,6 +41,22 @@ fn answer() -> Vec<String> {
             format!("out {number} {words} 漢字 🦀 end{number}\n\n")
         })
         .collect()
+}
+
+/// A tree of two messages, the session standing at the second.
+fn tree() -> Update {
+    let message = |id: i64, parent: Option<i64>, text: &str| TreeEntry {
+        id,
+        parent,
+        entry: Entry::User(vec![Content::Text(text.to_owned())]),
+    };
+    Update::Tree {
+        entries: vec![
+            message(1, None, "first message"),
+            message(2, Some(1), "second message"),
+        ],
+        head: Some(2),
+    }
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -106,6 +122,8 @@ async fn main() {
                     failed: false,
                 }),
                 Some(Command::Files) => say(Update::Files(vec!["scripted.txt".to_owned()])),
+                Some(Command::Tree) => say(tree()),
+                Some(Command::Branch(to)) => say(Update::Notice(format!("went to {to:?}"))),
                 Some(_) => {}
             },
             () = time::sleep(STEP), if !pieces.is_empty() => {

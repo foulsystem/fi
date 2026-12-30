@@ -4,7 +4,10 @@
 
 //! Which project a session is of, what its entries say was checked out, and its tags.
 
-use std::path::Path;
+use std::{
+    path::Path,
+    time::{Duration, UNIX_EPOCH},
+};
 
 use diesel::connection::SimpleConnection as _;
 use fi_core::Journal as _;
@@ -365,4 +368,42 @@ fn a_merged_project_gives_all_it_has_to_the_other() {
     // A session that was running goes on in the project it is now in.
     append(&mut gone, &["after"]);
     assert_eq!(checked_out(&scratch)[4], "3 1 bbbb subject of bbbb - 0");
+}
+
+#[test]
+fn the_sessions_listed_are_those_with_a_title_the_one_used_last_first() {
+    let scratch = Scratch::new("listed");
+    for (cwd, said) in [("/work/app", "one"), ("/work/lib", "two")] {
+        let mut session = start(&scratch, cwd, None, None);
+        session.append(&text(said)).unwrap();
+    }
+    // It has nothing to say.
+    start(&scratch, "/work/app", None, None);
+    scratch
+        .database()
+        .batch_execute("update session set last_active_at = id * 1000")
+        .unwrap();
+    let listed = scratch.store().sessions().unwrap();
+    let said: Vec<_> = listed
+        .iter()
+        .map(|s| {
+            (
+                s.id,
+                s.title.as_str(),
+                s.project,
+                s.project_name.as_str(),
+                s.cwd.as_path(),
+                s.last_active_at,
+            )
+        })
+        .collect();
+    let at = |seconds| UNIX_EPOCH + Duration::from_secs(seconds);
+    assert_eq!(
+        said,
+        [
+            (2, "two", 2, "lib", Path::new("/work/lib"), at(2)),
+            (1, "one", 1, "app", Path::new("/work/app"), at(1)),
+        ]
+    );
+    assert_eq!(scratch.resume(1).unwrap().project().unwrap(), 1);
 }

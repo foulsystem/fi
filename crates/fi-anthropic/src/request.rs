@@ -28,7 +28,7 @@ use fi_core::{Compaction, Content, Effort, Entry, Part, Request, ToolResult, Too
 use crate::{AnthropicError, CacheLifetime, Credential, claude_code};
 
 /// The longest response asked for.
-const MAX_TOKENS: i64 = 128_000;
+pub(crate) const MAX_TOKENS: i64 = 128_000;
 
 /// The request for the next response of a conversation.
 pub(crate) fn params(

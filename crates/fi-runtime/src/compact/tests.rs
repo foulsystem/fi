@@ -79,6 +79,7 @@ fn compaction() -> Entry {
 fn record(id: i64, seconds: u64, entry: Entry) -> Record {
     Record {
         id,
+        parent: None,
         created_at: SystemTime::UNIX_EPOCH + Duration::from_secs(seconds),
         entry,
     }

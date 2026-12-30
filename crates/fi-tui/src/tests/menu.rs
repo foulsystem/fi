@@ -45,6 +45,9 @@ fn a_slash_lists_the_commands_with_what_they_do() {
         rows(&mut window),
         [
             "→ /new      start a new session",
+            "/resume   carry on with another session",
+            "/tree     go back to a point of the session",
+            "/model    choose the model",
             "/compact  compact the conversation now",
             "/quit     quit fi",
         ]
@@ -55,6 +58,9 @@ fn a_slash_lists_the_commands_with_what_they_do() {
         rows(&mut narrow),
         [
             "→ /new      start a new ses...",
+            "/resume   carry on with a...",
+            "/tree     go back to a po...",
+            "/model    choose the model",
             "/compact  compact the con...",
             "/quit     quit fi",
         ]
@@ -67,8 +73,9 @@ fn up_and_down_choose_and_enter_takes() {
         let mut window = Window::new(width, 24);
         window.write("/");
         for (key, name) in [
-            (KeyCode::Down, "/compact"),
-            (KeyCode::Down, "/quit"),
+            (KeyCode::Down, "/resume"),
+            (KeyCode::Up, "/new"),
+            (KeyCode::Up, "/quit"),
             (KeyCode::Down, "/new"),
             (KeyCode::Up, "/quit"),
             (KeyCode::Up, "/compact"),

@@ -7,12 +7,12 @@
 
 use std::{fs, path::Path, process::Command, thread, time::Duration};
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::{
-    Sandbox, done, nu,
+    Sandbox, done, finish, grows, import, model, nu,
     pty::{Terminal, wait_for},
-    response, result,
+    read_a, response, result, texts, thirty_lines,
 };
 
 /// How long without output means that the UI waits: while it works it draws all the time.
@@ -264,6 +264,38 @@ fn a_session_with_nothing_to_go_on_with_is_shown() {
     sandbox.remove();
 }
 
+#[test]
+fn a_continued_session_keeps_its_model_and_a_new_one_has_the_configured_one() {
+    let sandbox = Sandbox::new("ui-model");
+    let config = sandbox.root.join("config/fi/config.toml");
+    fs::write(&config, "model = \"claude-haiku-5-5\"\n").unwrap();
+    sandbox.session();
+    fs::remove_file(&config).unwrap();
+    let mut terminal = Terminal::start(sandbox.fi(&["-c"]));
+    // Nothing of the compaction answers, so that the model is that of before it.
+    terminal.type_in("/compact\r");
+    settle(&terminal);
+    assert!(sandbox.entries().contains("\"compaction\""));
+    terminal.type_in("\u{4}");
+    assert_eq!(terminal.end().0, Some(0_i32));
+
+    let mut terminal = Terminal::start(sandbox.fi(&["-c"]));
+    terminal.shows("claude-haiku-5-5");
+    terminal.type_in("two\r");
+    assert_eq!(model(&sandbox.api.request()), "claude-haiku-5-5");
+    sandbox.api.reply(done());
+    settle(&terminal);
+    terminal.type_in("/new\r");
+    terminal.shows("session 2");
+    terminal.type_in("three\r");
+    assert_eq!(model(&sandbox.api.request()), "claude-opus-5-6");
+    sandbox.api.reply(done());
+    settle(&terminal);
+    terminal.type_in("\u{4}");
+    assert_eq!(terminal.end().0, Some(0_i32));
+    sandbox.remove();
+}
+
 /// What the shell of this test waits for, so that the test says when its command ends.
 const WAITS: &str = "^sh -c 'while [ ! -e release ]; do sleep 0.05; done'";
 
@@ -368,6 +400,197 @@ fn a_new_session_takes_what_the_user_trusts() {
     let request = sandbox.api.request();
     assert!(request.contains("the project's prompt"), "{request}");
     sandbox.api.reply(done());
+    settle(&terminal);
+    terminal.type_in("\u{4}");
+    assert_eq!(terminal.end().0, Some(0_i32));
+    sandbox.remove();
+}
+
+/// Sends `message`, which is answered with `reply`, and returns its request.
+fn ask(sandbox: &Sandbox, terminal: &mut Terminal, message: &str, reply: String) -> String {
+    terminal.type_in(&format!("{message}\r"));
+    let request = sandbox.api.request();
+    sandbox.api.reply(reply);
+    request
+}
+
+/// Opens the tree, which shows what `keys` ask for, and takes the entry `rows` above where the
+/// session stands.
+fn go_back(terminal: &mut Terminal, keys: &str, rows: usize) {
+    settle(terminal);
+    terminal.type_in("/tree\r");
+    terminal.shows("Session tree");
+    settle(terminal);
+    terminal.type_in(&format!("{keys}{}\r", "\u{1b}[A".repeat(rows)));
+    terminal.shows("files and shell are as they were");
+    settle(terminal);
+    // The message that was put back.
+    terminal.type_in("\u{3}");
+    settle(terminal);
+}
+
+/// The first `count` messages of a request.
+fn messages(request: &str, count: usize) -> Vec<Value> {
+    let request: Value = serde_json::from_str(request).unwrap();
+    let messages: &Vec<Value> = request.get("messages").and_then(Value::as_array).unwrap();
+    messages.iter().take(count).cloned().collect()
+}
+
+#[test]
+fn going_back_in_the_tree_leaves_the_other_branch_out_of_the_requests() {
+    let sandbox = Sandbox::new("ui-tree");
+    fs::write(sandbox.work.join("a"), thirty_lines()).unwrap();
+    let mut terminal = Terminal::start(sandbox.fi(&[]));
+    let first = ask(&sandbox, &mut terminal, "quince", done());
+    settle(&terminal);
+    let second = ask(&sandbox, &mut terminal, "walnut", done());
+
+    // To before the second message.
+    go_back(&mut terminal, "", 1);
+    let third = ask(&sandbox, &mut terminal, "damson", done());
+    assert!(!third.contains("walnut"), "{third}");
+    assert_eq!(messages(&third, 2), messages(&second, 2));
+    assert!(grows(&[first, third]));
+
+    // To before the first message of all.
+    go_back(&mut terminal, "", 3);
+    let request = ask(&sandbox, &mut terminal, "medlar", done());
+    assert!(
+        !request.contains("quince") && !request.contains("damson"),
+        "{request}"
+    );
+
+    // A file read on a branch that is left is read again in full.
+    settle(&terminal);
+    ask(&sandbox, &mut terminal, "peach", read_a("r1"));
+    sandbox.api.request();
+    sandbox.api.reply(done());
+    go_back(&mut terminal, "", 2);
+    ask(&sandbox, &mut terminal, "plum", read_a("r2"));
+    let request = sandbox.api.request();
+    sandbox.api.reply(done());
+    let read = texts(&request, "r2").concat();
+    assert!(read.contains("line number 30"), "{read}");
+
+    // To after a call, which has no result there. `Ctrl+A` shows it.
+    go_back(&mut terminal, "\u{1}", 2);
+    let request = ask(&sandbox, &mut terminal, "cherry", done());
+    let (said, failed) = result(&request, "r2");
+    assert!(failed, "{said}");
+    settle(&terminal);
+
+    terminal.type_in("\u{4}");
+    assert_eq!(terminal.end().0, Some(0_i32));
+    sandbox.remove();
+}
+
+#[test]
+fn a_session_of_another_directory_works_there_and_one_in_use_is_left() {
+    let sandbox = Sandbox::new("ui-sessions");
+    let other = sandbox.root.join("other");
+    fs::create_dir(&other).unwrap();
+    fs::write(other.join("AGENTS.md"), "the other instructions").unwrap();
+    // The UI cannot ask about another directory.
+    let trusted = json!({ other.to_str().unwrap(): true }).to_string();
+    fs::create_dir_all(sandbox.root.join("config/fi")).unwrap();
+    fs::write(sandbox.root.join("config/fi/trust.json"), trusted).unwrap();
+    let file = sandbox.root.join("pi/s.jsonl");
+    let lines = [import::said("a", None, 1, "platypus")];
+    import::write(&file, "s1", &other, None, &lines);
+    let (code, _, said) = sandbox.ended(&["import", file.to_str().unwrap()]);
+    assert_eq!(code, Some(0_i32), "{said}");
+    let (code, said, _) = sandbox.answered(&mut sandbox.fi(&["quince"]), &[done()]);
+    assert_eq!(code, Some(0_i32), "{said}");
+    let holder = sandbox.fi(&["-s", "2", "hold"]).spawn().unwrap();
+    sandbox.api.request();
+
+    let mut terminal = Terminal::start(sandbox.fi(&[]));
+    terminal.type_in("/resume\r");
+    terminal.shows("quince");
+    terminal.type_in("quince\r");
+    terminal.shows("session 2 is in use");
+    sandbox.api.reply(done());
+    finish(holder);
+    let request = ask(&sandbox, &mut terminal, "walnut", done());
+    assert!(!request.contains("quince"), "{request}");
+    settle(&terminal);
+
+    terminal.type_in("/resume\r");
+    terminal.shows("this project");
+    terminal.type_in("\t");
+    terminal.shows("platypus");
+    terminal.type_in("platypus\r");
+    // Its message was not answered, but nothing is sent for having opened it.
+    terminal.shows("has no answer yet");
+    let request = ask(&sandbox, &mut terminal, "tangerine", nu("a", "pwd"));
+    assert!(request.contains("tangerine"), "{request}");
+    assert!(request.contains("platypus"), "{request}");
+    assert!(request.contains("the other instructions"), "{request}");
+    let request = sandbox.api.request();
+    sandbox.api.reply(done());
+    let (said, _) = result(&request, "a");
+    assert!(said.trim().ends_with(other.to_str().unwrap()), "{said}");
+    settle(&terminal);
+
+    terminal.type_in("\u{4}");
+    assert_eq!(terminal.end().0, Some(0_i32));
+    sandbox.remove();
+}
+
+/// The list of two models, as the API gives it.
+fn listing() -> String {
+    let yes = json!({ "supported": true });
+    let capabilities = json!({
+        "batch": yes, "citations": yes, "code_execution": yes, "image_input": yes,
+        "pdf_input": yes, "structured_outputs": yes,
+        "context_management": { "supported": true },
+        "effort": { "supported": true, "high": yes, "low": yes, "max": yes, "medium": yes },
+        "thinking": { "supported": true, "types": { "adaptive": yes, "enabled": yes } },
+    });
+    let models: Vec<Value> = ["claude-opus-5-6", "claude-haiku-5-5"]
+        .into_iter()
+        .map(|id| {
+            json!({
+                "type": "model", "id": id, "display_name": id,
+                "created_at": "2026-01-01T00:00:00Z",
+                "max_input_tokens": 200_000_i32, "max_tokens": 128_000_i32,
+                "lifecycle": "active",
+                "capabilities": capabilities,
+            })
+        })
+        .collect();
+    json!({ "data": models, "has_more": false, "first_id": "a", "last_id": "b" }).to_string()
+}
+
+#[test]
+fn a_model_chosen_while_fi_works_answers_from_the_next_prompt_on() {
+    let sandbox = Sandbox::new("ui-choose");
+    let mut terminal = Terminal::start(sandbox.fi(&[]));
+    ask(
+        &sandbox,
+        &mut terminal,
+        "go",
+        nu(
+            "a",
+            "^sh -c 'i=0; while [ ! -e release ] && [ $i -lt 1200 ]; do sleep 0.05; i=$((i+1)); done'",
+        ),
+    );
+    // Ctrl+L.
+    terminal.type_in("\u{c}");
+    assert_eq!(sandbox.api.request(), "");
+    sandbox.api.reply(listing());
+    terminal.shows("claude-haiku-5-5");
+    terminal.type_in("haiku\r");
+    terminal.shows("from the next prompt on");
+    // 90% of its window, which is under the configured limit.
+    terminal.shows("/180k");
+    fs::write(sandbox.work.join("release"), "").unwrap();
+    let request = sandbox.api.request();
+    assert_eq!(model(&request), "claude-opus-5-6");
+    sandbox.api.reply(done());
+    settle(&terminal);
+    let request = ask(&sandbox, &mut terminal, "more", done());
+    assert_eq!(model(&request), "claude-haiku-5-5");
     settle(&terminal);
     terminal.type_in("\u{4}");
     assert_eq!(terminal.end().0, Some(0_i32));
