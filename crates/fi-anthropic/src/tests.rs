@@ -955,6 +955,8 @@ fn a_profile_of_ant_auth_login_is_found_by_name_or_as_the_active_one() {
     )
     .unwrap();
     assert!(crate::is_profile(&dir, None));
+    // A blank name is no name.
+    assert!(crate::is_profile(&dir, Some(" ".to_owned())));
 }
 
 #[test]
