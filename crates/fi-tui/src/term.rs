@@ -13,7 +13,7 @@ use std::{
     pin::Pin,
     sync::{Mutex, Once, OnceLock, PoisonError},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use crossterm::{
@@ -36,7 +36,7 @@ use crate::{
     app::{App, Effect},
     clipboard,
     editor::Editing,
-    print,
+    footer, print,
     view::SPIN,
 };
 
@@ -207,7 +207,12 @@ async fn sleep(until: Option<Instant>) {
     }
 }
 
-fn draw(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) -> Result<(), Error> {
+/// Draws the window, and returns the time of day it shows.
+fn draw(
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    app: &mut App,
+) -> Result<SystemTime, Error> {
+    let wall = SystemTime::now();
     // Held so that the terminal is not given back in the middle of a drawing.
     let _out = io::stdout().lock();
     if *taken() {
@@ -215,11 +220,11 @@ fn draw(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) -> Res
         terminal
             .draw(|frame| {
                 let area = frame.area();
-                app.draw(area, frame.buffer_mut(), now);
+                app.draw(area, frame.buffer_mut(), now, wall);
             })
             .map_err(Error::Draw)?;
     }
-    Ok(())
+    Ok(wall)
 }
 
 /// Takes the terminal back from an editor, to draw all of it again.
@@ -245,20 +250,27 @@ async fn serve(
     let mut keys = Some(EventStream::new());
     let mut editing: Option<Editing> = None;
     let mut drawn = Instant::now();
+    let mut wall = SystemTime::now();
     let mut changed = true;
     loop {
-        // Nothing to do costs nothing: without a change and without work there is no timer.
+        // Nothing to do costs nothing: without a change and without work there is no timer but
+        // the one for the minute of the cache, until it expires.
         let due = if editing.is_some() {
             None
         } else if changed {
             Some(drawn + FRAME)
+        } else if app.busy() {
+            Some(drawn + SPIN)
         } else {
-            app.working.map(|_| drawn + SPIN)
+            app.footer
+                .cache
+                .and_then(|until| footer::cache_change(until, wall))
+                .map(|wait| drawn + wait)
         };
         let effects = tokio::select! {
             biased;
             () = sleep(due) => {
-                draw(&mut terminal, app)?;
+                wall = draw(&mut terminal, app)?;
                 drawn = Instant::now();
                 changed = false;
                 continue;

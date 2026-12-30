@@ -24,11 +24,11 @@ use super::{PATH, Scratch, Script, call, turn};
 use crate::{Extended, Limits, NewSession, Queue, User, Workspace, toolbox::Toolbox};
 
 /// What the model has seen, as `tools` hold it.
-fn shown(tools: &Toolbox) -> Shown {
+pub(super) fn shown(tools: &Toolbox) -> Shown {
     tools.files().shown.clone()
 }
 
-fn texts(content: &[Content]) -> Vec<&str> {
+pub(super) fn texts(content: &[Content]) -> Vec<&str> {
     content
         .iter()
         .map(|content| match *content {
@@ -191,7 +191,7 @@ async fn without_skip_shown_a_read_gives_everything_and_the_rest_stays() {
     assert!(written.failed);
 }
 
-fn answered(call: &Call, content: &[&str], failed: bool) -> [Entry; 2] {
+pub(super) fn answered(call: &Call, content: &[&str], failed: bool) -> [Entry; 2] {
     let content = content
         .iter()
         .map(|&text| Content::Text(text.to_owned()))
@@ -244,7 +244,7 @@ async fn failed_calls_count_only_for_notes_and_a_compaction_forgets_all() {
 }
 
 /// A session in `scratch`, and tools for it whose calls go through `extensions`.
-async fn session(scratch: &Scratch, extensions: &Arc<Extensions>) -> (Session, Toolbox) {
+pub(super) async fn session(scratch: &Scratch, extensions: &Arc<Extensions>) -> (Session, Toolbox) {
     let cwd = scratch.0.join("cwd");
     let specs = crate::specs().unwrap();
     let store = Store::open(&scratch.0.join("data")).unwrap();
@@ -285,7 +285,7 @@ async fn prompt(session: &mut Session, tools: &Extended<'_, Toolbox>, calls: Vec
         &provider,
         tools,
         session,
-        Some("go".to_owned()),
+        Some("go".to_owned().into()),
         limits,
         User {
             events: &events,

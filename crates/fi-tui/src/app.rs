@@ -5,7 +5,7 @@
 //! What the UI knows, and what keys and news from fi do to it. Nothing here touches a terminal,
 //! a clipboard or a process: that is asked for with an [`Effect`].
 
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crossterm::event::{
     Event as Input, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
@@ -16,13 +16,15 @@ use ratatui::{buffer::Buffer, layout::Rect};
 
 use crate::{
     Command, Update,
-    block::{Body, Look},
+    block::{Body, Detail, Look},
     footer::{Footer, Totals},
+    menu::{COMMANDS, Menu, Word},
     prompt::Prompt,
     search::Search,
     text::clean,
-    tools::{self, Invocation, State, Tool},
-    transcript::{Point, Transcript},
+    tools::{self, Invocation, State, Tool, UserRun},
+    transcript::{Point, Position, Transcript},
+    turn::{self, Turn},
     view,
 };
 
@@ -66,6 +68,15 @@ impl Selection {
     }
 }
 
+/// The files of the working directory while an `@` is typed.
+#[derive(Debug, Default)]
+enum Files {
+    #[default]
+    Unasked,
+    Asked,
+    Known(Vec<String>),
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct App {
     pub(crate) transcript: Transcript,
@@ -80,18 +91,35 @@ pub(crate) struct App {
     pub(crate) working: Option<Instant>,
     pub(crate) search: Option<Search>,
     pub(crate) selection: Option<Selection>,
+    /// The list above the prompt, while it is open.
+    pub(crate) menu: Option<Menu>,
+    files: Files,
+    /// The last turn, until it is folded.
+    turn: Option<Turn>,
     /// Where the conversation was drawn.
     pub(crate) area: Rect,
-    expanded: bool,
+    detail: Detail,
     thinking_hidden: bool,
     /// When `Ctrl+C` was last pressed.
     cleared: Option<Instant>,
 }
 
 impl App {
-    /// Draws the whole window.
-    pub(crate) fn draw(&mut self, area: Rect, buffer: &mut Buffer, now: Instant) {
-        view::draw(self, area, buffer, now);
+    /// Draws the whole window. `wall` is the time of day at `now`.
+    pub(crate) fn draw(&mut self, area: Rect, buffer: &mut Buffer, now: Instant, wall: SystemTime) {
+        view::draw(self, area, buffer, now, wall);
+    }
+
+    /// Whether something runs that shows its time.
+    pub(crate) fn busy(&self) -> bool {
+        self.working.is_some() || self.shell_runs()
+    }
+
+    /// Whether a command of the user runs.
+    fn shell_runs(&self) -> bool {
+        self.transcript.blocks().iter().any(|block| {
+            matches!(block.body, Body::Command(ref run) if matches!(run.state, State::Running(_)))
+        })
     }
 
     /// How blocks are drawn in a window of `width`.
@@ -100,7 +128,8 @@ impl App {
         let searching = self.search.as_ref().is_some_and(Search::is_typed);
         Look {
             width,
-            expanded: self.expanded || searching,
+            detail: self.detail,
+            searching,
             thinking_hidden: self.thinking_hidden,
         }
     }
@@ -130,10 +159,29 @@ impl App {
         self.transcript.push(Body::Notice(notice.into()));
     }
 
+    /// Folds the turn, if it has something to hide.
+    fn fold(&mut self, turn: &Turn, now: Instant) {
+        let blocks = self.transcript.blocks();
+        let turn_blocks = blocks.get(turn.message..).unwrap_or_default();
+        if let Some(line) = turn::line(turn_blocks, turn.took) {
+            let height = self.height();
+            self.transcript
+                .fold(turn.message, line, &turn.answer, height, now);
+            self.selection = None;
+        }
+    }
+
+    /// Folds the turn if its last response made no call.
+    fn settle(&mut self, now: Instant) {
+        if let Some(turn) = self.turn.take_if(|turn| turn.ended) {
+            self.fold(&turn, now);
+        }
+    }
+
     /// Takes what fi says.
     pub(crate) fn update(&mut self, update: Update, now: Instant) {
         match update {
-            Update::Entries(entries) => self.entries(&entries),
+            Update::Entries(entries) => self.entries(&entries, now),
             Update::Event(event) => self.event(event, now),
             Update::Waiting { now, end } => {
                 self.waiting_now = now;
@@ -146,11 +194,31 @@ impl App {
                 self.working = None;
                 self.close();
                 self.interrupt(now);
+                if let Some(ref mut turn) = self.turn {
+                    turn.live = false;
+                }
+            }
+            Update::Finished => {
+                if let Some(turn) = self.turn.take() {
+                    self.fold(&turn, now);
+                }
             }
             Update::Footer(footer) => self.footer = footer,
             Update::Notice(notice) => self.notice(notice),
             Update::Error(error) => self.transcript.push(Body::Error(error)),
-            Update::Restore(text) => self.prompt.prepend(&clean(&text)),
+            Update::Restore(text) => {
+                self.close_menu();
+                self.prompt.prepend(&clean(&text));
+            }
+            Update::ShellRan { output, failed } => self.shell_ran(output, failed, now),
+            Update::Files(mut names) => {
+                if !matches!(self.files, Files::Unasked) {
+                    // A name that is not drawn as it is would complete to another one.
+                    names.retain(|name| !name.chars().any(char::is_control));
+                    self.files = Files::Known(names);
+                    self.offer_files();
+                }
+            }
         }
         if let Some(ref mut search) = self.search {
             search.outdated();
@@ -158,12 +226,15 @@ impl App {
     }
 
     /// Shows the stored conversation in place of the one shown.
-    fn entries(&mut self, entries: &[Entry]) {
+    fn entries(&mut self, entries: &[(SystemTime, Entry)], now: Instant) {
         self.transcript.clear();
         self.totals = Totals::default();
         self.selection = None;
+        self.turn = None;
         let mut prompts = Vec::new();
-        for entry in entries {
+        // When the message of the turn was stored.
+        let mut sent = UNIX_EPOCH;
+        for &(at, ref entry) in entries {
             match *entry {
                 Entry::User(ref content) => {
                     // What fi added to the message follows its text, and is not shown.
@@ -178,22 +249,39 @@ impl App {
                             Content::Media { ref mime, .. } => shown.push(format!("[{mime}]")),
                         }
                     }
+                    self.settle(now);
+                    let message = self.transcript.blocks().len();
                     self.transcript.push(Body::User(shown.join("\n")));
+                    self.turn = Some(Turn::new(message, Duration::ZERO, now));
+                    sent = at;
                 }
                 Entry::Assistant {
                     ref parts, usage, ..
                 } => {
+                    let mut answer = Vec::new();
+                    let mut called = false;
                     for part in parts {
                         match *part {
                             Part::Text(ref text) => {
+                                answer.push(self.transcript.blocks().len());
                                 self.transcript.push(Body::Answer(text.clone()));
                             }
-                            Part::Call(ref call) => self.call(call, None),
+                            Part::Call(ref call) => {
+                                called = true;
+                                self.call(call, None);
+                            }
                         }
+                    }
+                    if let Some(ref mut turn) = self.turn {
+                        let took = at.duration_since(sent).unwrap_or_default();
+                        turn.stored(answer, took, !called);
                     }
                     self.totals.add(usage);
                 }
                 Entry::Results(ref results) => {
+                    if let Some(ref mut turn) = self.turn {
+                        turn.ended = false;
+                    }
                     for result in results {
                         let done = State::Done {
                             output: tools::output(&result.content),
@@ -206,11 +294,13 @@ impl App {
                 }
                 Entry::Effort(_) => {}
                 Entry::Compaction(_) => {
+                    self.settle(now);
                     self.totals.compacted();
                     self.notice("the conversation was compacted");
                 }
             }
         }
+        self.settle(now);
         self.prompt.remember(prompts);
     }
 
@@ -219,10 +309,20 @@ impl App {
         match event {
             Event::Text(text) => self.piece(Body::Answer(text)),
             Event::Thinking(text) => self.piece(Body::Thinking(text)),
-            Event::Call(call) => self.call(&call, Some(now)),
+            Event::Call(call) => {
+                if let Some(ref mut turn) = self.turn {
+                    turn.ended = false;
+                }
+                self.call(&call, Some(now));
+            }
             Event::Sent(text) => {
+                if let Some(turn) = self.turn.take_if(|turn| turn.live && turn.ended) {
+                    self.fold(&turn, now);
+                }
                 self.close();
+                let message = self.transcript.blocks().len();
                 self.transcript.push(Body::User(text));
+                self.turn = Some(Turn::new(message, Duration::ZERO, now));
             }
             Event::Ran(output) => {
                 let running = |call: &Invocation| matches!(call.state, State::Running(Some(_)));
@@ -234,16 +334,21 @@ impl App {
             }
             Event::Retry { reason, wait } => {
                 // Nothing of the failed try is kept.
-                let blocks = self.transcript.blocks_mut();
-                while blocks.last().is_some_and(|block| block.open) {
-                    blocks.pop();
-                }
+                self.transcript.blocks_mut().retain(|block| !block.open);
                 self.selection = None;
                 let seconds = wait.as_millis().div_ceil(1000);
                 self.notice(format!("{reason}; trying again in {seconds} s"));
             }
             Event::Usage(usage) => {
                 self.totals.add(usage);
+                let blocks = self.transcript.blocks().iter().enumerate();
+                let answer = blocks
+                    .filter(|&(_, block)| block.open && matches!(block.body, Body::Answer(_)))
+                    .map(|(index, _)| index)
+                    .collect();
+                if let Some(ref mut turn) = self.turn {
+                    turn.responded(answer, now);
+                }
                 self.close();
             }
             Event::Compacted { tokens, bytes } => {
@@ -259,7 +364,12 @@ impl App {
 
     /// Adds a piece of the response to the block it belongs to.
     fn piece(&mut self, piece: Body) {
-        if let Some(block) = self.transcript.blocks_mut().last_mut()
+        // A command of the user may have come in the middle of the response.
+        let blocks = self.transcript.blocks_mut().iter_mut();
+        let last = blocks
+            .rev()
+            .find(|block| !matches!(block.body, Body::Command(_)));
+        if let Some(block) = last
             && block.open
         {
             match (&mut block.body, &piece) {
@@ -280,12 +390,9 @@ impl App {
 
     /// Ends the response underway: what comes next starts new blocks.
     fn close(&mut self) {
-        self.transcript
-            .blocks_mut()
-            .iter_mut()
-            .rev()
-            .take_while(|block| block.open)
-            .for_each(|block| block.open = false);
+        for block in self.transcript.blocks_mut() {
+            block.open = false;
+        }
     }
 
     fn call(&mut self, call: &fi_core::Call, since: Option<Instant>) {
@@ -330,6 +437,29 @@ impl App {
         }
     }
 
+    /// Puts the output of the oldest command of the user that runs, and starts the clock of the
+    /// next one.
+    fn shell_ran(&mut self, output: String, failed: bool, now: Instant) {
+        let mut ended = Some((output, failed));
+        for block in self.transcript.blocks_mut() {
+            if let Body::Command(ref mut run) = block.body
+                && let State::Running(since) = run.state
+            {
+                let Some((output, failed)) = ended.take() else {
+                    run.state = State::Running(Some(now));
+                    block.stale();
+                    return;
+                };
+                run.state = State::Done {
+                    output,
+                    failed,
+                    took: since.map(|since| now.saturating_duration_since(since)),
+                };
+                block.stale();
+            }
+        }
+    }
+
     /// Takes a key, a paste or the mouse.
     pub(crate) fn input(&mut self, input: Input, now: Instant) -> Vec<Effect> {
         match input {
@@ -337,11 +467,12 @@ impl App {
             Input::Mouse(mouse) => self.mouse(mouse, now),
             Input::Paste(text) => {
                 let text = clean(&text.replace("\r\n", "\n").replace('\r', "\n"));
-                match self.search {
-                    Some(_) => self.type_search(|query| query.push_str(&text), now),
-                    None => self.prompt.insert(&text),
+                if self.search.is_some() {
+                    self.type_search(|query| query.push_str(&text), now);
+                    Vec::new()
+                } else {
+                    self.edit(|prompt| prompt.insert(&text))
                 }
-                Vec::new()
             }
             Input::Key(_) | Input::Resize(..) | Input::FocusGained | Input::FocusLost => Vec::new(),
         }
@@ -365,9 +496,22 @@ impl App {
             KeyCode::End if control => self.transcript.follow(),
             KeyCode::Up if control && shift => self.transcript.jump(false, self.height(), now),
             KeyCode::Down if control && shift => self.transcript.jump(true, self.height(), now),
-            KeyCode::Char('o') if control => self.expanded = !self.expanded,
+            KeyCode::Char('o') if control => {
+                self.detail = self.detail.next();
+                self.transcript.forget_clicks();
+            }
             KeyCode::Char('t') if control => self.thinking_hidden = !self.thinking_hidden,
             _ if self.search.is_some() => self.search_key(key, now),
+            KeyCode::Up if self.menu.is_some() && key.modifiers.is_empty() => self.step_menu(true),
+            KeyCode::Down if self.menu.is_some() && key.modifiers.is_empty() => {
+                self.step_menu(false);
+            }
+            KeyCode::Tab if self.menu.is_some() && key.modifiers.is_empty() => self.take(),
+            KeyCode::Enter if self.menu.is_some() && key.modifiers.is_empty() => {
+                return self.choose(now);
+            }
+            KeyCode::Esc if self.menu.is_some() => self.menu = None,
+            KeyCode::Esc if self.shell_runs() => return command(Command::StopShell),
             KeyCode::Esc if self.working.is_some() => return command(Command::Stop),
             KeyCode::Esc => self.selection = None,
             KeyCode::Char('c') if control => {
@@ -375,48 +519,142 @@ impl App {
                     return command(Command::Quit);
                 }
                 self.prompt.clear();
+                self.close_menu();
                 self.cleared = Some(now);
             }
             KeyCode::Char('d') if control && self.prompt.is_empty() => {
                 return command(Command::Quit);
             }
-            KeyCode::Char('j') if control => self.prompt.newline(),
+            KeyCode::Char('j') if control => return self.edit(Prompt::newline),
             KeyCode::Char('g') if control => return vec![Effect::Edit(self.prompt.text())],
             KeyCode::Char('x') if control => return self.copy_answer(),
-            KeyCode::Enter if shift || control => self.prompt.newline(),
-            KeyCode::Enter if alt => return self.send(Command::SendAtEnd),
-            KeyCode::Enter => return self.send(Command::Send),
+            KeyCode::Enter if shift || control => return self.edit(Prompt::newline),
+            KeyCode::Enter if alt => return self.send(Command::SendAtEnd, now),
+            KeyCode::Enter => return self.send(Command::Send, now),
             KeyCode::BackTab => return self.next_effort(),
             KeyCode::Tab if shift => return self.next_effort(),
             KeyCode::Up if alt => return command(Command::TakeBack),
-            KeyCode::Up if key.modifiers.is_empty() => self.prompt.up(),
-            KeyCode::Down if key.modifiers.is_empty() => self.prompt.down(),
-            _ => self.prompt.key(key),
+            KeyCode::Up if key.modifiers.is_empty() => {
+                self.close_menu();
+                self.prompt.up();
+            }
+            KeyCode::Down if key.modifiers.is_empty() => {
+                self.close_menu();
+                self.prompt.down();
+            }
+            _ => return self.edit(|prompt| prompt.key(key)),
         }
         Vec::new()
     }
 
     /// Sends the prompt, or does what it names.
-    fn send(&mut self, message: fn(String) -> Command) -> Vec<Effect> {
+    fn send(&mut self, message: fn(String) -> Command, now: Instant) -> Vec<Effect> {
+        self.close_menu();
         let text = self.prompt.text();
-        if text.trim().is_empty() {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
             return Vec::new();
         }
-        let command = match text.trim() {
-            "/quit" => Command::Quit,
-            "/new" | "/compact" if self.working.is_some() => {
+        if let Some(named) = COMMANDS.iter().find(|named| named.name == trimmed) {
+            if named.waits && self.working.is_some() {
                 self.notice("fi is working: press Esc to stop it first");
                 return Vec::new();
             }
-            "/new" => Command::New,
-            "/compact" => Command::Compact,
-            _ => {
-                self.transcript.follow();
-                return vec![Effect::Command(message(self.prompt.submit()))];
-            }
+            self.prompt.clear();
+            return vec![Effect::Command(named.command.clone())];
+        }
+        self.transcript.follow();
+        if let Some((command, told)) = shell(trimmed) {
+            self.prompt.submit();
+            return self.run(command.to_owned(), told, now);
+        }
+        vec![Effect::Command(message(self.prompt.submit()))]
+    }
+
+    /// Shows a command of the user, and asks fi to run it.
+    fn run(&mut self, command: String, told: bool, now: Instant) -> Vec<Effect> {
+        let waits = self.shell_runs();
+        self.transcript.push(Body::Command(Box::new(UserRun {
+            command: command.clone(),
+            told,
+            state: State::Running((!waits).then_some(now)),
+        })));
+        vec![Effect::Command(Command::Shell { command, told })]
+    }
+
+    /// Changes the prompt, and the list above it with it.
+    fn edit(&mut self, change: impl FnOnce(&mut Prompt)) -> Vec<Effect> {
+        let text = self.prompt.text();
+        let cursor = self.prompt.cursor();
+        change(&mut self.prompt);
+        if self.prompt.text() != text {
+            return self.suggest();
+        }
+        if self.prompt.cursor() != cursor {
+            self.close_menu();
+        }
+        Vec::new()
+    }
+
+    /// Opens, narrows or closes the list for what is now typed.
+    fn suggest(&mut self) -> Vec<Effect> {
+        if self.prompt.mention().is_none() {
+            self.files = Files::Unasked;
+            self.menu = Menu::commands(&self.prompt.text());
+        } else if matches!(self.files, Files::Unasked) {
+            self.files = Files::Asked;
+            self.menu = None;
+            return vec![Effect::Command(Command::Files)];
+        } else {
+            self.offer_files();
+        }
+        Vec::new()
+    }
+
+    fn offer_files(&mut self) {
+        self.menu = if let Files::Known(ref files) = self.files
+            && let Some(query) = self.prompt.mention()
+        {
+            Menu::files(files, query)
+        } else {
+            None
         };
-        self.prompt.clear();
-        vec![Effect::Command(command)]
+    }
+
+    fn close_menu(&mut self) {
+        self.menu = None;
+        self.files = Files::Unasked;
+    }
+
+    fn step_menu(&mut self, back: bool) {
+        if let Some(ref mut menu) = self.menu {
+            menu.step(back);
+        }
+    }
+
+    /// Puts the chosen row of the list in the prompt.
+    fn take(&mut self) {
+        let Some(menu) = self.menu.take() else {
+            return;
+        };
+        match menu.word {
+            Word::Command => self.prompt.set(&format!("{} ", menu.chosen())),
+            Word::File { typed } => self.prompt.replace(typed, menu.chosen()),
+        }
+        self.files = Files::Unasked;
+    }
+
+    /// Takes the chosen row of the list, and does it if it is a command.
+    fn choose(&mut self, now: Instant) -> Vec<Effect> {
+        if let Some(ref menu) = self.menu
+            && matches!(menu.word, Word::Command)
+        {
+            let name = menu.chosen().to_owned();
+            self.prompt.set(&name);
+            return self.send(Command::Send, now);
+        }
+        self.take();
+        Vec::new()
     }
 
     fn next_effort(&mut self) -> Vec<Effect> {
@@ -437,6 +675,8 @@ impl App {
             Body::User(_)
             | Body::Thinking(_)
             | Body::Call(_)
+            | Body::Command(_)
+            | Body::Fold { .. }
             | Body::Notice(_)
             | Body::Error(_) => None,
         });
@@ -451,6 +691,7 @@ impl App {
 
     /// Takes what the editor gave back.
     pub(crate) fn edited(&mut self, text: Result<String, String>) {
+        self.close_menu();
         match text {
             Ok(text) => self.prompt.set(&clean(&text)),
             Err(error) => self.transcript.push(Body::Error(error)),
@@ -468,8 +709,8 @@ impl App {
     fn search_key(&mut self, key: KeyEvent, now: Instant) {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
-            KeyCode::Esc => self.search = None,
-            KeyCode::Char('c') if control => self.search = None,
+            KeyCode::Esc => self.close_search(now),
+            KeyCode::Char('c') if control => self.close_search(now),
             KeyCode::Enter => {
                 let back = key.modifiers.contains(KeyModifiers::SHIFT);
                 self.step_search(back, now);
@@ -483,6 +724,13 @@ impl App {
             KeyCode::Char(c) if !control => self.type_search(|query| query.push(c), now),
             _ => {}
         }
+    }
+
+    /// Ends the search. The turns it opened that are on screen stay open.
+    fn close_search(&mut self, now: Instant) {
+        let shown = self.transcript.view(self.height(), now);
+        self.transcript.keep_open(&shown);
+        self.search = None;
     }
 
     /// Changes the query, and goes to the first match from the top of the window on.
@@ -523,6 +771,14 @@ impl App {
         })
     }
 
+    /// Opens or closes the turn whose line is at `at`, if the button was released on it.
+    fn click(&mut self, at: Position, row: u16, now: Instant) {
+        let shown = self.transcript.view(self.height(), now);
+        if shown.get(usize::from(row.saturating_sub(self.area.y))) == Some(&at) {
+            self.transcript.toggle(at, self.height(), now);
+        }
+    }
+
     fn mouse(&mut self, mouse: MouseEvent, now: Instant) -> Vec<Effect> {
         let (column, row) = (mouse.column, mouse.row);
         match mouse.kind {
@@ -559,6 +815,7 @@ impl App {
                 };
                 if selection.is_empty() {
                     self.selection = None;
+                    self.click(selection.anchor.at, row, now);
                     return Vec::new();
                 }
                 if let Some(selection) = self.selection.as_mut() {
@@ -577,4 +834,15 @@ impl App {
         }
         Vec::new()
     }
+}
+
+/// The command of the user in `text`, and whether the model is told of it.
+fn shell(text: &str) -> Option<(&str, bool)> {
+    let rest = text.strip_prefix('!')?;
+    let (rest, told) = match rest.strip_prefix('!') {
+        Some(rest) => (rest, false),
+        None => (rest, true),
+    };
+    let command = rest.trim();
+    (!command.is_empty()).then_some((command, told))
 }

@@ -152,11 +152,31 @@ def the_editor_has_the_terminal_to_itself():
     ended(0)
 
 
+def a_command_of_the_user_and_the_menus():
+    start()
+    send("call")
+    shows("$ scripted call")
+    send("!echo")
+    shows("the output of echo")
+    typed("@scr")
+    shows("scripted.txt")
+    key("Tab")
+    shows("@scripted.txt")
+    key("C-c")
+    typed("/")
+    shows("compact the conversation now")
+    key("Down")
+    key("Down")
+    key("Enter")
+    ended(0)
+
+
 for scenario in (
     typing_and_resizing_while_text_arrives_then_ctrl_d,
     a_panic,
     a_kill_while_text_arrives,
     the_editor_has_the_terminal_to_itself,
+    a_command_of_the_user_and_the_menus,
 ):
     scenario()
     print("ok:", scenario.__name__.replace("_", " "))

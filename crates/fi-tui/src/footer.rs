@@ -4,6 +4,8 @@
 
 //! The two lines below the prompt: the directory, then the tokens and the model.
 
+use std::time::{Duration, SystemTime};
+
 use fi_core::{Cost, Effort, Usage};
 use ratatui::{
     style::Style,
@@ -33,6 +35,9 @@ pub struct Footer {
     pub cost: Cost,
     /// Whether they are paid by a subscription.
     pub subscription: bool,
+    /// Until when the cache of the provider holds the conversation. `None` before the first
+    /// response.
+    pub cache: Option<SystemTime>,
 }
 
 impl Default for Footer {
@@ -45,6 +50,7 @@ impl Default for Footer {
             limit: 0,
             cost: Cost::default(),
             subscription: false,
+            cache: None,
         }
     }
 }
@@ -105,8 +111,36 @@ fn short(tokens: u64) -> String {
     }
 }
 
-/// The lines of the footer in a window of `width`.
-pub(crate) fn lines(footer: &Footer, totals: &Totals, width: usize) -> [Line<'static>; 2] {
+const MINUTE: Duration = Duration::from_secs(60);
+
+/// How long after `wall` the time the cache still holds reads otherwise, a started minute
+/// counted whole. `None` once it holds no more.
+pub(crate) fn cache_change(until: SystemTime, wall: SystemTime) -> Option<Duration> {
+    let left = until.duration_since(wall).ok()?;
+    if left.is_zero() {
+        return None;
+    }
+    match u64::try_from(left.as_nanos() % MINUTE.as_nanos()) {
+        Ok(0) | Err(_) => Some(MINUTE),
+        Ok(part) => Some(Duration::from_nanos(part)),
+    }
+}
+
+fn cache(until: SystemTime, wall: SystemTime) -> String {
+    let left = until.duration_since(wall).unwrap_or_default();
+    match left.as_nanos().div_ceil(MINUTE.as_nanos()) {
+        0 => " cache expired".to_owned(),
+        minutes => format!(" cache {minutes}m"),
+    }
+}
+
+/// The lines of the footer in a window of `width` at the time `wall`.
+pub(crate) fn lines(
+    footer: &Footer,
+    totals: &Totals,
+    width: usize,
+    wall: SystemTime,
+) -> [Line<'static>; 2] {
     let dim = Style::new().fg(theme::DIM);
     let mut place = clean(&footer.directory);
     if let Some(ref branch) = footer.branch {
@@ -153,21 +187,26 @@ pub(crate) fn lines(footer: &Footer, totals: &Totals, width: usize) -> [Line<'st
         Some(_) | None => theme::DIM,
     };
 
+    let cache = footer
+        .cache
+        .map_or_else(String::new, |until| cache(until, wall));
+
     let right = format!("{} • {}", clean(&footer.model), footer.effort.name());
     // The right side gives way to the left one, which is cut only when it does not fit alone.
-    if left.width() + context.width() > width {
-        left = truncate(&format!("{left}{context}"), width);
+    let used = left.width() + context.width() + cache.width();
+    if used > width {
+        left = truncate(&format!("{left}{context}{cache}"), width);
         return [
             Line::styled(place, dim),
             Line::styled(left, dim.patch(Style::new().fg(color))),
         ];
     }
-    let used = left.width() + context.width();
     let right = truncate(&right.replace('\n', " "), width.saturating_sub(used + 2));
     let space = width.saturating_sub(used + right.width());
     let line = Line::from(vec![
         Span::styled(left, dim),
         Span::styled(context, Style::new().fg(color)),
+        Span::styled(cache, dim),
         Span::styled(format!("{}{right}", " ".repeat(space)), dim),
     ]);
     [Line::styled(place, dim), line]
@@ -175,10 +214,12 @@ pub(crate) fn lines(footer: &Footer, totals: &Totals, width: usize) -> [Line<'st
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
     use fi_core::{Cost, Money, Usage};
     use ratatui::text::Line;
 
-    use super::{Footer, Totals, lines, short};
+    use super::{Footer, Totals, cache_change, lines, short};
     use crate::theme;
 
     #[test]
@@ -212,7 +253,7 @@ mod tests {
     fn second(usage: Usage, width: usize) -> Line<'static> {
         let mut totals = Totals::default();
         totals.add(usage);
-        let [_, second] = lines(&footer(), &totals, width);
+        let [_, second] = lines(&footer(), &totals, width, UNIX_EPOCH);
         second
     }
 
@@ -304,7 +345,7 @@ mod tests {
             (80, ""),
             (200, ""),
         ] {
-            let [_, second] = lines(&footer, &totals, width);
+            let [_, second] = lines(&footer, &totals, width, UNIX_EPOCH);
             let second = second.to_string();
             assert!(second.starts_with(expected), "{second}");
             assert!(second.chars().count() <= width, "{second}");
@@ -320,7 +361,68 @@ mod tests {
     fn the_context_is_unknown_after_a_compaction() {
         let mut totals = Totals::default();
         totals.compacted();
-        let [_, second] = lines(&footer(), &totals, 80);
+        let [_, second] = lines(&footer(), &totals, 80, UNIX_EPOCH);
         assert!(second.to_string().starts_with("?/200k (auto) "), "{second}");
+    }
+
+    /// The line of the tokens in `width` columns, `left` before the cache expires.
+    fn cached(left: Duration, width: usize) -> String {
+        let until = UNIX_EPOCH + Duration::from_hours(1);
+        let footer = Footer {
+            cache: Some(until),
+            ..footer()
+        };
+        let [_, second] = lines(&footer, &Totals::default(), width, until - left);
+        second.to_string()
+    }
+
+    #[test]
+    fn the_time_the_cache_holds_follows_the_context() {
+        let second = Duration::from_secs(1);
+        let minute = Duration::from_mins(1);
+        for (left, expected) in [
+            (Duration::from_hours(1), "cache 60m"),
+            (52 * minute, "cache 52m"),
+            (51 * minute + second, "cache 52m"),
+            (51 * minute, "cache 51m"),
+            (second, "cache 1m"),
+            (Duration::ZERO, "cache expired"),
+        ] {
+            let line = cached(left, 80);
+            let expected = format!("0.0%/200k (auto) {expected} ");
+            assert!(line.starts_with(&expected), "{line}");
+            assert!(line.ends_with(" opus-5-6 • high"), "{line}");
+        }
+        let past = SystemTime::now();
+        let footer = Footer {
+            cache: Some(UNIX_EPOCH),
+            ..footer()
+        };
+        let [_, line] = lines(&footer, &Totals::default(), 80, past);
+        assert!(line.to_string().contains("cache expired"), "{line}");
+    }
+
+    #[test]
+    fn the_cache_is_cut_after_the_context() {
+        let left = Duration::from_mins(52);
+        assert_eq!(cached(left, 30), "0.0%/200k (auto) cache 52m  ..");
+        assert_eq!(cached(left, 26), "0.0%/200k (auto) cache 52m");
+        assert_eq!(cached(left, 25), "0.0%/200k (auto) cache...");
+    }
+
+    #[test]
+    fn the_footer_changes_at_each_minute_until_the_cache_expires() {
+        let until = UNIX_EPOCH + Duration::from_hours(1);
+        let second = Duration::from_secs(1);
+        let minute = Duration::from_mins(1);
+        for (left, change) in [
+            (52 * minute, Some(minute)),
+            (51 * minute + second, Some(second)),
+            (second, Some(second)),
+            (Duration::ZERO, None),
+        ] {
+            assert_eq!(cache_change(until, until - left), change, "{left:?}");
+        }
+        assert_eq!(cache_change(until, until + second), None);
     }
 }

@@ -5,18 +5,23 @@
 //! The UI with a script in place of fi, for `just tui`. A message gets an answer of forty long
 //! lines, piece by piece. Other messages are for the tests of the terminal: `caught` panics on a
 //! thread that catches it, `panic` ends the program by one, `short` answers at once, `stay` works
-//! without a word, `burst` says much in a short time, and after `hold` the program does not end the
-//! UI when the user quits. `SIGTERM` ends the UI, as in fi.
+//! without a word, `call` makes a call that never ends, `burst` says much in a short time, and
+//! after `hold` the program does not end the UI when the user quits. A command of the user ends at
+//! once, and there is one file for `@`. `SIGTERM` ends the UI, as in fi.
 #![expect(
     clippy::unwrap_used,
     clippy::panic,
     reason = "a program of a test fails by a panic, and is asked for two"
 )]
 
-use std::{iter, thread, time::Duration};
+use std::{
+    iter, thread,
+    time::{Duration, SystemTime},
+};
 
-use fi_core::Event;
-use fi_tui::{Command, Update};
+use fi_core::{Call, CallId, Event};
+use fi_tui::{Command, Footer, Update};
+use serde_json::value::RawValue;
 use tokio::{
     signal::unix::{SignalKind, signal},
     sync::mpsc,
@@ -62,6 +67,22 @@ async fn main() {
                         say(Update::Event(Event::Text("short answer".to_owned())));
                     }
                     "stay" => say(Update::Working(true)),
+                    "cached" => say(Update::Footer(Footer {
+                        cache: Some(SystemTime::now() + Duration::from_secs(52 * 60 + 30)),
+                        ..Footer::default()
+                    })),
+                    "call" => {
+                        say(Update::Working(true));
+                        say(Update::Event(Event::Sent(text)));
+                        say(Update::Event(Event::Call(Call {
+                            id: CallId::new("1"),
+                            name: "nu".to_owned(),
+                            input: RawValue::from_string(
+                                "{\"command\":\"scripted call\"}".to_owned(),
+                            )
+                            .unwrap(),
+                        })));
+                    }
                     "burst" => {
                         for number in 1_u16..=300 {
                             say(Update::Notice(format!("burst {number}")));
@@ -80,6 +101,11 @@ async fn main() {
                 },
                 Some(Command::Quit) if held => {}
                 Some(Command::Quit) | None => break,
+                Some(Command::Shell { command, .. }) => say(Update::ShellRan {
+                    output: format!("the output of {command}"),
+                    failed: false,
+                }),
+                Some(Command::Files) => say(Update::Files(vec!["scripted.txt".to_owned()])),
                 Some(_) => {}
             },
             () = time::sleep(STEP), if !pieces.is_empty() => {

@@ -7,7 +7,7 @@
 use std::{
     error::Error,
     fs::File,
-    io, iter,
+    future, io, iter,
     ops::Range,
     os::unix::fs::OpenOptionsExt as _,
     path::{Path, PathBuf},
@@ -29,6 +29,7 @@ use tokio::{sync::Mutex, time};
 use crate::{
     git::Workspace,
     input::{EDIT, Input, InputError, NU, READ, TIMEOUT, WRITE},
+    messages::{TOLD, UserCommand},
     output::limited,
 };
 
@@ -272,7 +273,8 @@ impl Toolbox {
             .collect()
     }
 
-    /// Takes the notes of a stored message or result: every text after the first.
+    /// Takes the notes of a stored message or result: every text after the first, and after those of
+    /// the commands of the user that follow it.
     pub(crate) fn noted(&self, content: &[Content]) {
         let texts: Vec<&str> = content
             .iter()
@@ -281,6 +283,8 @@ impl Toolbox {
                 Content::Text(ref text) => Some(text.as_str()),
                 Content::Media { .. } => None,
             })
+            // Only here: the text of a file in a note may start the same way.
+            .skip_while(|text| text.starts_with(TOLD))
             .collect();
         self.files().shown.noted(self.workspace.directory(), &texts);
     }
@@ -379,29 +383,64 @@ impl Toolbox {
             () = cancelled(cancel) => return Ok(refused(CANCELLED.to_owned())),
             source = self.changed(command, &externals) => source,
         };
-        let (path, log) = create_output(&self.directory)?;
-        let watched: File = log
-            .try_clone()
-            .map_err(|source| ToolError::Run(source.into()))?;
-        let mut why: Option<String> = None;
-        let stop = async { why = Some(must_stop(cancel, timeout, &watched).await) };
-        let ended = nu.run(&source, log, stop).await.map_err(ToolError::Run)?;
-        let mut text = limited(&path).map_err(|source| ToolError::Output { path, source })?;
+        let (mut text, failed) = self.execute(nu, &source, Some(timeout), cancel).await?;
         if self.new_shell.swap(false, Ordering::Relaxed) {
             let cwd = self.workspace.directory().display();
             text = format!(
                 "new shell in {cwd}: earlier variables, definitions and cd are gone\n{text}"
             );
         }
+        let mut output = reply(text, failed);
+        output.content.extend(self.notes());
+        Ok(output)
+    }
+
+    /// Runs `source` in the shell. Its output is saved in the directory of the session, and returned
+    /// cut, followed by why it was stopped, with whether it failed.
+    async fn execute(
+        &self,
+        nu: &mut Nu,
+        source: &str,
+        timeout: Option<Duration>,
+        cancel: &Cancel,
+    ) -> Result<(String, bool), ToolError> {
+        let (path, log) = create_output(&self.directory)?;
+        let watched: File = log
+            .try_clone()
+            .map_err(|source| ToolError::Run(source.into()))?;
+        let mut why: Option<String> = None;
+        let stop = async { why = Some(must_stop(cancel, timeout, &watched).await) };
+        let ended = nu.run(source, log, stop).await.map_err(ToolError::Run)?;
+        let mut text = limited(&path).map_err(|source| ToolError::Output { path, source })?;
         if let Some(why) = why {
             if !text.ends_with('\n') {
                 text.push('\n');
             }
             text.push_str(&why);
         }
-        let mut output = reply(text, ended != Ended::Done);
-        output.content.extend(self.notes());
-        Ok(output)
+        Ok((text, ended != Ended::Done))
+    }
+
+    /// Runs a command of the user in the shell of the model, once the call that runs is done. It has
+    /// no time limit, goes through no extension, and no file is looked at after it. `None` when it is
+    /// cancelled before it runs.
+    ///
+    /// Once it runs, stop it with `cancel`: dropping the future would leave its processes running.
+    pub async fn user_command(&self, command: &str, cancel: &Cancel) -> Option<UserCommand> {
+        let mut shell = tokio::select! {
+            biased;
+            () = cancelled(cancel) => return None,
+            shell = self.shell.lock() => shell,
+        };
+        let (output, failed) = self
+            .execute(&mut shell, command, None, cancel)
+            .await
+            .unwrap_or_else(|error| (explain(&error), true));
+        Some(UserCommand {
+            command: command.to_owned(),
+            output,
+            failed,
+        })
     }
 
     /// `source` with what the extensions make of its external commands, at `externals`.
@@ -526,11 +565,20 @@ pub(crate) async fn cancelled(cancel: &Cancel) {
 }
 
 /// Completes when a command must stop, with the line that says why.
-async fn must_stop(cancel: &Cancel, timeout: Duration, log: &File) -> String {
+async fn must_stop(cancel: &Cancel, timeout: Option<Duration>, log: &File) -> String {
+    let timed_out = async {
+        match timeout {
+            Some(timeout) => {
+                time::sleep(timeout).await;
+                format!("timed out after {} s", timeout.as_secs())
+            }
+            None => future::pending().await,
+        }
+    };
     tokio::select! {
         biased;
         () = cancelled(cancel) => CANCELLED.to_owned(),
-        () = time::sleep(timeout) => format!("timed out after {} s", timeout.as_secs()),
+        why = timed_out => why,
         () = overflows(log) => "stopped: more than 1 GiB of output".to_owned(),
     }
 }

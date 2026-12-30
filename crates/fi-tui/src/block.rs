@@ -12,7 +12,7 @@ use crate::{
     markdown,
     text::{self, Frame, Row},
     theme,
-    tools::{self, Invocation},
+    tools::{self, Invocation, UserRun},
 };
 
 /// What a block holds.
@@ -23,18 +23,60 @@ pub(crate) enum Body {
     Thinking(String),
     Answer(String),
     Call(Box<Invocation>),
+    Command(Box<UserRun>),
+    /// The line of a turn, above what it hides.
+    Fold {
+        line: String,
+        /// What a click made of it, `None` to do as [`Look::detail`] says.
+        opened: Option<bool>,
+    },
     /// Something fi or the UI says.
     Notice(String),
     Error(String),
+}
+
+/// How much of the turns is shown.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Detail {
+    /// A finished turn is one line.
+    #[default]
+    Folded,
+    /// All turns, with a preview of the output of the tools.
+    Previews,
+    Everything,
+}
+
+impl Detail {
+    /// The one after it.
+    pub(crate) fn next(self) -> Self {
+        match self {
+            Self::Folded => Self::Previews,
+            Self::Previews => Self::Everything,
+            Self::Everything => Self::Folded,
+        }
+    }
 }
 
 /// How blocks are drawn.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Look {
     pub(crate) width: usize,
-    /// All output of the tools, not a preview.
-    pub(crate) expanded: bool,
+    pub(crate) detail: Detail,
+    /// Something is searched for, also in what is not shown.
+    pub(crate) searching: bool,
     pub(crate) thinking_hidden: bool,
+}
+
+impl Look {
+    /// Whether all output of the tools is shown, not a preview.
+    fn expanded(self) -> bool {
+        self.searching || self.detail == Detail::Everything
+    }
+
+    /// Whether a turn is open that a click left `opened`.
+    pub(crate) fn opens(self, opened: Option<bool>) -> bool {
+        self.searching || opened.unwrap_or(self.detail != Detail::Folded)
+    }
 }
 
 /// A block of the conversation.
@@ -43,6 +85,10 @@ pub(crate) struct Block {
     pub(crate) body: Body,
     /// It is of the response that is arriving, which may be lost to a retry.
     pub(crate) open: bool,
+    /// Its turn hides it when folded.
+    pub(crate) work: bool,
+    /// Its turn is folded: it takes no place.
+    pub(crate) hidden: bool,
     /// The rows for the last [`Look`], the empty row above them included.
     rows: Option<Vec<Row>>,
 }
@@ -52,6 +98,8 @@ impl Block {
         Self {
             body,
             open: false,
+            work: false,
+            hidden: false,
             rows: None,
         }
     }
@@ -61,8 +109,11 @@ impl Block {
         self.rows = None;
     }
 
-    /// The rows, as `look` last asked for them. Empty until [`Block::draw`].
+    /// The rows, as `look` last asked for them. Empty until [`Block::draw`], and when hidden.
     pub(crate) fn rows(&self) -> &[Row] {
+        if self.hidden {
+            return &[];
+        }
         self.rows.as_deref().unwrap_or_default()
     }
 
@@ -106,7 +157,15 @@ fn render(body: &Body, look: Look, now: Instant) -> Vec<Row> {
             markdown::render(answer, style, plain, &mut rows);
         }
         Body::Call(ref call) => {
-            tools::render(call, look.width, look.expanded, now, &mut rows);
+            tools::render(call, look.width, look.expanded(), now, &mut rows);
+        }
+        Body::Command(ref run) => {
+            tools::render_run(run, look.width, look.expanded(), now, &mut rows);
+        }
+        Body::Fold { ref line, .. } => {
+            for line in text::lines(line, Style::new().fg(theme::MUTED)) {
+                plain.wrap(&line, &mut rows);
+            }
         }
         Body::Notice(ref notice) => {
             for line in text::lines(notice, Style::new().fg(theme::DIM)) {

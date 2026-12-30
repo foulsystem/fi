@@ -22,6 +22,47 @@ use crate::{
 #[cfg(test)]
 mod tests;
 
+/// How the text of a command of the user starts in the message that it is part of.
+pub(crate) const TOLD: &str = "The user ran `";
+
+/// A command the user ran in the shell of the model, which the model is told with the next message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserCommand {
+    /// As the user wrote it.
+    pub command: String,
+    /// What it printed, saved and cut as that of `nu`, and why it was stopped.
+    pub output: String,
+    /// Whether it failed, or was stopped.
+    pub failed: bool,
+}
+
+impl UserCommand {
+    /// The text the model reads.
+    fn told(&self) -> String {
+        let failed = if self.failed { ", which failed" } else { "" };
+        format!("{TOLD}{}`{failed}:\n{}", self.command, self.output)
+    }
+}
+
+/// A message of the user: what they wrote, and the commands they ran before it. It is stored as one
+/// entry: the text, one text per command, then the notes of the changed files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Message {
+    /// What the user wrote.
+    pub text: String,
+    /// The commands they ran before it, in order.
+    pub commands: Vec<UserCommand>,
+}
+
+impl From<String> for Message {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            commands: Vec::new(),
+        }
+    }
+}
+
 /// What [`prompt`](crate::prompt) shares with the side of the user.
 #[derive(Debug, Clone, Copy)]
 pub struct User<'a> {
@@ -49,13 +90,13 @@ pub struct Queue(Mutex<Lists>);
 
 #[derive(Debug, Default)]
 struct Lists {
-    // An `Arc` tells one message from another of the same text.
-    now: VecDeque<Arc<str>>,
-    end: VecDeque<Arc<str>>,
+    // An `Arc` tells one message from another that says the same.
+    now: VecDeque<Arc<Message>>,
+    end: VecDeque<Arc<Message>>,
 }
 
 impl Lists {
-    fn list(&mut self, when: When) -> &mut VecDeque<Arc<str>> {
+    fn list(&mut self, when: When) -> &mut VecDeque<Arc<Message>> {
         match when {
             When::Now => &mut self.now,
             When::End => &mut self.end,
@@ -65,32 +106,32 @@ impl Lists {
 
 impl Queue {
     /// Adds a message.
-    pub fn push(&self, when: When, text: String) {
-        self.lists().list(when).push_back(text.into());
+    pub fn push(&self, when: When, message: Message) {
+        self.lists().list(when).push_back(Arc::new(message));
     }
 
-    /// The messages that wait, without taking them, each with its [`When`]: those for now first,
-    /// each list in order.
+    /// The texts of the messages that wait, without taking them, each with its [`When`]: those for
+    /// now first, each list in order.
     pub fn waiting(&self) -> Vec<(When, String)> {
         let lists = self.lists();
         let now = lists.now.iter().map(|message| (When::Now, message));
         let end = lists.end.iter().map(|message| (When::End, message));
         now.chain(end)
-            .map(|(when, message)| (when, String::from(&**message)))
+            .map(|(when, message)| (when, message.text.clone()))
             .collect()
     }
 
     /// Takes back every message that is not stored: those for now first, each list in order.
-    pub fn take(&self) -> Vec<String> {
+    pub fn take(&self) -> Vec<Message> {
         let Lists { now, end } = std::mem::take(&mut *self.lists());
         now.into_iter()
             .chain(end)
-            .map(|message| String::from(&*message))
+            .map(Arc::unwrap_or_clone)
             .collect()
     }
 
     /// The message that is sent next among those for `when`.
-    pub(crate) fn first(&self, when: When) -> Option<Arc<str>> {
+    pub(crate) fn first(&self, when: When) -> Option<Arc<Message>> {
         self.lists().list(when).front().map(Arc::clone)
     }
 
@@ -100,7 +141,7 @@ impl Queue {
     fn remove_stored<E>(
         &self,
         when: When,
-        message: &Arc<str>,
+        message: &Arc<Message>,
         store: impl FnOnce(bool) -> Result<(), E>,
     ) -> Result<Option<bool>, E> {
         let mut lists = self.lists();
@@ -144,10 +185,13 @@ pub(crate) async fn send(
     while !*user.cancel.borrow()
         && let Some(message) = user.queue.first(when)
     {
-        let text = input(tools.extensions, &message, user.cancel).await;
+        let changed = Message {
+            text: input(tools.extensions, &message.text, user.cancel).await,
+            commands: message.commands.clone(),
+        };
         tools.tools.look().await;
         let stored = user.queue.remove_stored(when, &message, |last| {
-            store(session, tools.tools, user.events, text, last)
+            store(session, tools.tools, user.events, changed, last)
         })?;
         if let Some(last) = stored {
             sent = true;
@@ -169,16 +213,18 @@ pub(crate) async fn input(extensions: &Extensions, text: &str, cancel: &Cancel) 
     }
 }
 
-/// Stores `text` as a message of the user, with the notes of the files that changed since the model
-/// saw them if `notes`, and says so.
+/// Stores `message`, with the notes of the files that changed since the model saw them if `notes`,
+/// and says so.
 pub(crate) fn store(
     session: &mut Session,
     toolbox: &Toolbox,
     events: &Events,
-    text: String,
+    message: Message,
     notes: bool,
 ) -> Result<(), StoreError> {
+    let Message { text, commands } = message;
     let mut content = vec![Content::Text(text.clone())];
+    content.extend(commands.iter().map(|command| Content::Text(command.told())));
     if notes {
         content.extend(toolbox.notes());
     }

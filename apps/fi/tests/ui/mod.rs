@@ -257,8 +257,93 @@ fn a_session_with_nothing_to_go_on_with_is_shown() {
     sandbox.session();
     let mut terminal = Terminal::start(sandbox.fi(&["-c"]));
     terminal.shows("go");
+    // Of the request that the session was made with.
+    terminal.shows("cache ");
     terminal.type_in("\u{4}");
     assert_eq!(terminal.end().0, Some(0_i32));
+    sandbox.remove();
+}
+
+/// What the shell of this test waits for, so that the test says when its command ends.
+const WAITS: &str = "^sh -c 'while [ ! -e release ]; do sleep 0.05; done'";
+
+#[test]
+fn commands_of_the_user_go_with_the_next_message() {
+    let sandbox = Sandbox::new("ui-shell");
+    fs::write(sandbox.work.join("zebra.txt"), "").unwrap();
+    let mut terminal = Terminal::start(sandbox.fi(&[]));
+    terminal.type_in("!!$env.FI_UI = 'kept'; print platypus\r");
+    terminal.type_in("!print $'told ($env.FI_UI)'\r");
+    // A message typed while a command runs waits for it.
+    terminal.type_in(&format!("!{WAITS}; print released\r"));
+    terminal.type_in("go\r");
+    terminal.shows("Steering: go");
+    terminal.type_in("@zeb");
+    terminal.shows("zebra.txt");
+    terminal.type_in("\u{3}");
+    fs::write(sandbox.work.join("release"), "").unwrap();
+    let request = sandbox.api.request();
+    for said in ["told kept", "released"] {
+        assert!(request.contains(said), "{request}");
+    }
+    assert!(!request.contains("platypus"), "{request}");
+    sandbox.api.reply(done());
+    terminal.shows("cache ");
+    settle(&terminal);
+    let entries = sandbox.ended(&["entries", "1"]).1;
+    assert!(entries.contains("told kept"), "{entries}");
+    assert!(!entries.contains("platypus"), "{entries}");
+
+    // An answer that ends while a command runs leaves the message that waits for it.
+    fs::remove_file(sandbox.work.join("release")).unwrap();
+    terminal.type_in("first\r");
+    sandbox.api.request();
+    terminal.type_in(&format!("!{WAITS}\r"));
+    terminal.type_in("second\r");
+    terminal.shows("Steering: second");
+    sandbox.api.reply(done());
+    // The screen is not quiet while the command runs.
+    wait_for(|| !terminal.screen().contains("Working"));
+    fs::write(sandbox.work.join("release"), "").unwrap();
+    let request = sandbox.api.request();
+    assert!(request.contains("second"), "{request}");
+    sandbox.api.reply(done());
+    settle(&terminal);
+
+    // Escape stops the command, which the model is told.
+    terminal.type_in("!touch asleep; ^sleep 30\r");
+    wait_for(|| sandbox.work.join("asleep").exists());
+    terminal.type_in("\u{1b}");
+    thread::sleep(Duration::from_millis(100));
+    terminal.type_in("after\r");
+    let request = sandbox.api.request();
+    assert!(
+        request.contains("The user ran `touch asleep; ^sleep 30`, which failed:"),
+        "{request}"
+    );
+    sandbox.api.reply(done());
+    settle(&terminal);
+
+    // A new session drops the commands, and gives back the message that waits.
+    terminal.type_in("!touch dropped; ^sleep 30\r");
+    wait_for(|| sandbox.work.join("dropped").exists());
+    terminal.type_in("quince\r");
+    terminal.shows("Steering: quince");
+    terminal.type_in("\u{3}/new\r");
+    terminal.shows("session 2");
+    terminal.shows("quince");
+    terminal.type_in("\r");
+    let request = sandbox.api.request();
+    assert!(!request.contains("The user ran"), "{request}");
+    sandbox.api.reply(done());
+    settle(&terminal);
+
+    // Quitting stops the command.
+    terminal.type_in("!touch quit; ^sleep 30; touch ended\r");
+    wait_for(|| sandbox.work.join("quit").exists());
+    terminal.type_in("\u{4}");
+    assert_eq!(terminal.end().0, Some(0_i32));
+    assert!(!sandbox.work.join("ended").exists());
     sandbox.remove();
 }
 

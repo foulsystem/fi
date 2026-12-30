@@ -783,7 +783,8 @@ async fn run_loop(
             cancel: &cancelled,
             queue: &Queue::default(),
         };
-        let outcome = fi_runtime::prompt(provider, tools, session, prompt, limits, user).await;
+        let message = prompt.map(Into::into);
+        let outcome = fi_runtime::prompt(provider, tools, session, message, limits, user).await;
         // Ends the display.
         drop(events);
         outcome

@@ -23,7 +23,7 @@ use fi_store::{Places, Session, Store};
 use serde_json::value::RawValue;
 use tokio::sync::{mpsc, watch};
 
-use super::{Queue, User, When};
+use super::{Message, Queue, User, When};
 use crate::{Extended, Limits, Toolbox, Workspace, prompt};
 
 /// Nine turns, and nothing compacted.
@@ -49,6 +49,10 @@ struct Step {
     changes: Option<(&'static str, &'static str)>,
     /// None makes the request fail.
     turn: Option<Turn>,
+}
+
+fn texts(messages: Vec<Message>) -> Vec<String> {
+    messages.into_iter().map(|message| message.text).collect()
 }
 
 /// A turn that ends with `stop`. `Stop::Tools` comes with a `read` of `path`.
@@ -116,7 +120,7 @@ impl Provider for Script {
         self.requests.lock().unwrap().push(request.entries.to_vec());
         let step = self.steps.lock().unwrap().pop_front().unwrap();
         for (when, text) in step.sends {
-            self.queue.push(when, text.to_owned());
+            self.queue.push(when, text.to_owned().into());
         }
         if step.cancels {
             self.cancel.send(true).unwrap();
@@ -184,7 +188,7 @@ async fn run(
         &provider,
         &tools,
         &mut session,
-        Some("go".to_owned()),
+        Some("go".to_owned().into()),
         limits,
         user,
     )
@@ -221,7 +225,7 @@ fn during_a_call(queue: &Arc<Queue>, messages: &'static [(When, &'static str)]) 
         tool_call: hook(move |call| {
             if !sent.swap(true, Ordering::Relaxed) {
                 for &(when, text) in messages {
-                    queue.push(when, text.to_owned());
+                    queue.push(when, text.to_owned().into());
                 }
             }
             future::ready(Ok(call))
@@ -388,7 +392,7 @@ async fn after_a_stop_the_messages_can_be_taken_back() {
         assert_eq!(ran.outcome, outcome, "{name}");
         assert_eq!(ran.sent, ["go"], "{name}");
         assert_eq!(sizes(&ran.entries), [1], "{name}");
-        assert_eq!(queue.take(), waiting, "{name}");
+        assert_eq!(texts(queue.take()), waiting, "{name}");
         assert!(queue.take().is_empty(), "{name}");
     }
 }
@@ -424,7 +428,7 @@ async fn a_cancel_while_a_message_is_changed_stores_it_as_written_and_leaves_the
     assert_eq!(ran.outcome, Some(Outcome::Cancelled));
     assert_eq!(ran.sent, ["GO", "FIRST", "second"]);
     assert_eq!(shape(&ran.entries), ["GO", "assistant", "FIRST", "second"]);
-    assert_eq!(queue.take(), ["third"]);
+    assert_eq!(texts(queue.take()), ["third"]);
 }
 
 #[tokio::test]
@@ -437,7 +441,7 @@ async fn a_message_taken_back_while_it_is_changed_is_not_stored() {
             let taken = Arc::clone(&taken);
             move |text: String| {
                 if text == "more" {
-                    taken.lock().unwrap().extend(queue.take());
+                    taken.lock().unwrap().extend(texts(queue.take()));
                 }
                 future::ready(text)
             }
@@ -459,28 +463,28 @@ async fn a_message_taken_back_while_it_is_changed_is_not_stored() {
 #[test]
 fn waiting_messages_are_listed_and_not_taken() {
     let queue = Queue::default();
-    queue.push(When::End, "last".to_owned());
-    queue.push(When::Now, "first".to_owned());
+    queue.push(When::End, "last".to_owned().into());
+    queue.push(When::Now, "first".to_owned().into());
 
     let waiting = [
         (When::Now, "first".to_owned()),
         (When::End, "last".to_owned()),
     ];
     assert_eq!(queue.waiting(), waiting);
-    assert_eq!(queue.take(), ["first", "last"]);
+    assert_eq!(texts(queue.take()), ["first", "last"]);
     assert_eq!(queue.waiting(), []);
 }
 
 #[test]
 fn a_message_that_cannot_be_stored_keeps_its_place() {
     let queue = Queue::default();
-    queue.push(When::Now, "first".to_owned());
-    queue.push(When::Now, "second".to_owned());
+    queue.push(When::Now, "first".to_owned().into());
+    queue.push(When::Now, "second".to_owned().into());
     let first = queue.first(When::Now).unwrap();
     let stored = queue.remove_stored(When::Now, &first, |_| Err(Failed));
 
     assert!(stored.is_err());
-    assert_eq!(queue.take(), ["first", "second"]);
+    assert_eq!(texts(queue.take()), ["first", "second"]);
 }
 
 #[tokio::test]

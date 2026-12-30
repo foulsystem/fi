@@ -155,7 +155,7 @@ async fn answer_two_prompts(log: &Log, scratch: &Path, cwd: &Path) -> Vec<i64> {
                 extensions: &extensions,
             },
             &mut session,
-            Some(MARKER.to_owned()),
+            Some(MARKER.to_owned().into()),
             limits,
             User {
                 events: &events,

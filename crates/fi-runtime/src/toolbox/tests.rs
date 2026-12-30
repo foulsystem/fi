@@ -32,6 +32,7 @@ use crate::{Extended, Limits, NewSession, Queue, User, Workspace};
 
 mod commits;
 mod shown;
+mod user;
 
 /// Where the tools of these tests look for programs.
 const PATH: &str = "/usr/bin:/bin";
@@ -205,7 +206,7 @@ async fn a_prompt_runs_nu_and_keeps_its_variables() {
             extensions: &extensions,
         },
         &mut session,
-        Some("hi".to_owned()),
+        Some("hi".to_owned().into()),
         limits,
         User {
             events: &events,

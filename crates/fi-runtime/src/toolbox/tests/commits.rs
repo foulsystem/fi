@@ -95,7 +95,7 @@ async fn answer(scratch: &Path, workspace: &Workspace) -> Session {
         tools: &tools,
         extensions: &extensions,
     };
-    let text = Some("go".to_owned());
+    let text = Some("go".to_owned().into());
     let outcome = crate::prompt(&provider, &extended, &mut session, text, limits, user).await;
     assert_eq!(outcome.unwrap(), Outcome::Done);
     session
