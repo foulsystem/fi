@@ -9,7 +9,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
-use fi_core::{Cancel, Content, Entry, Event, Events, Journal as _};
+use fi_core::{Cancel, Content, Entry, Event, Events, Journal as _, Provider};
 use fi_extension::Extensions;
 use fi_store::{Session, StoreError};
 
@@ -167,13 +167,13 @@ impl Queue {
     }
 }
 
-/// Stores the messages that are sent together to `model` for `when`, each as an entry of its own,
+/// Stores the messages that are sent together to `provider` for `when`, each as an entry of its own,
 /// after a compaction if the context passed a limit. Says whether one was stored. A cancel stops it, and
 /// the rest waits on.
 pub(crate) async fn send(
     session: &mut Session,
     tools: &Extended<'_, Toolbox>,
-    model: &str,
+    provider: &impl Provider,
     limits: Limits,
     user: User<'_>,
     when: When,
@@ -181,7 +181,7 @@ pub(crate) async fn send(
     if *user.cancel.borrow() || user.queue.first(when).is_none() {
         return Ok(false);
     }
-    compact::when_passed(session, tools.tools, model, limits, user.events)?;
+    compact::when_passed(session, tools.tools, provider, limits, user.events)?;
     let mut sent = false;
     while !*user.cancel.borrow()
         && let Some(message) = user.queue.first(when)

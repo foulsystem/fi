@@ -285,11 +285,11 @@ async fn serve(
                 let Some(update) = update else {
                     break;
                 };
-                app.update(update, Instant::now());
+                app.update(update, Instant::now(), SystemTime::now());
                 // Only what is there now, so that a stream of pieces does not stop the drawing.
                 for _ in 0..updates.len() {
                     if let Ok(update) = updates.try_recv() {
-                        app.update(update, Instant::now());
+                        app.update(update, Instant::now(), SystemTime::now());
                     }
                 }
                 Vec::new()
@@ -315,6 +315,7 @@ async fn serve(
                         app.update(
                             Update::Error(format!("cannot copy: {error}")),
                             Instant::now(),
+                            SystemTime::now(),
                         );
                     }
                 }

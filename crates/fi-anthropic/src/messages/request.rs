@@ -3,7 +3,8 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! What fi sends. Everything but `messages` and `diagnostics` is the same all session, so that
-//! each request finds the previous one in the prompt cache. What a subscription changes is in
+//! each request finds the previous one in the prompt cache. The models of
+//! [`one_effort`](models::one_effort) are the exception. What a subscription changes is in
 //! `claude_code`.
 
 use anthropic::{
@@ -27,7 +28,7 @@ use std::mem;
 
 use fi_core::{Compaction, Content, Effort, Entry, Part, Request, ToolResult, ToolSpec};
 
-use crate::{AnthropicError, CacheLifetime, Credential, claude_code};
+use crate::{AnthropicError, CacheLifetime, Credential, claude_code, models};
 
 /// The longest response asked for.
 pub(crate) const MAX_TOKENS: i64 = 128_000;
@@ -40,7 +41,12 @@ pub(crate) fn params(
     request: Request<'_>,
 ) -> Result<MessageCreateParams, AnthropicError> {
     let mut messages: Vec<BetaMessageParam> = Vec::new();
-    let mut effort: Option<Effort> = None;
+    let one_effort: bool = models::one_effort(model);
+    let mut top: Option<Effort> = if one_effort {
+        effort(model, request.entries)
+    } else {
+        None
+    };
     let mut previous: Nullable<String> = Nullable::Null;
     // The results of the calls of a refused response, which are left out with it.
     let mut refused = false;
@@ -82,12 +88,13 @@ pub(crate) fn params(
                     results.iter().map(result).collect::<Result<_, _>>()?;
                 messages.push(BetaMessageParam::user(blocks));
             }
+            Entry::Effort(_) if one_effort => {}
             // The first one is the top-level value, a later one a message at its place.
             Entry::Effort(level) => {
-                if effort.is_some() {
+                if top.is_some() {
                     messages.push(change(level));
                 } else {
-                    effort = Some(level);
+                    top = Some(level);
                 }
             }
             Entry::Compaction(Compaction::View(ref view)) => {
@@ -111,7 +118,9 @@ pub(crate) fn params(
         Credential::Key => Vec::new(),
         Credential::Login => claude_code::betas(),
     };
-    betas.push(AnthropicBeta::MidConversationOutputConfig2026_07_01);
+    if !one_effort {
+        betas.push(AnthropicBeta::MidConversationOutputConfig2026_07_01);
+    }
     let mut params = MessageCreateParams::new(model, messages, MAX_TOKENS)
         .system(system(credential, request, cache.clone()))
         .tools(tools)
@@ -123,10 +132,21 @@ pub(crate) fn params(
         // Moves forward with the conversation.
         .cache_control(cache)
         .diagnostics(BetaDiagnosticsParam::new().previous_message_id(previous));
-    if let Some(level) = effort {
+    if let Some(level) = top {
         params = params.output_config(BetaOutputConfig::new().effort(effort_level(level)));
     }
     Ok(params)
+}
+
+/// The effort of the next response of `model`: the last one of `entries`, as it is sent.
+pub(crate) fn effort(model: &str, entries: &[Entry]) -> Option<Effort> {
+    entries.iter().rev().find_map(|entry| {
+        if let Entry::Effort(level) = *entry {
+            Some(models::taken(model, level))
+        } else {
+            None
+        }
+    })
 }
 
 /// What keeps the prompt of a request in the cache.

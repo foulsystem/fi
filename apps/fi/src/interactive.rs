@@ -10,7 +10,6 @@ mod shell;
 mod side;
 
 use std::{
-    collections::HashMap,
     fs,
     io::{self, Write as _},
     path::{Path, PathBuf},
@@ -23,7 +22,7 @@ use fi_anthropic::{Anthropic, AnthropicError};
 use fi_core::{Catalog as _, Cost, Effort, Event, Journal as _, Model, Outcome, Provider as _};
 use fi_extension::Extensions;
 use fi_runtime::{
-    Extended, Found, Limits, Loaded, Message, Queue, TableError, Toolbox, Trust, User, When,
+    Extended, Found, Limits, Loaded, Message, Queue, Sent, TableError, Toolbox, Trust, User, When,
 };
 use fi_store::{Session, Store, StoreError};
 use fi_tui::{
@@ -91,12 +90,10 @@ struct Link {
     limits: Limits,
     /// The size of the context as of the last response, which another model has to read anew.
     context: Option<u64>,
-    /// When what the next request is sent after was last stored.
-    stored: SystemTime,
-    /// The model of the last prompt, which may still be answered.
-    asked: String,
-    /// When each model was last sent the context, from which its cache lasts.
-    sent: HashMap<String, SystemTime>,
+    /// The next request of the last prompt, `at` the time when what it is sent after was stored.
+    next: Sent,
+    /// The requests with the context, whose caches may still hold it.
+    sent: Vec<Sent>,
     /// The provider, as asked for its models and side questions: a copy, since the loop has the
     /// other one.
     beside: Anthropic,
@@ -133,13 +130,30 @@ impl Link {
         })
     }
 
+    /// When `model` was last sent what its cache still needs for the next prompt.
+    fn last_sent(&self, model: &str) -> Option<SystemTime> {
+        let mut provider = self.beside.clone();
+        provider.set_model(model);
+        fi_runtime::last_sent(&self.sent, &provider, Some(self.footer.effort))
+    }
+
+    /// Says that a prompt is being answered by `model`, at the effort chosen last.
+    fn start(&mut self, model: &str) {
+        self.next = Sent {
+            model: model.to_owned(),
+            effort: Some(self.footer.effort),
+            at: SystemTime::now(),
+        };
+        self.say(Update::Working(true));
+    }
+
     /// Shows the footer, with the branch, the limits, the cache and the cost as they are now.
     fn footer(&mut self) {
         self.footer.branch = branch(&self.cwd);
         let limits = self.limits(&self.footer.model);
         self.footer.limit = limits.limit;
         self.footer.idle_limit = limits.idle_limit;
-        let sent = self.sent.get(&self.footer.model);
+        let sent = self.last_sent(&self.footer.model);
         self.footer.cache = sent.and_then(|sent| sent.checked_add(limits.cache_lifetime));
         match self.store.cost(self.session) {
             Ok(cost) => self.footer.cost = cost,
@@ -187,7 +201,7 @@ impl Link {
         };
         let limits = self.limits(model);
         let lifetime = limits.cache_lifetime;
-        let sent = self.sent.get(model).copied();
+        let sent = self.last_sent(model);
         let compacted = if limits.passed(context, sent, SystemTime::now()) {
             let snapshot = self.store.snapshot(self.session)?;
             let history = &snapshot.history;
@@ -198,9 +212,12 @@ impl Link {
         let (first, tokens) = if let Some(tokens) = compacted {
             ("fi compacts the context first, then ", tokens)
         } else {
-            let cached = self
-                .store
-                .cached(self.session, Anthropic::NAME, model, lifetime)?;
+            let cached = if sent.is_some() {
+                self.store
+                    .cached(self.session, Anthropic::NAME, model, lifetime)?
+            } else {
+                0
+            };
             let tokens = context.saturating_sub(cached);
             if cached > 0 && tokens < 1000 {
                 return Ok(format!("{said}: its cache still holds"));
@@ -437,17 +454,17 @@ impl Link {
     fn event(&mut self, event: Event, queue: &Queue, shell: &Shell) {
         match event {
             // What a request is sent after.
-            Event::Sent(_) | Event::Ran(_) => self.stored = SystemTime::now(),
+            Event::Sent(_) | Event::Ran(_) => self.next.at = SystemTime::now(),
             Event::Compacted { .. } => {
                 self.context = None;
                 self.sent.clear();
-                self.stored = SystemTime::now();
+                self.next.at = SystemTime::now();
             }
             // The request of this response was sent after what was stored before it.
             Event::Usage(usage) => {
                 self.context = Some(usage.context());
-                self.sent.insert(self.asked.clone(), self.stored);
-                self.stored = SystemTime::now();
+                self.sent.push(self.next.clone());
+                self.next.at = SystemTime::now();
             }
             Event::Text(_)
             | Event::Call(_)
@@ -522,9 +539,12 @@ pub(crate) async fn run(start: Interactive) -> Result<ExitCode, FiError> {
             store,
             limits: start.limits,
             context: None,
-            stored: SystemTime::now(),
-            asked: start.provider.model().to_owned(),
-            sent: HashMap::new(),
+            next: Sent {
+                model: start.provider.model().to_owned(),
+                effort: Some(start.effort),
+                at: SystemTime::now(),
+            },
+            sent: Vec::new(),
             beside: start.provider.clone(),
             listing: JoinSet::new(),
             reviewing: JoinSet::new(),
@@ -681,9 +701,7 @@ impl App {
         let mut unstored = message
             .as_ref()
             .map_or_else(Vec::new, |message| message.commands.clone());
-        link.stored = SystemTime::now();
-        provider.model().clone_into(&mut link.asked);
-        link.say(Update::Working(true));
+        link.start(provider.model());
         let (cancel, cancelled) = watch::channel(false);
         let (events, mut happened) = mpsc::unbounded_channel();
         let tools: Extended<'_, Toolbox> = Extended {

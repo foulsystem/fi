@@ -348,6 +348,73 @@ async fn every_request_starts_with_the_one_before() {
 }
 
 #[tokio::test]
+async fn an_older_model_gets_the_last_effort_at_the_top_only() {
+    for (model, sent, recorded) in [
+        ("claude-opus-4-8", "xhigh", Effort::Xhigh),
+        ("claude-sonnet-4-6", "high", Effort::High),
+    ] {
+        let mock = MockHttpClient::new();
+        mock.push_message_stream(text("msg_1"));
+        let provider = Anthropic::new(mock.client(), model);
+        assert!(provider.cache_needs_same_effort(), "{model}");
+        let user = || Entry::User(vec![Content::Text("go".to_owned())]);
+        let entries = [
+            Entry::Effort(Effort::Low),
+            user(),
+            assistant("openai", vec![Part::Text("done".to_owned())], "null"),
+            Entry::Effort(Effort::Xhigh),
+            user(),
+        ];
+        let tries = Tries::default();
+        let request = Request {
+            preamble: Preamble {
+                session: SESSION,
+                system: "",
+                tools: &[],
+            },
+            entries: &entries,
+            tries: &tries,
+        };
+        let (events, _shown) = mpsc::unbounded_channel();
+        provider.turn(request, &events).await.unwrap();
+        let request = mock.last_request();
+        assert_eq!(request.header("anthropic-beta"), None, "{model}");
+        let body = request.json();
+        assert_eq!(body["output_config"], json!({"effort": sent}), "{model}");
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 3, "{model}");
+        assert!(messages.iter().all(|message| message["role"] != "system"));
+        let made = tries.into_vec();
+        assert_eq!(made[0].effort, Some(recorded), "{model}");
+    }
+}
+
+#[tokio::test]
+async fn a_model_come_back_to_gets_its_last_request_and_what_followed() {
+    let mock = MockHttpClient::new();
+    let mut journal = session();
+    for (id, model, effort) in [
+        ("msg_1", DEFAULT_MODEL, Effort::Low),
+        ("msg_2", "claude-opus-4-8", Effort::Max),
+        ("msg_3", DEFAULT_MODEL, Effort::Low),
+    ] {
+        journal.append(&Entry::Effort(effort)).unwrap();
+        mock.push_message_stream(text(id));
+        let provider = Anthropic::new(mock.client(), model);
+        converse(&provider, "Be brief.", &echo(), &mut journal, "go").await;
+    }
+    let [ref first, _, ref last] = *bodies(&mock) else {
+        panic!("three requests");
+    };
+    let before = first["messages"].as_array().unwrap();
+    assert_eq!(
+        last["messages"].as_array().unwrap()[..before.len()],
+        before[..]
+    );
+    assert_eq!(first["output_config"], last["output_config"]);
+}
+
+#[tokio::test]
 async fn a_side_question_sends_the_next_request_and_the_question_after_it() {
     let mock = MockHttpClient::new();
     let mut journal = session();
@@ -787,6 +854,22 @@ async fn live_a_change_of_effort_keeps_the_cache() {
         "{:?}",
         journal.0.last()
     );
+}
+
+#[tokio::test]
+#[ignore = "calls the real API, which costs money: `just live`"]
+async fn live_an_older_model_calls_a_tool_and_takes_a_change_of_effort() {
+    for model in ["claude-opus-4-8", "claude-sonnet-4-6"] {
+        let provider = live_provider(model);
+        let mut journal = session();
+        let ask = "Call echo once with n = 1, then say done.";
+        converse(&provider, "Be brief.", &echo(), &mut journal, ask).await;
+        let entries = journal.context().unwrap();
+        let called = |entry: &Entry| matches!(*entry, Entry::Results(_));
+        assert!(entries.iter().any(called), "{model}: {entries:?}");
+        journal.append(&Entry::Effort(Effort::Xhigh)).unwrap();
+        converse(&provider, "Be brief.", &echo(), &mut journal, "And 3+3?").await;
+    }
 }
 
 /// Refuses every call, as the tools of fi do with an input that is not JSON.

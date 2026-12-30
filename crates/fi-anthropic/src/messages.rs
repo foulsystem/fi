@@ -18,13 +18,13 @@ use anthropic::{
         MessageCreateParams,
     },
 };
-use fi_core::{Entry, Event, Events, Failure, Provider, ProviderId, Request, ToolSpec, Try, Turn};
+use fi_core::{Event, Events, Failure, Provider, ProviderId, Request, ToolSpec, Try, Turn};
 use metrics::histogram;
 use tokio::time::sleep;
 use tracing::{info, warn};
 use uuid::Uuid;
 
-use crate::{Anthropic, AnthropicError, Credential, ID, claude_code};
+use crate::{Anthropic, AnthropicError, Credential, ID, claude_code, models};
 
 impl Provider for Anthropic {
     type Error = AnthropicError;
@@ -37,6 +37,10 @@ impl Provider for Anthropic {
         &self.model
     }
 
+    fn cache_needs_same_effort(&self) -> bool {
+        models::one_effort(&self.model)
+    }
+
     async fn turn(&self, request: Request<'_>, events: &Events) -> Result<Turn, AnthropicError> {
         let session = request.preamble.session;
         // The tools whose names the request changes.
@@ -45,14 +49,7 @@ impl Provider for Anthropic {
             Credential::Login => request.preamble.tools,
         };
         let tries = request.tries;
-        // The one in force, which the request says where it changed.
-        let effort = request.entries.iter().rev().find_map(|entry| {
-            if let Entry::Effort(level) = *entry {
-                Some(level)
-            } else {
-                None
-            }
-        });
+        let effort = request::effort(&self.model, request.entries);
         let params = request::params(self.credential, &self.model, self.cache, request)?;
         let mut retried: u32 = 0;
         let message = loop {

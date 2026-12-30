@@ -6,13 +6,15 @@
 
 use std::{
     borrow::Cow,
-    collections::HashMap,
     mem,
     time::{Duration, SystemTime},
 };
 
 use fi_compaction::{Item, Kind};
-use fi_core::{CallId, Compaction, Content, Entry, Event, Events, Journal as _, Part, ToolResult};
+use fi_core::{
+    CallId, Compaction, Content, Effort, Entry, Event, Events, Journal as _, Part, Provider,
+    ToolResult,
+};
 use fi_store::{Record, Session, StoreError};
 use metrics::counter;
 use tracing::{field, info_span};
@@ -60,21 +62,51 @@ impl Limits {
     }
 }
 
-/// When the last request with the context of `history` started, for each model that got one. The
-/// provider keeps its cache from then on, and each model has its own.
+/// A request that was answered. The provider keeps what it sent in a cache of its model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sent {
+    /// The model that answered.
+    pub model: String,
+    /// The effort it was asked for, if one was.
+    pub effort: Option<Effort>,
+    /// When it started, from which the cache lasts.
+    pub at: SystemTime,
+}
+
+/// The requests with the context of `history`, oldest first.
 #[must_use]
-pub fn requested(history: &[Record]) -> HashMap<String, SystemTime> {
-    let sent = context(history).windows(2).filter_map(|pair| {
-        // The entry before a response was stored as its request started.
-        if let [ref before, ref response] = *pair
-            && let Entry::Assistant { ref origin, .. } = response.entry
-        {
-            Some((origin.model.clone(), before.created_at))
-        } else {
-            None
+pub fn requested(history: &[Record]) -> Vec<Sent> {
+    let mut sent = Vec::new();
+    let mut effort = None;
+    let mut before = None;
+    for record in context(history) {
+        match record.entry {
+            Entry::Effort(level) => effort = Some(level),
+            // The entry before a response was stored as its request started.
+            Entry::Assistant { ref origin, .. } => sent.extend(before.map(|at| Sent {
+                model: origin.model.clone(),
+                effort,
+                at,
+            })),
+            Entry::User(_) | Entry::Results(_) | Entry::Compaction(_) => {}
         }
-    });
-    sent.collect()
+        before = Some(record.created_at);
+    }
+    sent
+}
+
+/// When the last request of `sent` started whose cache the next one of `provider` can read, at
+/// `effort`.
+pub fn last_sent(
+    sent: &[Sent],
+    provider: &impl Provider,
+    effort: Option<Effort>,
+) -> Option<SystemTime> {
+    let any_effort = !provider.cache_needs_same_effort();
+    sent.iter()
+        .rev()
+        .find(|sent| sent.model == provider.model() && (any_effort || sent.effort == effort))
+        .map(|sent| sent.at)
 }
 
 /// The tokens of the context of `history` at its last response. None without one.
@@ -89,16 +121,27 @@ pub fn context_tokens(history: &[Record]) -> Option<u64> {
     })
 }
 
-/// Compacts `session` if its context has passed a limit, before it is sent to `model`.
+/// The effort in force at the end of `history`.
+fn last_effort(history: &[Record]) -> Option<Effort> {
+    history.iter().rev().find_map(|record| {
+        if let Entry::Effort(effort) = record.entry {
+            Some(effort)
+        } else {
+            None
+        }
+    })
+}
+
+/// Compacts `session` if its context has passed a limit, before it is sent to `provider`.
 pub(crate) fn when_passed(
     session: &mut Session,
     toolbox: &Toolbox,
-    model: &str,
+    provider: &impl Provider,
     limits: Limits,
     events: &Events,
 ) -> Result<(), StoreError> {
     let history = session.history(None)?;
-    let sent = requested(&history).get(model).copied();
+    let sent = last_sent(&requested(&history), provider, last_effort(&history));
     if context_tokens(&history).is_some_and(|tokens| limits.passed(tokens, sent, SystemTime::now()))
     {
         store(session, toolbox, &history, limits.limit, events)?;
@@ -172,14 +215,7 @@ fn store(
     counter!("fi_compactions_total", "method" => "vcc").increment(1);
     // Nobody may be listening.
     drop(events.send(Event::Compacted { tokens, bytes }));
-    let effort = history.iter().rev().find_map(|record| {
-        if let Entry::Effort(effort) = record.entry {
-            Some(effort)
-        } else {
-            None
-        }
-    });
-    if let Some(effort) = effort {
+    if let Some(effort) = last_effort(history) {
         session.append(&Entry::Effort(effort))?;
     }
     // The model no longer sees what it has read.
