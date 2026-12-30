@@ -75,7 +75,17 @@ fn a_link_shows_its_address_when_its_text_does_not() {
     assert_eq!(shown(source, 80), [" a (u) http://x.y b"]);
     let rows = rows(source, 80);
     assert_eq!(style(&rows, "a").fg, Some(theme::MD_LINK));
-    assert_eq!(style(&rows, " (u)").fg, Some(theme::MD_LINK_URL));
+    assert_eq!(style(&rows, " (u)").fg, Some(theme::MD_LINK));
+}
+
+#[test]
+fn a_url_that_is_no_link_is_coloured_whole() {
+    // The parser cuts it at each of these signs.
+    let url = "https://a.b/c_d?e=[f]&g=h";
+    let rows = rows(&format!("see **{url}**, then"), 80);
+    let style = style(&rows, url);
+    assert_eq!(style.fg, Some(theme::MD_LINK));
+    assert_eq!(style.add_modifier, Modifier::BOLD | Modifier::UNDERLINED);
 }
 
 #[test]

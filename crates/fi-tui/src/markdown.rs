@@ -390,7 +390,7 @@ impl Writer<'_> {
                         .map(|span| &*span.content)
                         .collect();
                     if shown != url && !url.is_empty() {
-                        let style = Style::new().fg(theme::MD_LINK_URL);
+                        let style = Style::new().fg(theme::MD_LINK);
                         let space = if shown.is_empty() { "" } else { " " };
                         self.spans
                             .push(Span::styled(format!("{space}({url})"), style));

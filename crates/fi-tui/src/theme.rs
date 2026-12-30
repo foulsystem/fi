@@ -26,7 +26,6 @@ pub(crate) const TOOL_TITLE: Color = Color::Rgb(0xde, 0xe0, 0xe1);
 pub(crate) const TOOL_OUTPUT: Color = Color::Rgb(0x9d, 0xa5, 0xa9);
 pub(crate) const MD_HEADING: Color = Color::Rgb(0xcd, 0x9a, 0x22);
 pub(crate) const MD_LINK: Color = Color::Rgb(0x69, 0xad, 0xd0);
-pub(crate) const MD_LINK_URL: Color = Color::Rgb(0x9d, 0xa5, 0xa9);
 pub(crate) const MD_CODE: Color = Color::Rgb(0xa7, 0x98, 0xd7);
 pub(crate) const MD_CODE_BLOCK: Color = Color::Rgb(0x68, 0xb7, 0x8d);
 pub(crate) const MD_CODE_BLOCK_BORDER: Color = Color::Rgb(0x9d, 0xa5, 0xa9);

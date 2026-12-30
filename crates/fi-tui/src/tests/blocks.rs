@@ -337,3 +337,20 @@ fn a_change_of_indentation_marks_nothing() {
     let marked = window.marks(|cell| cell.modifier.contains(Modifier::REVERSED));
     assert!(marked.iter().all(String::is_empty), "{marked:#?}");
 }
+
+#[test]
+fn urls_are_coloured_in_every_kind_of_block() {
+    let mut window = Window::new(60, 30);
+    window.update(Update::Notice("see https://a.b/1.".to_owned()));
+    window.event(Event::Sent("see https://a.b/2.".to_owned()));
+    window.event(Event::Text("see https://a.b/3.".to_owned()));
+    window.event(Event::Call(call("1", "nu", &json!({"command": "ls"}))));
+    window.event(ran("see https://a.b/4.", false));
+    let coloured = window.marks(|cell| cell.fg == theme::MD_LINK);
+    let coloured: Vec<&str> = coloured
+        .iter()
+        .map(|row| &**row)
+        .filter(|row| !row.is_empty())
+        .collect();
+    assert_eq!(coloured, [".....#############"; 4]);
+}
