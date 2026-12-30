@@ -886,11 +886,11 @@ Only tools are supported, not MCP prompts, resources or sampling.
 pi's sessions are only read and written at the edge, by `fi-pi`, as pi session version 3:
 
 ```text
-fi import <file or folder>  each session with its tree; the same again only adds what is new
+fi import <file or folder>  each session with its tree; again, it replaces those that grew
 fi export 42 > out.jsonl    opens with `pi --session out.jsonl`
 ```
 
-- **Import:** each pi assistant message is stored with the provider id `pi`, so the replay rule already covers it. Images become a text placeholder.
+- **Import:** each pi assistant message is stored with the provider id `pi`, so the replay rule already covers it. `native` keeps pi's thinking, without signatures. Images become a text placeholder. A reply that failed becomes a request without an entry. A session that fi has continued is never replaced.
 - **Export:** written from `parts`. Reasoning is left out, because its signature is bound to fi's prompt and tools.
 
 ## Extensions
