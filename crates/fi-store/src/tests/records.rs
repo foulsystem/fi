@@ -12,7 +12,7 @@ use fi_core::{
     Tokens, ToolRun, Try,
 };
 
-use super::{Scratch, create, text};
+use super::{Scratch, create, json, text};
 
 /// A try that says nothing but how it ended.
 fn made(ended: Result<Stop, Failure>) -> Try {
@@ -203,4 +203,56 @@ fn a_session_keeps_the_rows_of_each_credential_until_it_is_removed() {
         rows(&scratch, "request", "session"),
         [format!("[{}]", id + 1)]
     );
+}
+
+#[test]
+fn a_side_question_leaves_rows_without_an_entry_and_the_session_as_it_was() {
+    let scratch = Scratch::new("tries-aside");
+    let mut session = scratch.session();
+    session.append(&text("a")).unwrap();
+    let id = session.id();
+    let columns = "head, last_active_at, title";
+    let before = rows(&scratch, "session", columns);
+
+    let cancelled = made(Err(Failure::Cancelled));
+    let store = scratch.store().built_from(Some("abc"));
+    store
+        .side_tries(id, &[cancelled, made(Ok(Stop::Done))])
+        .unwrap();
+
+    let written = "session, entry, purpose, stop, error, fi_commit";
+    assert_eq!(
+        rows(&scratch, "request", written),
+        [
+            r#"[1,null,"btw",null,"cancelled","abc"]"#,
+            r#"[1,null,"btw","done",null,"abc"]"#,
+        ]
+    );
+    assert_eq!(rows(&scratch, "session", columns), before);
+    assert_eq!(session.history(None).unwrap().len(), 1);
+}
+
+#[test]
+fn a_session_in_use_is_read_as_it_is_stored() {
+    let scratch = Scratch::new("snapshot");
+    let mut session = scratch.session();
+    session.append(&text("a")).unwrap();
+    session.append(&text("b")).unwrap();
+    session.branch(Some(1)).unwrap();
+    session.append(&text("c")).unwrap();
+
+    let read = scratch.store().snapshot(session.id()).unwrap();
+    let entries: Vec<Entry> = read
+        .history
+        .into_iter()
+        .map(|record| record.entry)
+        .collect();
+    assert_eq!(json(&entries), json(&[text("a"), text("c")]));
+    assert_eq!(read.directory, session.directory());
+    let preamble = scratch.store().snapshot(session.id()).unwrap();
+    let preamble = preamble.preamble();
+    assert_eq!(preamble.session, session.preamble().session);
+    assert_eq!(preamble.system, "system");
+    assert!(preamble.tools.is_empty());
+    assert!(scratch.store().snapshot(7).is_err());
 }

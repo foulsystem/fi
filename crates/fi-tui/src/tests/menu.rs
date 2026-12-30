@@ -50,6 +50,9 @@ fn a_slash_lists_the_commands_with_what_they_do() {
             "/review   see what changed in the files",
             "/model    choose the model",
             "/compact  compact the conversation now",
+            "/context  see what fills the context",
+            "/table    scroll and sort a result",
+            "/btw      ask a question beside the work",
             "/quit     quit fi",
         ]
     );
@@ -64,6 +67,9 @@ fn a_slash_lists_the_commands_with_what_they_do() {
             "/review   see what change...",
             "/model    choose the model",
             "/compact  compact the con...",
+            "/context  see what fills ...",
+            "/table    scroll and sort...",
+            "/btw      ask a question ...",
             "/quit     quit fi",
         ]
     );
@@ -80,6 +86,9 @@ fn up_and_down_choose_and_enter_takes() {
             (KeyCode::Up, "/quit"),
             (KeyCode::Down, "/new"),
             (KeyCode::Up, "/quit"),
+            (KeyCode::Up, "/btw"),
+            (KeyCode::Up, "/table"),
+            (KeyCode::Up, "/context"),
             (KeyCode::Up, "/compact"),
         ] {
             window.key(key);

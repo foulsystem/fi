@@ -29,6 +29,7 @@ use tracing::info;
 use uuid::Uuid;
 
 pub use catalog::ListedModel;
+pub use derived::estimated_tokens;
 pub use import::{Emit, Ending, Imported, Source};
 pub use project::{Checkout, Commit, Places, Project, TagKind, UnknownTagKind};
 pub use search::{Hit, Search};
@@ -224,6 +225,41 @@ struct Stored {
     fi_version: Option<String>,
 }
 
+impl Stored {
+    /// Its id for the provider, and its tools.
+    fn parsed(&self) -> Result<(Uuid, Vec<ToolSpec>), StoreError> {
+        let uuid =
+            Uuid::parse_str(&self.uuid).map_err(|source| StoreError::Context(source.into()))?;
+        let tools = serde_json::from_str(&self.tools)
+            .map_err(|source| StoreError::Context(source.into()))?;
+        Ok((uuid, tools))
+    }
+}
+
+/// What is stored of a session, as read by who did not take it.
+#[derive(Debug)]
+pub struct Snapshot {
+    uuid: Uuid,
+    system: String,
+    tools: Vec<ToolSpec>,
+    /// Where the session keeps its files.
+    pub directory: PathBuf,
+    /// Each entry from the first of the session to its head, oldest first.
+    pub history: Vec<Record>,
+}
+
+impl Snapshot {
+    /// What starts every request of the session.
+    #[must_use]
+    pub fn preamble(&self) -> Preamble<'_> {
+        Preamble {
+            session: self.uuid,
+            system: &self.system,
+            tools: &self.tools,
+        }
+    }
+}
+
 /// An entry as stored: its number, that of its parent, when in milliseconds since 1970, its kind
 /// and its body.
 type Row = (i64, Option<i64>, u64, String, String);
@@ -354,10 +390,7 @@ impl Store {
         }
         let directory: PathBuf = self.directory(id);
         let stored: Stored = self.database.stored(id)?;
-        let uuid =
-            Uuid::parse_str(&stored.uuid).map_err(|source| StoreError::Context(source.into()))?;
-        let tools: Vec<ToolSpec> = serde_json::from_str(&stored.tools)
-            .map_err(|source| StoreError::Context(source.into()))?;
+        let (uuid, tools) = stored.parsed()?;
         // Another agent made it: it has no system prompt and no tools until fi gives it its own.
         let foreign: bool = stored.fi_version.is_none() && stored.origin != "fi";
         if !foreign {
@@ -376,6 +409,33 @@ impl Store {
             checkout: Checkout::default(),
             _lock: lock,
         })
+    }
+
+    /// What is stored of session `id`, without taking it: also while it is in use.
+    ///
+    /// # Errors
+    ///
+    /// When there is no such session, or it cannot be read.
+    pub fn snapshot(&self, id: i64) -> Result<Snapshot, StoreError> {
+        let stored: Stored = self.database.stored(id)?;
+        let (uuid, tools) = stored.parsed()?;
+        Ok(Snapshot {
+            uuid,
+            system: stored.system,
+            tools,
+            directory: self.directory(id),
+            history: records(self.database.history(id)?)?,
+        })
+    }
+
+    /// Stores the requests of a side question of session `id`. No entry is theirs, and the session
+    /// is not said to be used.
+    ///
+    /// # Errors
+    ///
+    /// When they cannot be stored.
+    pub fn side_tries(&self, id: i64, tries: &[Try]) -> Result<(), StoreError> {
+        self.database.side_tries(id, tries)
     }
 
     /// The number of the session of the directory `cwd` used last.

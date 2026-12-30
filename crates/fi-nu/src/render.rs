@@ -10,7 +10,7 @@ use nu_protocol::{ShellError, Value, engine::EngineState, shell_error::io::IoErr
 use nuon::{ToNuonConfig, ToStyle};
 
 /// The units of a duration, in nanoseconds, largest first.
-const UNITS: [(&str, u64); 7] = [
+pub(crate) const UNITS: [(&str, u64); 7] = [
     ("wk", 604_800_000_000_000),
     ("day", 86_400_000_000_000),
     ("hr", 3_600_000_000_000),
@@ -94,7 +94,7 @@ fn plain(value: Value) -> Value {
 }
 
 /// In the largest unit that fits, with at most one decimal.
-fn duration(nanoseconds: i64) -> String {
+pub(crate) fn duration(nanoseconds: i64) -> String {
     let sign = if nanoseconds < 0 { "-" } else { "" };
     let size = nanoseconds.unsigned_abs();
     let Some((name, unit)) = UNITS.into_iter().find(|unit| size >= unit.1) else {

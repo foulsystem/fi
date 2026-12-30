@@ -96,7 +96,7 @@ impl Totals {
 }
 
 /// `tokens` in few characters.
-fn short(tokens: u64) -> String {
+pub(crate) fn short(tokens: u64) -> String {
     let tenths = |unit: u64| {
         let tenths = tokens.saturating_add(unit / 20) / (unit / 10);
         format!("{}.{}", tenths / 10, tenths % 10)

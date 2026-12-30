@@ -47,16 +47,16 @@ impl Api {
                 let mut stream: TcpStream = stream.unwrap();
                 sent.send(body(&stream)).unwrap();
                 let Ok(reply) = given.recv() else { return };
-                write!(
+                // The program may have given the request up, so each may fail.
+                drop(write!(
                     stream,
                     "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
                      content-length: {}\r\nconnection: close\r\n\r\n{reply}",
                     reply.len(),
-                )
-                .unwrap();
-                stream.shutdown(Shutdown::Write).unwrap();
+                ));
+                drop(stream.shutdown(Shutdown::Write));
                 // Closing with bytes unread would reset the connection.
-                io::copy(&mut stream, &mut io::sink()).unwrap();
+                drop(io::copy(&mut stream, &mut io::sink()));
             }
         });
         Self {

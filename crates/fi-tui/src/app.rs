@@ -19,10 +19,12 @@ use crate::{
     block::{Body, Detail, Look},
     footer::{Footer, Totals},
     list::Picker,
-    menu::{COMMANDS, Menu, Word},
+    menu::{Action, COMMANDS, Menu, SIDE, Word},
     prompt::Prompt,
     review::Review,
     search::Search,
+    side::Side,
+    table::Tables,
     text::clean,
     tools::{self, Invocation, State, Tool, UserRun},
     transcript::{Point, Position, Transcript},
@@ -100,6 +102,10 @@ pub(crate) struct App {
     pub(crate) menu: Option<Menu>,
     /// What is open in place of the prompt.
     pub(crate) picker: Option<Picker>,
+    /// The last side question, while it is closed.
+    side: Option<Box<Side>>,
+    /// How many side questions were asked.
+    asked: u64,
     /// What is open in place of all but the footer.
     pub(crate) review: Option<Review>,
     files: Files,
@@ -250,6 +256,32 @@ impl App {
             Update::Tree { entries, head } => {
                 if let Some(Picker::Tree(ref mut tree)) = self.picker {
                     tree.fill(entries, head);
+                }
+            }
+            Update::Side { id, news } => {
+                if let Some(Picker::Side(ref mut side)) = self.picker
+                    && side.id == id
+                {
+                    side.news(news);
+                }
+            }
+            Update::SideForgotten => {
+                self.side = None;
+                self.picker
+                    .take_if(|picker| matches!(*picker, Picker::Side(_)));
+            }
+            Update::Context { rows, compaction } => {
+                if let Some(Picker::Context(ref mut list)) = self.picker {
+                    list.hold(rows, compaction, self.footer.limit);
+                }
+            }
+            Update::Tables(tables) => {
+                // Something else may have been opened while they were read.
+                if self.picker.is_none()
+                    && let Some(tables) = Tables::new(tables)
+                {
+                    self.close_menu();
+                    self.picker = Some(Picker::Tables(Box::new(tables)));
                 }
             }
         }
@@ -611,13 +643,20 @@ impl App {
         if trimmed.is_empty() {
             return Vec::new();
         }
-        if let Some(named) = COMMANDS.iter().find(|named| named.name == trimmed) {
+        if let Some(question) = side_question(trimmed) {
+            let question = question.to_owned();
+            self.prompt.submit();
+            return self.ask_side(question);
+        }
+        if let Some(named) = COMMANDS.iter().find(|named| named.name == trimmed)
+            && let Action::Ask(ref command) = named.action
+        {
             if named.waits && self.working.is_some() {
                 self.notice(BUSY);
                 return Vec::new();
             }
             self.prompt.clear();
-            return self.ask(named.command.clone());
+            return self.ask(command.clone());
         }
         self.transcript.follow();
         if let Some((command, told)) = shell(trimmed) {
@@ -634,6 +673,22 @@ impl App {
         vec![Effect::Command(command)]
     }
 
+    /// Asks `question` beside the conversation. Without one, shows the last one again.
+    fn ask_side(&mut self, question: String) -> Vec<Effect> {
+        if question.is_empty() {
+            match self.side.take() {
+                Some(side) => self.picker = Some(Picker::Side(side)),
+                None => self.notice("no side question yet: type one after /btw"),
+            }
+            return Vec::new();
+        }
+        self.asked += 1;
+        let id = self.asked;
+        self.side = None;
+        self.picker = Some(Picker::Side(Box::new(Side::new(id, question.clone()))));
+        vec![Effect::Command(Command::Side { id, question })]
+    }
+
     /// Takes a key for the review. Once closed, its comments are in the prompt, to be sent.
     fn review_key(&mut self, key: KeyEvent) {
         if let Some(review) = self.review.take_if(|review| review.key(key))
@@ -648,7 +703,9 @@ impl App {
         let Some(picked) = self.picker.as_mut().and_then(|picker| picker.key(key)) else {
             return Vec::new();
         };
-        self.picker = None;
+        if let Some(Picker::Side(side)) = self.picker.take() {
+            self.side = Some(side);
+        }
         // fi may have started to work since it was opened.
         let waits = matches!(
             picked.command,
@@ -741,6 +798,8 @@ impl App {
     fn choose(&mut self, now: Instant) -> Vec<Effect> {
         if let Some(ref menu) = self.menu
             && matches!(menu.word, Word::Command)
+            // A part of the name of the side question is completed, for its question to follow.
+            && (menu.chosen() != SIDE || self.prompt.text() == SIDE)
         {
             let name = menu.chosen().to_owned();
             self.prompt.set(&name);
@@ -885,6 +944,20 @@ impl App {
             }
             return Vec::new();
         }
+        if let Some(Picker::Side(ref mut side)) = self.picker {
+            // The rest is for the conversation, which can still be marked and copied.
+            match mouse.kind {
+                MouseEventKind::ScrollUp => {
+                    side.scroll(-WHEEL);
+                    return Vec::new();
+                }
+                MouseEventKind::ScrollDown => {
+                    side.scroll(WHEEL);
+                    return Vec::new();
+                }
+                _ => {}
+            }
+        }
         let (column, row) = (mouse.column, mouse.row);
         match mouse.kind {
             MouseEventKind::ScrollUp => self.scroll(-WHEEL, now),
@@ -939,6 +1012,12 @@ impl App {
         }
         Vec::new()
     }
+}
+
+/// The question after [`SIDE`] in `text`, which may be empty. None for any other text.
+fn side_question(text: &str) -> Option<&str> {
+    let rest = text.strip_prefix(SIDE)?;
+    (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| rest.trim())
 }
 
 /// The command of the user in `text`, and whether the model is told of it.

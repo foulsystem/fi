@@ -742,3 +742,88 @@ fn a_model_chosen_while_fi_works_answers_from_the_next_prompt_on() {
     assert_eq!(terminal.end().0, Some(0_i32));
     sandbox.remove();
 }
+
+/// Escape, until `title` is gone.
+fn close(terminal: &mut Terminal, title: &str) {
+    terminal.type_in("\u{1b}");
+    wait_for(|| !terminal.screen().contains(title));
+}
+
+#[test]
+fn a_side_question_the_context_and_a_table_open_while_fi_works() {
+    let sandbox = Sandbox::new("ui-side");
+    fs::write(sandbox.work.join("zebra.txt"), "").unwrap();
+    let mut terminal = Terminal::start(sandbox.fi(&[]));
+    terminal.type_in("/table\r");
+    terminal.shows("no result of nu is a table");
+    ask(&sandbox, &mut terminal, "go", nu("a", "ls"));
+    sandbox.api.request();
+    // It runs until the test lets it end, and ends by itself if the test fails.
+    sandbox.api.reply(nu(
+        "b",
+        "^sh -c 'i=0; while [ ! -e release ] && [ $i -lt 1200 ]; do sleep 0.05; i=$((i+1)); done'",
+    ));
+    terminal.shows("release");
+    let stored = sandbox.entries();
+
+    terminal.type_in("/table\r");
+    terminal.shows("Table 1 of 1: ls");
+    terminal.shows("zebra.txt");
+    close(&mut terminal, "Table 1 of 1");
+    terminal.type_in("/context\r");
+    terminal.shows("Context: ");
+    terminal.shows("nu: ls");
+    close(&mut terminal, "Context: ");
+
+    // Its request leaves out the call that runs.
+    let request = ask(&sandbox, &mut terminal, "/btw why", says("because quince"));
+    assert!(request.contains("A side question of the user"), "{request}");
+    assert!(request.contains("why"), "{request}");
+    assert!(!request.contains("release"), "{request}");
+    terminal.shows("because quince");
+    close(&mut terminal, "Side question");
+    // Without a question, the last one is shown again.
+    terminal.type_in("/btw\r");
+    terminal.shows("because quince");
+    close(&mut terminal, "Side question");
+    // A try that fails is made again, which is said meanwhile.
+    let error = json!({ "type": "overloaded_error", "message": "busy" });
+    let busy = json!({ "type": "error", "error": error });
+    let failed = format!("event: error\ndata: {busy}\n\n");
+    ask(&sandbox, &mut terminal, "/btw and", failed);
+    terminal.shows("trying again");
+    sandbox.api.request();
+    sandbox.api.reply(says("then medlar"));
+    terminal.shows("then medlar");
+    close(&mut terminal, "Side question");
+    assert_eq!(sandbox.entries(), stored);
+
+    fs::write(sandbox.work.join("release"), "").unwrap();
+    let request = sandbox.api.request();
+    assert!(!request.contains("side question"), "{request}");
+    assert!(!request.contains("because quince"), "{request}");
+    sandbox.api.reply(done());
+    settle(&terminal);
+    // A side question that is not answered yet is given up, and its cost is stored.
+    terminal.type_in("/btw last\r");
+    sandbox.api.request();
+    let killed = Command::new("kill")
+        .arg(terminal.child.id().to_string())
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    assert_eq!(terminal.end().0, Some(130_i32));
+    sandbox.api.reply(String::new());
+    let database = sandbox.root.join("data/fi/fi.db");
+    let read = format!(
+        "open '{}' | query db 'select purpose, error from request order by id' \
+         | where purpose == btw | get error | last",
+        database.display()
+    );
+    let replies = [nu("c", &read), done()];
+    let (code, said, requests) = sandbox.answered(&mut sandbox.fi(&["-s", "1", "go"]), &replies);
+    assert_eq!(code, Some(0_i32), "{said}");
+    let (read, failed) = result(&requests[1], "c");
+    assert!(read.ends_with("\ncancelled\n") && !failed, "{read}");
+    sandbox.remove();
+}

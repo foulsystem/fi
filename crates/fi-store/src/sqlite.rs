@@ -329,6 +329,11 @@ impl Database {
             .map_err(|source| StoreError::Context(source.into()))
     }
 
+    /// Each entry of session `id` from the first to its head, oldest first.
+    pub(crate) fn history(&self, id: i64) -> Result<Vec<Row>, StoreError> {
+        history(&self.0, id, None)
+    }
+
     /// The journal of the stored session `id`.
     pub(crate) fn journal(self, id: i64) -> Journal {
         Journal {
@@ -492,12 +497,7 @@ impl Journal {
     /// Each entry from the first to `to`, or to the head, oldest first. Nothing when `to` is not
     /// one of the session.
     pub(crate) fn history(&self, to: Option<i64>) -> Result<Vec<Row>, StoreError> {
-        let rows: Vec<Past> = sql_query(HISTORY)
-            .bind::<BigInt, _>(self.session)
-            .bind::<Nullable<BigInt>, _>(to)
-            .load(&mut *self.connection.get())
-            .map_err(|source| StoreError::Context(source.into()))?;
-        Ok(rows.into_iter().map(row).collect())
+        history(&self.connection, self.session, to)
     }
 
     pub(crate) fn entries(&self) -> Result<Vec<Row>, StoreError> {
@@ -582,6 +582,16 @@ impl Journal {
             })
             .map_err(|source: diesel::result::Error| StoreError::Append(source.into()))
     }
+}
+
+/// Each entry of `session` from the first to `to`, or to the head, oldest first.
+fn history(connection: &Connection, session: i64, to: Option<i64>) -> Result<Vec<Row>, StoreError> {
+    let rows: Vec<Past> = sql_query(HISTORY)
+        .bind::<BigInt, _>(session)
+        .bind::<Nullable<BigInt>, _>(to)
+        .load(&mut *connection.get())
+        .map_err(|source| StoreError::Context(source.into()))?;
+    Ok(rows.into_iter().map(row).collect())
 }
 
 /// The row of `past`.

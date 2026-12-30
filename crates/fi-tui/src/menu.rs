@@ -22,53 +22,82 @@ const MOST: usize = 10;
 pub(crate) struct Named {
     pub(crate) name: &'static str,
     does: &'static str,
-    pub(crate) command: Command,
+    pub(crate) action: Action,
     /// It cannot be done while fi works.
     pub(crate) waits: bool,
 }
 
+/// What a command does.
+pub(crate) enum Action {
+    /// Asks this of fi.
+    Ask(Command),
+    /// Asks a side question: the only command with an argument.
+    Side,
+}
+
+/// The command that is followed by a side question.
+pub(crate) const SIDE: &str = "/btw";
+
 /// The commands, in the order the list shows them.
-pub(crate) const COMMANDS: [Named; 7] = [
+pub(crate) const COMMANDS: [Named; 10] = [
     Named {
         name: "/new",
         does: "start a new session",
-        command: Command::New,
+        action: Action::Ask(Command::New),
         waits: true,
     },
     Named {
         name: "/resume",
         does: "carry on with another session",
-        command: Command::Sessions,
+        action: Action::Ask(Command::Sessions),
         waits: true,
     },
     Named {
         name: "/tree",
         does: "go back to a point of the session",
-        command: Command::Tree,
+        action: Action::Ask(Command::Tree),
         waits: true,
     },
     Named {
         name: "/review",
         does: "see what changed in the files",
-        command: Command::Review,
+        action: Action::Ask(Command::Review),
         waits: false,
     },
     Named {
         name: "/model",
         does: "choose the model",
-        command: Command::Models,
+        action: Action::Ask(Command::Models),
         waits: false,
     },
     Named {
         name: "/compact",
         does: "compact the conversation now",
-        command: Command::Compact,
+        action: Action::Ask(Command::Compact),
         waits: true,
+    },
+    Named {
+        name: "/context",
+        does: "see what fills the context",
+        action: Action::Ask(Command::Context),
+        waits: false,
+    },
+    Named {
+        name: "/table",
+        does: "scroll and sort a result",
+        action: Action::Ask(Command::Tables),
+        waits: false,
+    },
+    Named {
+        name: SIDE,
+        does: "ask a question beside the work",
+        action: Action::Side,
+        waits: false,
     },
     Named {
         name: "/quit",
         does: "quit fi",
-        command: Command::Quit,
+        action: Action::Ask(Command::Quit),
         waits: false,
     },
 ];

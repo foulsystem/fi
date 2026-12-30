@@ -21,6 +21,8 @@ mod print;
 mod prompt;
 mod review;
 mod search;
+mod side;
+mod table;
 mod term;
 #[cfg(test)]
 mod tests;
@@ -38,8 +40,10 @@ use fi_core::{Effort, Entry, Event};
 
 pub use crate::{
     footer::Footer,
-    list::{ModelRow, SessionRow},
+    list::{ContextRow, ModelRow, SessionRow},
     review::{ReviewFile, ReviewKind, ReviewLine, ReviewSign},
+    side::SideNews,
+    table::{TableCell, TableData},
     term::{Error, restore, run},
     tree::TreeEntry,
 };
@@ -93,6 +97,24 @@ pub enum Update {
         /// The provider is still asked for them.
         loading: bool,
     },
+    /// What happens to the side question of this number, asked by [`Command::Side`].
+    Side {
+        /// The number it was asked with.
+        id: u64,
+        /// What happens.
+        news: SideNews,
+    },
+    /// The last side question is of a session that was left.
+    SideForgotten,
+    /// What fills the context, asked for by [`Command::Context`].
+    Context {
+        /// The largest first.
+        rows: Vec<ContextRow>,
+        /// The tokens a compaction would leave. None when there is nothing to compact.
+        compaction: Option<u64>,
+    },
+    /// The results that are tables, oldest first, asked for by [`Command::Tables`].
+    Tables(Vec<TableData>),
     /// The entries of the session on all its branches, asked for by [`Command::Tree`].
     Tree {
         /// In the order they were stored.
@@ -145,6 +167,19 @@ pub enum Command {
     Branch(Option<i64>),
     /// Show what changed in the files since the last prompt, as [`Update::Review`].
     Review,
+    /// Ask a question beside the conversation, answered by [`Update::Side`].
+    Side {
+        /// What its news are given back with.
+        id: u64,
+        /// The question.
+        question: String,
+    },
+    /// Stop the side question under way.
+    StopSide,
+    /// Say what fills the context, as [`Update::Context`].
+    Context,
+    /// Show the results that are tables, as [`Update::Tables`].
+    Tables,
     /// The UI ends.
     Quit,
 }

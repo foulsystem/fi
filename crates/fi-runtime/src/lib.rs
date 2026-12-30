@@ -8,12 +8,14 @@ mod compact;
 mod extended;
 mod git;
 mod input;
+mod inspect;
 mod messages;
 mod output;
 #[cfg(test)]
 mod properties;
 #[cfg(test)]
 mod scratch;
+mod side;
 mod skills;
 mod system;
 mod toolbox;
@@ -31,9 +33,11 @@ use tracing::{Instrument as _, field, info_span};
 
 pub use compact::{Limits, compact, requested};
 pub use extended::Extended;
-pub use fi_nu::NuError;
+pub use fi_nu::{Cell, NuError, Table, TableError};
 pub use git::{Changed, Hunk, Kind, Line, Review, ReviewError, Sign, Workspace, remote_of};
+pub use inspect::{Filled, Found, Share, context, filled, tables};
 pub use messages::{Message, Queue, User, UserCommand, When};
+pub use side::side_question;
 pub use skills::SkillError;
 pub use system::{LeftOut, SystemError};
 pub use toolbox::{Toolbox, specs};

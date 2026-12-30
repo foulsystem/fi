@@ -402,6 +402,7 @@ impl Tree {
     pub(crate) fn lines(&mut self, width: usize, most: usize) -> Vec<Line<'static>> {
         self.page = most;
         let panel = Panel {
+            note: None,
             title: self.filter.title(),
             query: &self.query,
             count: self.rows.len(),
