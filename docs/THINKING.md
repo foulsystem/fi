@@ -165,6 +165,11 @@ Exit codes and stderr come through, and killing the process group leaves nothing
 
 **What to expect:** in a sample of 2,931 shell calls from your pi sessions, 20% contain a command that would go through rtk, and those calls hold 13% of the shell output. That is the most it can act on, not what it saves: `git log -3 -p` came out unchanged. Output piped into Nushell is left alone.
 
+**Not extended to `print (^cmd)`**, measured on 2026-12-31. Nothing in a script reads that output either, and the parser can find it. In the 492 `nu` calls stored so far, it reached 73 more commands:
+
+- Of the 48 replayed ones that rtk takes, 47 printed 19 kB, which rtk made 16 kB. Almost all of that came from one `git log` with commit messages, cut with 56 lines hidden. The other one is a diff of 128 kB, made 27 kB: fi's own limit shows 16 kB of either.
+- Of the diffs of 7 commits, the 4 under 20 kB lost 3% to 10%. The 3 larger ones lost 27% to 37%, and with it 27% to 46% of their added lines.
+
 **Why a process and not a library:** the `rtk` crate exposes only its command line entry point, and says it is "an application, not a library API".
 
 ## Lessons from rig
