@@ -1012,10 +1012,10 @@ What pi does not have:
 - **Shared shell.** `!cmd` runs in the Nushell of the model, so each sees what the other defines. Its output goes with the next message; that of `!!cmd` does not.
 - **Folded turns.** A finished turn becomes one line, such as `14 calls, 3 files, 2 min`, and its last answer.
 - **Cache.** The footer says how long the provider's cache still holds. Changing the model says what it costs: the whole conversation is written to another cache.
-- **Tables.** A result that is one table can be scrolled and sorted.
+- **Tables.** `/table` opens the last result of `nu` that is one table, from its saved file when it was cut, to scroll and sort it.
 - **Review.** `/review` shows all that changed since the last prompt started, as one diff, whoever changed it. Comments on its lines become one message. The state before comes from a git repository of fi's own, in the directory of the session: it reads the objects of the user's, in which it changes nothing but the times of some object files, as git does. Ignored files and those above 5 MB are left out, and there is no review outside a git repository.
-- **Side question.** `/btw …` is answered from the context of the session, without tools, and not stored in it.
-- **Context.** `/context` shows what fills it, by file and by command, and what a compaction would drop.
+- **Side question.** `/btw …` is answered from the context of the session, also while fi works, and is not stored in it. The request has the same start as the others, tools included, so that it reads the cache; a call in the answer is not run. Only its cost is stored, as a request with the purpose `btw`.
+- **Context.** `/context` shows what fills it, by file and by command, and the size a compaction would leave. The parts are estimates, scaled to what the provider counted.
 
 As in pi, `/resume` opens another session, without sending anything until the next message, `/tree` goes back to any entry of this one, and `/model` changes the model from the next prompt on. A message of the user that is gone back to returns to the prompt, to be changed. Only models that take what fi always sends are listed.
 
