@@ -20,4 +20,6 @@ pub use contract::{
 pub use entry::{
     Call, CallId, Compaction, Content, Effort, Entry, Origin, Part, ProviderId, ToolResult, Usage,
 };
-pub use record::{CacheMiss, ErrorName, Failure, Lines, Running, Tokens, ToolRun, Tries, Try};
+pub use record::{
+    CacheMiss, ErrorName, Failure, Foreign, Lines, Reported, Running, Tokens, ToolRun, Tries, Try,
+};

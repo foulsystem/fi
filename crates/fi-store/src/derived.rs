@@ -64,7 +64,7 @@ fn title(entry: &Entry) -> Option<String> {
 }
 
 /// What the search finds `entry` by: what the user or the model wrote.
-fn searched(entry: &Entry) -> Option<String> {
+pub(crate) fn searched(entry: &Entry) -> Option<String> {
     let text: String = match *entry {
         Entry::User(ref content) => first_text(content)?.to_owned(),
         Entry::Assistant { ref parts, .. } => parts

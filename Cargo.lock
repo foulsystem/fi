@@ -1423,6 +1423,7 @@ dependencies = [
  "fi-anthropic",
  "fi-core",
  "fi-extension",
+ "fi-pi",
  "fi-runtime",
  "fi-store",
  "fi-tui",
@@ -1508,6 +1509,17 @@ dependencies = [
  "rustix",
  "thiserror 2.0.24",
  "tokio",
+]
+
+[[package]]
+name = "fi-pi"
+version = "0.0.0"
+dependencies = [
+ "fi-core",
+ "proptest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.24",
 ]
 
 [[package]]

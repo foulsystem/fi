@@ -32,7 +32,7 @@ use tracing::{Instrument as _, field, info_span};
 pub use compact::{Limits, compact};
 pub use extended::Extended;
 pub use fi_nu::NuError;
-pub use git::Workspace;
+pub use git::{Workspace, remote_of};
 pub use messages::{Queue, User, When};
 pub use skills::SkillError;
 pub use system::{LeftOut, SystemError};
@@ -81,15 +81,54 @@ pub async fn start(
 ) -> Result<(Session, Vec<LeftOut>), StartError> {
     // Before the session, so that a file that cannot be read leaves none.
     let cwd = new.workspace.directory();
-    let (system, left) = system::prompt(cwd, new.user, new.skills, new.trust)?;
-    let system = extensions.system(system).await;
+    let (system, left) = system_prompt(cwd, new.user, new.skills, new.trust, extensions).await?;
     let places = new.workspace.places().await;
     let mut session = store.create(cwd, &system, new.specs, &places)?;
     session.append(&Entry::Effort(new.effort))?;
-    if !session.has_language()? {
-        session.add_languages(&new.workspace.languages().await)?;
-    }
+    tag_languages(&mut session, new.workspace).await?;
     Ok((session, left))
+}
+
+/// The system prompt of a session in `cwd`, which goes through `extensions`, and what was left
+/// out of it. `user`, `skills` and `trust` are those of [`NewSession`].
+///
+/// # Errors
+///
+/// When a file of the prompt cannot be read.
+pub async fn system_prompt(
+    cwd: &Path,
+    user: &Path,
+    skills: &[PathBuf],
+    trust: &Trust,
+    extensions: &Extensions,
+) -> Result<(String, Vec<LeftOut>), SystemError> {
+    let (system, left) = system::prompt(cwd, user, skills, trust)?;
+    Ok((extensions.system(system).await, left))
+}
+
+/// Makes a session of another agent one of fi, with its system prompt and tools, as those of a
+/// new session in `workspace`.
+///
+/// # Errors
+///
+/// When it cannot be stored.
+pub async fn adopt(
+    session: &mut Session,
+    system: &str,
+    specs: &[ToolSpec],
+    workspace: &Workspace,
+) -> Result<(), StoreError> {
+    session.adopt(system, specs)?;
+    tag_languages(session, workspace).await
+}
+
+/// Gives the project of `session` the languages of most of the files of `workspace`, when it has
+/// none.
+async fn tag_languages(session: &mut Session, workspace: &Workspace) -> Result<(), StoreError> {
+    if !session.has_language()? {
+        session.add_languages(&workspace.languages().await)?;
+    }
+    Ok(())
 }
 
 /// Why a session could not be resumed.
@@ -278,8 +317,8 @@ mod tests {
     use tokio::sync::{mpsc, watch};
 
     use super::{
-        Extended, Limits, NewSession, Queue, ResumeError, Toolbox, Trust, User, Workspace, prompt,
-        resume, start,
+        Extended, Limits, NewSession, Queue, ResumeError, Toolbox, Trust, User, Workspace, adopt,
+        git::tests::Repositories, prompt, resume, start,
     };
 
     /// Nine turns, and nothing compacted.
@@ -403,6 +442,21 @@ mod tests {
 
     fn user() -> Entry {
         Entry::User(vec![Content::Text("go".to_owned())])
+    }
+
+    #[tokio::test]
+    async fn an_adopted_session_gets_the_prompt_and_the_languages_of_a_new_one() {
+        let (mut session, dir) = empty("adopted");
+        let repositories = Repositories::new("adopted");
+        repositories.repository("app", &["main.rs"]);
+
+        adopt(&mut session, "adopted", &[], &repositories.workspace("app"))
+            .await
+            .unwrap();
+
+        assert_eq!(session.preamble().system, "adopted");
+        assert!(session.has_language().unwrap());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A response with one call for each of `calls`, after some text.

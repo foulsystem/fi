@@ -43,12 +43,22 @@ def _recall_entry [entry: record, skipped: list] {
     {entry: $entry.id, ...$shown}
 }
 
-# Searches the earlier entries of this session for a regex, or shows the entry of a number.
-def recall [query: any] {
+# Searches the earlier entries of this session for a regex, or shows the entry of a number. With
+# --all, searches every session for words, and shows an entry of any.
+def recall [query: any, --all] {
     let fi = @fi@
+    let number = ($query | describe) == "int"
+    if $all and not $number {
+        let hits = ^$fi search --json -- $query | from json --objects
+        if ($hits | is-empty) {
+            return $"no entry matches ($query)"
+        }
+        return $hits
+    }
+    let session = if $all { [--entry $query] } else { [@session@] }
     # The first line is the session, and some move its head.
-    let entries = ^$fi entries @session@ | from json --objects | skip 1 | where head? == null
-    if ($query | describe) == "int" {
+    let entries = ^$fi entries ...$session | from json --objects | skip 1 | where head? == null
+    if $number {
         let found = $entries | where id == $query
         if ($found | is-empty) {
             error make {msg: $"no entry ($query) in this session"}

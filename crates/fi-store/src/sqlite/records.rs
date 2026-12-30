@@ -112,12 +112,12 @@ impl Journal {
 }
 
 /// A duration, as the database keeps it: in milliseconds.
-fn lasted(duration: Duration) -> i64 {
+pub(super) fn lasted(duration: Duration) -> i64 {
     i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
 }
 
 /// The word of the schema for why a response ended.
-const fn word(stop: Stop) -> &'static str {
+pub(super) const fn word(stop: Stop) -> &'static str {
     match stop {
         Stop::Done => "done",
         Stop::Tools => "tools",
@@ -128,7 +128,7 @@ const fn word(stop: Stop) -> &'static str {
 }
 
 /// The word of the schema for why there is no response.
-fn failed(failure: &Failure) -> String {
+pub(super) fn failed(failure: &Failure) -> String {
     match *failure {
         Failure::Named(ref name) => name.as_str().to_owned(),
         Failure::Status(status) => format!("http_{status}"),

@@ -24,6 +24,7 @@ use std::{
 use pty::{LIMIT, wait_for};
 use serde_json::{Value, json, value::RawValue};
 
+mod import;
 #[path = "../../../crates/fi-tui/tests/pty/mod.rs"]
 mod pty;
 mod ui;

@@ -7,7 +7,9 @@
 mod catalog;
 mod derived;
 mod entries;
+mod import;
 mod project;
+mod search;
 mod sqlite;
 
 use std::{
@@ -26,7 +28,9 @@ use tracing::info;
 use uuid::Uuid;
 
 pub use catalog::ListedModel;
+pub use import::{Emit, Ending, Imported, Source};
 pub use project::{Checkout, Commit, Places, Project, TagKind, UnknownTagKind};
+pub use search::{Hit, Search};
 
 /// Where the sessions have their directories, beside `fi.db`.
 const SESSIONS: &str = "sessions";
@@ -103,6 +107,15 @@ pub enum StoreError {
     /// No session has this number.
     #[error("no session {0}")]
     NoSession(i64),
+    /// No entry has this number.
+    #[error("no entry {0}")]
+    NoSuchEntry(i64),
+    /// The first day of a search is not a date.
+    #[error("{0} is not a date: write it as 2026-01-31")]
+    Date(String),
+    /// The sessions could not be searched.
+    #[error("cannot search the sessions")]
+    Search(#[source] Box<dyn Error + Send + Sync>),
     /// No project has this number.
     #[error("no project {0}")]
     NoProject(i64),
@@ -155,6 +168,9 @@ pub enum StoreError {
     /// Something could not be written as JSON.
     #[error("cannot encode as JSON")]
     Encode(#[source] serde_json::Error),
+    /// A session of another agent could not be stored.
+    #[error("cannot import the session")]
+    Import(#[source] Box<dyn Error + Send + Sync>),
     /// An entry could not be stored.
     #[error("cannot store an entry")]
     Append(#[source] Box<dyn Error + Send + Sync>),
@@ -201,6 +217,10 @@ struct Stored {
     system: String,
     /// The specs of the tools, as JSON.
     tools: String,
+    /// The agent that made it.
+    origin: String,
+    /// The fi that made or continued it, unless it is older than that.
+    fi_version: Option<String>,
 }
 
 /// An entry of a history as stored: its number, when in milliseconds since 1970, its kind and its body.
@@ -286,6 +306,7 @@ impl Store {
             cwd: PathBuf::from(cwd),
             system: system.to_owned(),
             tools: tools.to_vec(),
+            foreign: false,
             checkout: Checkout::default(),
             _lock: lock,
         })
@@ -307,7 +328,11 @@ impl Store {
             Uuid::parse_str(&stored.uuid).map_err(|source| StoreError::Context(source.into()))?;
         let tools: Vec<ToolSpec> = serde_json::from_str(&stored.tools)
             .map_err(|source| StoreError::Context(source.into()))?;
-        self.database.resumed(id)?;
+        // Another agent made it: it has no system prompt and no tools until fi gives it its own.
+        let foreign: bool = stored.fi_version.is_none() && stored.origin != "fi";
+        if !foreign {
+            self.database.resumed(id)?;
+        }
         let journal = self.database.journal(id);
         Ok(Session {
             journal,
@@ -317,6 +342,7 @@ impl Store {
             cwd: PathBuf::from(stored.cwd),
             system: stored.system,
             tools,
+            foreign,
             checkout: Checkout::default(),
             _lock: lock,
         })
@@ -428,6 +454,8 @@ pub struct Session {
     cwd: PathBuf,
     system: String,
     tools: Vec<ToolSpec>,
+    /// Whether another agent made it, and fi did not continue it yet.
+    foreign: bool,
     checkout: Checkout,
     /// Held while the session lives. Last, so the journal is closed first.
     _lock: File,
@@ -472,6 +500,27 @@ impl Session {
     #[must_use]
     pub fn cwd(&self) -> &Path {
         &self.cwd
+    }
+
+    /// Whether another agent made the session and fi did not continue it: it has nothing that
+    /// starts its requests until [`Self::adopt`].
+    #[must_use]
+    pub fn is_foreign(&self) -> bool {
+        self.foreign
+    }
+
+    /// Makes a session of another agent one of fi, with what starts every one of its requests.
+    ///
+    /// # Errors
+    ///
+    /// When it cannot be stored.
+    pub fn adopt(&mut self, system: &str, tools: &[ToolSpec]) -> Result<(), StoreError> {
+        let specs: String = serde_json::to_string(tools).map_err(StoreError::Encode)?;
+        self.journal.adopt(system, &specs)?;
+        system.clone_into(&mut self.system);
+        self.tools = tools.to_vec();
+        self.foreign = false;
+        Ok(())
     }
 
     /// Each entry from the first of the session to `to`, or to the head, through compactions,
@@ -539,6 +588,13 @@ fn decode((kind, body): (String, String)) -> Result<Entry, StoreError> {
         .map_err(|source| StoreError::Decode { kind, source })
 }
 
+/// The kind and body of the entry written as `json`, to store.
+fn tagged(json: &str) -> Result<BTreeMap<&str, &RawValue>, StoreError> {
+    // An entry is externally tagged: one key, its kind, whose value is its body. The body is
+    // borrowed as written, so `native` keeps its bytes.
+    serde_json::from_str(json).map_err(StoreError::Encode)
+}
+
 impl Journal for Session {
     type Error = StoreError;
 
@@ -548,12 +604,8 @@ impl Journal for Session {
 
     fn append(&mut self, entry: &Entry) -> Result<(), StoreError> {
         let json: String = serde_json::to_string(entry).map_err(StoreError::Encode)?;
-        // An entry is externally tagged: one key, its kind, whose value is its body. The body
-        // is borrowed as written, so `native` keeps its bytes.
-        let tagged: BTreeMap<&str, &RawValue> =
-            serde_json::from_str(&json).map_err(StoreError::Encode)?;
         let commit: Option<Commit> = self.checkout.current();
-        for (kind, body) in tagged {
+        for (kind, body) in tagged(&json)? {
             let entry: i64 = self.journal.append(entry, kind, body, commit.as_ref())?;
             info!(entry, kind, "stored");
         }
@@ -576,8 +628,10 @@ mod properties;
 mod tests {
     mod catalog;
     mod derived;
+    mod import;
     mod projects;
     mod records;
+    mod search;
     mod tokens;
 
     use std::{
@@ -916,7 +970,11 @@ mod tests {
             .unwrap();
         assert_eq!(scratch.latest("/tmp"), Some(1));
 
-        drop(scratch.resume(2).unwrap());
+        // To resume it changes nothing, to continue it does.
+        let mut foreign = scratch.resume(2).unwrap();
+        assert_eq!(scratch.latest("/tmp"), Some(1));
+        foreign.adopt("system", &[]).unwrap();
+        drop(foreign);
         assert_eq!(scratch.latest("/tmp"), Some(2));
         // A session of another origin that fi made counts too.
         scratch

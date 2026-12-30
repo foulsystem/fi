@@ -296,6 +296,39 @@ echo "{\"id\":1,\"user\":[{\"text\":\"$*\"}]}"
 }
 
 #[tokio::test]
+async fn recall_all_searches_every_session_and_shows_an_entry_of_any() {
+    let scratch = Scratch::new("recall-all");
+    let fi = scratch.0.join("fi");
+    // What it is asked for is in the title of the hit, or in the text of the entry.
+    let script = r#"#!/bin/sh
+case "$*" in
+  "search --json -- nothing") ;;
+  "search"*) echo "{\"session\":3,\"entry\":7,\"excerpt\":\"$*\"}" ;;
+  *) echo '{}'
+     echo "{\"id\":7,\"user\":[{\"text\":\"$*\"}]}" ;;
+esac
+"#;
+    fs::write(&fi, script).unwrap();
+    fs::set_permissions(&fi, fs::Permissions::from_mode(0o700)).unwrap();
+    let (session, cwd) = (scratch.session(), scratch.0.join("cwd"));
+    let env = [("PATH".to_owned(), PATH.to_owned())];
+    let workspace = Workspace::new(&cwd, env);
+    let tools = Toolbox::new(&session, &fi, workspace, Arc::default(), false, true).unwrap();
+    let (failed, said) = nu(&tools, "recall --all '-two words'").await;
+    assert!(!failed, "{said}");
+    assert!(said.contains("search --json -- -two words"), "{said}");
+    assert_eq!(
+        nu(&tools, "recall --all nothing").await,
+        (false, "no entry matches nothing\n".to_owned())
+    );
+    let (failed, said) = nu(&tools, "recall --all 7").await;
+    assert_eq!(
+        (failed, said.trim_end()),
+        (false, "#7 user\nentries --entry 7")
+    );
+}
+
+#[tokio::test]
 async fn a_failed_command_says_what_it_printed_and_its_code() {
     let scratch = Scratch::new("exit");
     let (failed, text) = nu(&scratch.tools(), "^sh -c 'echo out; echo err >&2; exit 3'").await;
