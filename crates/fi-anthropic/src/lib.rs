@@ -71,8 +71,10 @@ pub enum AnthropicError {
     /// The SDK refused the settings of the environment.
     #[error("cannot create the API client")]
     Client(#[source] anthropic::ConfigError),
-    /// The environment holds no key.
-    #[error("no API key: set ANTHROPIC_API_KEY")]
+    /// The environment holds no key, token or profile.
+    #[error(
+        "no API credential: set ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN, or sign in with `ant auth login`"
+    )]
     MissingKey,
     /// A content type the API does not take.
     #[error("the Claude API takes images and PDF files, not {0}")]
@@ -144,7 +146,12 @@ impl Anthropic {
     /// When there is no key, or a setting is invalid.
     pub fn from_env(model: impl Into<String>) -> Result<Self, AnthropicError> {
         let client = anthropic::Client::from_env().map_err(AnthropicError::Client)?;
-        Self::keyed(client, model)
+        // The profile of `ant auth login` gives the client no key the SDK shows.
+        if has_profile() {
+            Ok(Self::new(client, model))
+        } else {
+            Self::keyed(client, model)
+        }
     }
 
     /// A model reached with `client`, which must have a key or a token.
@@ -210,6 +217,21 @@ impl Anthropic {
 }
 
 /// The model of the last response of Claude among `entries`, which are oldest first: with a key or
+/// Whether `ant auth login` left the profile the SDK would use. The SDK says no more than that.
+fn has_profile() -> bool {
+    use anthropic::credentials::profiles::ConfigDir;
+    let Ok(dir) = ConfigDir::from_env() else {
+        return false;
+    };
+    let name: Option<String> = std::env::var("ANTHROPIC_PROFILE")
+        .ok()
+        .filter(|name| !name.trim().is_empty());
+    match name.map_or_else(|| dir.active_profile(), Ok) {
+        Ok(name) => dir.load(&name).is_ok(),
+        Err(_) => false,
+    }
+}
+
 /// a login. A response of another provider, as those of an imported session, does not count.
 pub fn last_model<'a>(entries: impl DoubleEndedIterator<Item = &'a Entry>) -> Option<&'a str> {
     entries.rev().find_map(|entry| {

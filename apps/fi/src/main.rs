@@ -49,7 +49,7 @@ use tokio::{
 };
 
 use crate::{
-    config::{Config, ConfigError},
+    config::{Config, ConfigError, CredentialChoice},
     import::{ImportArgs, ImportError},
     interactive::Interactive,
     screen::Screen,
@@ -216,7 +216,9 @@ enum FiError {
     Cwd(#[source] io::Error),
     #[error("cannot find the program of fi")]
     Exe(#[source] io::Error),
-    #[error("no credential: run fi login, or set ANTHROPIC_API_KEY")]
+    #[error(
+        "no credential: run fi login, set ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN, or run ant auth login"
+    )]
     NoCredential,
     #[error(transparent)]
     Login(#[from] LoginError),
@@ -305,7 +307,9 @@ async fn run(args: Args) -> Result<ExitCode, FiError> {
             let data = data_dir()?;
             let model = fi_anthropic::DEFAULT_MODEL.to_owned();
             // Before the store, so that a missing credential makes none.
-            let (provider, _) = provider(Login::at(&data), model)?;
+            let user = xdg_dir("XDG_CONFIG_HOME", ".config")?;
+            let config: Config = config::read(&user.join("config.toml"))?;
+            let (provider, _) = provider(Login::at(&data), config.anthropic.credential, model)?;
             models::list(&open_store(&data)?, &provider).await?;
         }
         None => {
@@ -423,9 +427,13 @@ fn listed(project: &Project) -> String {
 }
 
 /// The provider of the stored login, else of the key in the environment, and what the session
-/// line calls it.
-fn provider(login: Login, model: String) -> Result<(Anthropic, &'static str), FiError> {
-    if login.is_stored()? {
+/// line calls it. With `CredentialChoice::Key`, the login is left alone.
+fn provider(
+    login: Login,
+    choice: CredentialChoice,
+    model: String,
+) -> Result<(Anthropic, &'static str), FiError> {
+    if choice == CredentialChoice::Login && login.is_stored()? {
         let provider = Anthropic::from_login(login, model)?;
         return Ok((provider, "Claude subscription"));
     }
@@ -588,7 +596,11 @@ async fn ask(target: Target) -> Result<ExitCode, FiError> {
     };
     let data = data_dir()?;
     // Before the store, so that a missing credential leaves no empty session.
-    let (provider, credential) = provider(Login::at(&data), config.model.clone())?;
+    let (provider, credential) = provider(
+        Login::at(&data),
+        config.anthropic.credential,
+        config.model.clone(),
+    )?;
     let mut provider = provider.with_cache(config.anthropic.cache);
     // A prompt is worth answering without its log.
     let log: Option<Log> = start_log(level)
