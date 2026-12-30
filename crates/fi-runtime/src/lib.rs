@@ -39,7 +39,7 @@ pub use inspect::{Filled, Found, Share, context, filled, tables};
 pub use messages::{Message, Queue, User, UserCommand, When};
 pub use side::side_question;
 pub use skills::SkillError;
-pub use system::{LeftOut, SystemError};
+pub use system::{LeftOut, Loaded, SystemError};
 pub use toolbox::{Toolbox, specs};
 pub use trust::{Trust, TrustError, Undecided, undecided};
 
@@ -73,7 +73,7 @@ pub struct NewSession<'a> {
 
 /// Creates a session and stores its system prompt, which goes through `extensions`, in the project
 /// that git says its directory is of. A project with no language tag yet gets those of most of its
-/// files. Also returns what was left out of the prompt.
+/// files. Also returns what the prompt was made of.
 ///
 /// # Errors
 ///
@@ -82,19 +82,19 @@ pub async fn start(
     store: Store,
     new: NewSession<'_>,
     extensions: &Extensions,
-) -> Result<(Session, Vec<LeftOut>), StartError> {
+) -> Result<(Session, Loaded), StartError> {
     // Before the session, so that a file that cannot be read leaves none.
     let cwd = new.workspace.directory();
-    let (system, left) = system_prompt(cwd, new.user, new.skills, new.trust, extensions).await?;
+    let (system, loaded) = system_prompt(cwd, new.user, new.skills, new.trust, extensions).await?;
     let places = new.workspace.places().await;
     let mut session = store.create(cwd, &system, new.specs, &places)?;
     session.append(&Entry::Effort(new.effort))?;
     tag_languages(&mut session, new.workspace).await?;
-    Ok((session, left))
+    Ok((session, loaded))
 }
 
-/// The system prompt of a session in `cwd`, which goes through `extensions`, and what was left
-/// out of it. `user`, `skills` and `trust` are those of [`NewSession`].
+/// The system prompt of a session in `cwd`, which goes through `extensions`, and what it was
+/// made of. `user`, `skills` and `trust` are those of [`NewSession`].
 ///
 /// # Errors
 ///
@@ -105,9 +105,9 @@ pub async fn system_prompt(
     skills: &[PathBuf],
     trust: &Trust,
     extensions: &Extensions,
-) -> Result<(String, Vec<LeftOut>), SystemError> {
-    let (system, left) = system::prompt(cwd, user, skills, trust)?;
-    Ok((extensions.system(system).await, left))
+) -> Result<(String, Loaded), SystemError> {
+    let (system, loaded) = system::prompt(cwd, user, skills, trust)?;
+    Ok((extensions.system(system).await, loaded))
 }
 
 /// Makes a session of another agent one of fi, with its system prompt and tools, as those of a

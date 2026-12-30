@@ -50,6 +50,17 @@ pub enum SystemError {
     },
 }
 
+/// What the prompt of a new session was made of.
+#[derive(Debug, Default)]
+pub struct Loaded {
+    /// The files whose text is in it, in its order.
+    pub context: Vec<PathBuf>,
+    /// The names of the skills it lists.
+    pub skills: Vec<String>,
+    /// What was left out of it.
+    pub left: Vec<LeftOut>,
+}
+
 /// What a new session left out of its prompt, that the user may expect in it.
 #[derive(Debug)]
 pub enum LeftOut {
@@ -69,7 +80,7 @@ pub enum LeftOut {
     },
 }
 
-/// The system prompt of a session in `cwd`, and what was left out of it. `user` is the user's
+/// The system prompt of a session in `cwd`, and what it was made of. `user` is the user's
 /// directory, `skills` the user's places of skills. Nothing in it changes during the day, such
 /// as a date: it would cost the cache.
 pub(crate) fn prompt(
@@ -77,7 +88,7 @@ pub(crate) fn prompt(
     user: &Path,
     skills: &[PathBuf],
     trust: &Trust,
-) -> Result<(String, Vec<LeftOut>), SystemError> {
+) -> Result<(String, Loaded), SystemError> {
     let trusts =
         |directory: &Path| fs::canonicalize(directory).is_ok_and(|real| trust.covers(&real));
     // The directories of the project that fi takes files from, from `cwd` up.
@@ -97,10 +108,14 @@ pub(crate) fn prompt(
         }
         taken
     };
-    let base = nearest(SYSTEM, &trusted, user, &mut take)?;
-    let mut parts: Vec<String> = vec![base.as_deref().unwrap_or(PROMPT).trim_end().to_owned()];
-    let added = nearest(APPEND, &trusted, user, &mut take)?;
-    parts.extend(added.map(|text| text.trim_end().to_owned()));
+    let mut context: Vec<PathBuf> = Vec::new();
+    let mut parts: Vec<String> = Vec::new();
+    for (name, otherwise) in [(SYSTEM, Some(PROMPT)), (APPEND, None)] {
+        let found = nearest(name, &trusted, user, &mut take)?;
+        let text = found.as_ref().map(|found| found.1.as_str());
+        parts.extend(text.or(otherwise).map(|text| text.trim_end().to_owned()));
+        context.extend(found.map(|found| found.0));
+    }
     let mut files: Vec<(PathBuf, PathBuf)> = instructions(user)?.into_iter().collect();
     for directory in trusted.iter().rev() {
         if let Some((file, real)) = instructions(directory)?
@@ -115,6 +130,7 @@ pub(crate) fn prompt(
             parts.push(format!(
                 "<instructions path=\"{path}\">\n{text}\n</instructions>"
             ));
+            context.push(file);
         }
     }
     if trusts(cwd) {
@@ -140,7 +156,12 @@ pub(crate) fn prompt(
             .map(|(path, reason)| LeftOut::Skill { path, reason }),
     );
     parts.push(format!("Working directory: {}", cwd.display()));
-    Ok((parts.join("\n\n"), left))
+    let loaded = Loaded {
+        context,
+        skills: found.listed.into_iter().map(|skill| skill.name).collect(),
+        left,
+    };
+    Ok((parts.join("\n\n"), loaded))
 }
 
 /// From `cwd` up to the root of the repository. Without one, `cwd` alone.
@@ -153,13 +174,13 @@ pub(crate) fn project(cwd: &Path) -> Vec<&Path> {
         .collect()
 }
 
-/// The text of the nearest file `name` of the project that is taken, else of that of the user.
+/// The nearest file `name` of the project that is taken, else that of the user, and its text.
 fn nearest(
     name: &str,
     trusted: &[&Path],
     user: &Path,
     take: &mut impl FnMut(&Path, &Path) -> bool,
-) -> Result<Option<String>, SystemError> {
+) -> Result<Option<(PathBuf, String)>, SystemError> {
     for directory in trusted {
         let file = directory.join(PROJECT_DIRECTORY).join(name);
         // The real path is what is checked and what is read.
@@ -167,10 +188,11 @@ fn nearest(
             && take(&file, &real)
             && let Some(text) = written(&real)?
         {
-            return Ok(Some(text));
+            return Ok(Some((file, text)));
         }
     }
-    written(&user.join(name))
+    let file = user.join(name);
+    Ok(written(&file)?.map(|text| (file, text)))
 }
 
 /// The `AGENTS.md` of `directory`, or its `CLAUDE.md` when it has none, and its real path.
@@ -289,7 +311,8 @@ mod tests {
         let trust = scratch.trust(entries);
         let places = [scratch.path("user/skills"), scratch.path("home/skills")];
         let (cwd, user) = (scratch.path(cwd), scratch.path("user"));
-        prompt(&cwd, &user, &places, &trust).unwrap()
+        let (prompt, loaded) = prompt(&cwd, &user, &places, &trust).unwrap();
+        (prompt, loaded.left)
     }
 
     /// The links left out of a prompt, as the file and where it leads.
@@ -647,6 +670,39 @@ mod tests {
             ),
             "{left:?}"
         );
+    }
+
+    #[test]
+    fn what_was_loaded_is_named_in_the_order_of_the_prompt() {
+        let scratch = Scratch::new("loaded");
+        let (cwd, user) = (scratch.path("repo"), scratch.path("user"));
+        let places = [scratch.path("user/skills")];
+        let loaded = || {
+            let trust = scratch.trust(&[("repo", true)]);
+            let (_, loaded) = prompt(&cwd, &user, &places, &trust).unwrap();
+            (loaded.context, loaded.skills)
+        };
+        scratch.directory("repo/.git");
+        assert_eq!(loaded(), (Vec::new(), Vec::new()));
+        for file in [
+            "user/SYSTEM.md",
+            "repo/.fi/APPEND_SYSTEM.md",
+            "user/AGENTS.md",
+            "repo/CLAUDE.md",
+        ] {
+            scratch.write(file, "text");
+        }
+        scratch.write("user/skills/s/SKILL.md", "---\ndescription: d\n---\n");
+        // The prompt names it, and does not hold its text.
+        scratch.write("repo/below/AGENTS.md", "text");
+        let context = [
+            "user/SYSTEM.md",
+            "repo/.fi/APPEND_SYSTEM.md",
+            "user/AGENTS.md",
+            "repo/CLAUDE.md",
+        ];
+        let context = context.map(|file| scratch.path(file)).to_vec();
+        assert_eq!(loaded(), (context, vec!["s".to_owned()]));
     }
 
     #[tokio::test]

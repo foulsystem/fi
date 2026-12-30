@@ -1008,6 +1008,8 @@ It looks and behaves like pi in fullscreen: the conversation scrolls, the prompt
 
 The footer shows what the session cost: `$0.42`, `$0.42+` when the price of some requests is not known, or `$?` when that of none is. ` (sub)` follows with a login: the subscription pays, so the amount is what the API would charge.
 
+As in pi, a new session says which files of instructions, skills and extensions it loaded, and a call that opens a `SKILL.md` or instructions has the title `[skill] <name>` or `[context] <path>`. Both are only shown, not stored. A `nu` command keeps its title after that of the skill, which is guessed from its text.
+
 What pi does not have:
 
 - **Shared shell.** `!cmd` runs in the Nushell of the model, so each sees what the other defines. Its output goes with the next message; that of `!!cmd` does not.

@@ -74,7 +74,7 @@ pub(crate) enum Owner {
 /// A skill of the list.
 #[derive(Debug)]
 pub(crate) struct Skill {
-    name: String,
+    pub(crate) name: String,
     description: String,
     file: PathBuf,
     pub(crate) owner: Owner,

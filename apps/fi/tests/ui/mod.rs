@@ -827,3 +827,31 @@ fn a_side_question_the_context_and_a_table_open_while_fi_works() {
     assert!(read.ends_with("\ncancelled\n") && !failed, "{read}");
     sandbox.remove();
 }
+
+#[test]
+fn a_new_session_says_what_it_loaded() {
+    let sandbox = Sandbox::new("ui-loaded");
+    let skill = sandbox.root.join("config/fi/skills/platypus");
+    fs::create_dir_all(&skill).unwrap();
+    fs::write(skill.join("SKILL.md"), "---\ndescription: d\n---\n").unwrap();
+    fs::write(sandbox.root.join("config/fi/AGENTS.md"), "text").unwrap();
+    let mut terminal = Terminal::start(sandbox.fi(&[]));
+    terminal.shows("skills: platypus");
+    terminal.type_in("hi\r");
+    sandbox.api.request();
+    sandbox.api.reply(done());
+    settle(&terminal);
+    terminal.type_in("/new\r");
+    terminal.shows("session 2");
+    terminal.shows("skills: platypus");
+    terminal.type_in("\u{4}");
+    assert_eq!(terminal.end().0, Some(0_i32));
+
+    let mut terminal = Terminal::start(sandbox.fi(&["-s", "1"]));
+    settle(&terminal);
+    let screen = terminal.screen();
+    assert!(!screen.contains("platypus"), "{screen}");
+    terminal.type_in("\u{4}");
+    assert_eq!(terminal.end().0, Some(0_i32));
+    sandbox.remove();
+}

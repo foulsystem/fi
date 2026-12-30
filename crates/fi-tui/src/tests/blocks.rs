@@ -312,6 +312,52 @@ fn a_read_of_a_part_says_which_lines() {
 }
 
 #[test]
+fn a_call_that_loads_a_skill_or_instructions_says_so() {
+    let read = |path: &str| ("read", json!({ "path": path }));
+    let nu = |command: &str| ("nu", json!({ "command": command }));
+    for ((tool, input), title) in [
+        (read("/s/git-commit/SKILL.md"), " [skill] git-commit"),
+        (
+            ("read", json!({"path": "s/git/SKILL.md", "offset": 3_u8})),
+            " [skill] git:3",
+        ),
+        // Without a directory it has no name.
+        (read("SKILL.md"), " read SKILL.md"),
+        (read("a/AGENTS.md"), " [context] a/AGENTS.md"),
+        (read("CLAUDE.md"), " [context] CLAUDE.md"),
+        (read("MY-AGENTS.md"), " read MY-AGENTS.md"),
+        (
+            nu("open 'a b/x/SKILL.md'"),
+            " [skill] x $ open 'a b/x/SKILL.md'",
+        ),
+        (
+            nu("cat x/SKILL.md y/SKILL.md x/SKILL.md"),
+            " [skill] x [skill] y $ cat x/SKILL.md y/SKILL.md x/SKILL.md",
+        ),
+        (
+            nu("ls */SKILL.md $d/SKILL.md /SKILL.md"),
+            " $ ls */SKILL.md $d/SKILL.md /SKILL.md",
+        ),
+    ] {
+        let mut live = Window::new(80, 20);
+        live.event(Event::Call(call("1", tool, &input)));
+        let assistant = json!({"assistant": {
+            "origin": {"provider": "p", "model": "m"},
+            "parts": [{"call": {"id": "1", "name": tool, "input": input}}],
+            "native": null,
+            "usage": Usage::default(),
+        }});
+        let assistant: Entry = serde_json::from_str(&assistant.to_string()).unwrap();
+        let mut stored = Window::new(80, 20);
+        stored.update(untimed(vec![assistant]));
+        for window in [&mut live, &mut stored] {
+            let rows = window.conversation_rows();
+            assert!(rows.iter().any(|row| row == title), "{title}\n{rows:#?}");
+        }
+    }
+}
+
+#[test]
 fn an_edit_shows_its_lines_in_their_colours() {
     let mut window = Window::new(40, 20);
     let input = json!({"path": "a", "edits": [{"old": "keep\na\nb\n", "new": "keep\nc\nd\n"}]});

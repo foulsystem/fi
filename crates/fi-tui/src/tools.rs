@@ -4,7 +4,10 @@
 
 //! A call and its output.
 
-use std::time::{Duration, Instant};
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
 
 use fi_core::{CallId, Content};
 use ratatui::{
@@ -200,7 +203,11 @@ pub(crate) fn render(
     };
     match call.tool {
         Tool::Nu(ref nu) => {
-            let mut spans = vec![bold(format!("$ {}", nu.command))];
+            let mut spans: Vec<Span<'static>> = skills(&nu.command)
+                .into_iter()
+                .flat_map(|name| [label("[skill] "), path(name), bold(" ".to_owned())])
+                .collect();
+            spans.push(bold(format!("$ {}", nu.command)));
             if let Some(timeout) = nu.timeout_secs {
                 spans.push(muted(format!(" (timeout {timeout}s)")));
             }
@@ -209,7 +216,11 @@ pub(crate) fn render(
             block.time(&call.state, now);
         }
         Tool::Read(ref read) => {
-            let mut spans = vec![bold("read ".to_owned()), path(&read.path)];
+            let mut spans = match Guide::of(&read.path) {
+                Some(Guide::Skill(name)) => vec![label("[skill] "), path(name)],
+                Some(Guide::Context) => vec![label("[context] "), path(&read.path)],
+                None => vec![bold("read ".to_owned()), path(&read.path)],
+            };
             if read.offset.is_some() || read.limit.is_some() {
                 let first = read.offset.unwrap_or(1);
                 let range = match read.limit {
@@ -257,6 +268,48 @@ pub(crate) fn render(
         }
     }
     block.blank();
+}
+
+/// A file that tells the model how to work.
+enum Guide<'a> {
+    /// The `SKILL.md` of the skill of this name.
+    Skill(&'a str),
+    /// A file of instructions.
+    Context,
+}
+
+impl<'a> Guide<'a> {
+    fn of(path: &'a str) -> Option<Self> {
+        let path = Path::new(path);
+        match path.file_name()?.to_str()? {
+            "SKILL.md" => path.parent()?.file_name()?.to_str().map(Self::Skill),
+            "AGENTS.md" | "CLAUDE.md" => Some(Self::Context),
+            _ => None,
+        }
+    }
+}
+
+/// The skills whose `SKILL.md` `command` names, each once. It may only mention the file. A name
+/// that Nushell still has to work out, as a variable or a wildcard, is left out.
+fn skills(command: &str) -> Vec<&str> {
+    let mut names: Vec<&str> = Vec::new();
+    for (end, _) in command.match_indices("/SKILL.md") {
+        let before = command.get(..end).unwrap_or_default();
+        let name = before
+            .rsplit(|c: char| c == '/' || c.is_whitespace() || "'\"`".contains(c))
+            .next()
+            .unwrap_or_default();
+        let plain = |c: char| c.is_alphanumeric() || "-_".contains(c);
+        if !name.is_empty() && name.chars().all(plain) && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
+fn label(text: &'static str) -> Span<'static> {
+    let style = Style::new().fg(theme::WARNING).add_modifier(Modifier::BOLD);
+    Span::styled(text, style)
 }
 
 fn bold(text: String) -> Span<'static> {

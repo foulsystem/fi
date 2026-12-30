@@ -38,8 +38,8 @@ use fi_core::{
 };
 use fi_extension::{Extensions, rtk};
 use fi_runtime::{
-    Extended, LeftOut, Limits, NewSession, NuError, Queue, ResumeError, StartError, SystemError,
-    Toolbox, Trust, User, Workspace,
+    Extended, LeftOut, Limits, Loaded, NewSession, NuError, Queue, ResumeError, StartError,
+    SystemError, Toolbox, Trust, User, Workspace,
 };
 use fi_store::{Hit, Project, Search, Session, Store, StoreError, TagKind};
 use mimalloc::MiMalloc;
@@ -191,8 +191,8 @@ struct Adoption {
 /// The session of an [`Opened`], started when it was new.
 struct Ready {
     session: Session,
-    /// What was left out of its system prompt.
-    left: Vec<LeftOut>,
+    /// What its system prompt was made of, unless it had one already.
+    loaded: Option<Loaded>,
     /// What it still has to get, when another agent made it.
     adoption: Option<Adoption>,
 }
@@ -501,11 +501,11 @@ impl Place {
                 let mut trust: Trust = self.trust.take().unwrap_or_default();
                 // Before the session, so that Ctrl-C at the question leaves none.
                 decide(&self.cwd, &self.user, &mut trust)?;
-                let (session, left) = self.start(store, workspace, &trust, effort).await?;
+                let (session, loaded) = self.start(store, workspace, &trust, effort).await?;
                 self.trust = Some(trust);
                 Ready {
                     session,
-                    left,
+                    loaded: Some(loaded),
                     adoption: None,
                 }
             }
@@ -514,30 +514,30 @@ impl Place {
                 let mut trust: Trust = trust::load(&path, config::home().as_deref())?;
                 // As for a new session, the user is asked about the project first.
                 decide(&self.cwd, &self.user, &mut trust)?;
-                let (adoption, left) = self.adoption(&trust).await?;
+                let (adoption, loaded) = self.adoption(&trust).await?;
                 self.trust = Some(trust);
                 Ready {
                     session,
-                    left,
+                    loaded: Some(loaded),
                     adoption: Some(adoption),
                 }
             }
             Opened::Stored(session) => Ready {
                 session,
-                left: Vec::new(),
+                loaded: None,
                 adoption: None,
             },
         })
     }
 
-    /// A new session, and what was left out of its prompt.
+    /// A new session, and what its prompt was made of.
     async fn start(
         &self,
         store: Store,
         workspace: &Workspace,
         trust: &Trust,
         effort: Effort,
-    ) -> Result<(Session, Vec<LeftOut>), FiError> {
+    ) -> Result<(Session, Loaded), FiError> {
         let specs = specs()?;
         let new = NewSession {
             workspace,
@@ -550,15 +550,15 @@ impl Place {
         Ok(fi_runtime::start(store, new, &self.extensions).await?)
     }
 
-    /// What a session of another agent gets as it is first continued, and what was left out of
-    /// its prompt.
-    async fn adoption(&self, trust: &Trust) -> Result<(Adoption, Vec<LeftOut>), FiError> {
+    /// What a session of another agent gets as it is first continued, and what its prompt
+    /// was made of.
+    async fn adoption(&self, trust: &Trust) -> Result<(Adoption, Loaded), FiError> {
         let skills = skill_places(&self.user);
-        let (system, left) =
+        let (system, loaded) =
             fi_runtime::system_prompt(&self.cwd, &self.user, &skills, trust, &self.extensions)
                 .await?;
         let specs = specs()?;
-        Ok((Adoption { system, specs }, left))
+        Ok((Adoption { system, specs }, loaded))
     }
 
     fn toolbox(
@@ -630,7 +630,7 @@ async fn ask(target: Target) -> Result<ExitCode, FiError> {
     let workspace = place.workspace();
     let Ready {
         mut session,
-        left,
+        loaded,
         adoption,
     } = place.ready(opened, &workspace, config.effort).await?;
     let configured = Kept {
@@ -641,9 +641,7 @@ async fn ask(target: Target) -> Result<ExitCode, FiError> {
     let apart = apart(&kept, &configured, &place.cwd, &here);
     provider.set_model(kept.model);
     eprintln!("session {}, {credential}{apart}", session.id());
-    for left_out_of_prompt in left {
-        eprintln!("{}", left_out(left_out_of_prompt));
-    }
+    loaded.iter().for_each(warn_left_out);
     let toolbox = place.toolbox(&session, workspace, resumed)?;
     let ui = prompt.is_none() && terminals();
     // Whether a resumed session has something to go on with. Last of what can fail before the
@@ -669,6 +667,7 @@ async fn ask(target: Target) -> Result<ExitCode, FiError> {
             toolbox,
             limits,
             effort: kept.effort,
+            loaded,
             go_on,
         };
         // On the heap: with the loop in it, it is large.
@@ -718,7 +717,7 @@ fn directory(session: &Session) -> Result<PathBuf, FiError> {
 fn extensions(cwd: &Path, env: &[(String, String)], rtk: bool) -> Arc<Extensions> {
     let mut extensions = Extensions::default();
     if rtk {
-        extensions.0.push(rtk::extension(cwd, env.to_vec()));
+        extensions.0.extend(rtk::extension(cwd, env.to_vec()));
     }
     Arc::new(extensions)
 }
@@ -869,15 +868,25 @@ fn decide(cwd: &Path, user: &Path, trust: &mut Trust) -> Result<(), FiError> {
     Ok(())
 }
 
+/// Says on stderr what a new session left out of its prompt.
+fn warn_left_out(loaded: &Loaded) {
+    for left in &loaded.left {
+        eprintln!("{}", left_out(left));
+    }
+}
+
 /// What to say of what a new session left out of its prompt.
-fn left_out(left: LeftOut) -> String {
-    match left {
-        LeftOut::Link { file, real } => format!(
+fn left_out(left: &LeftOut) -> String {
+    match *left {
+        LeftOut::Link { ref file, ref real } => format!(
             "not used: {}: it links to {}, which is not trusted",
             file.display(),
             real.display(),
         ),
-        LeftOut::Skill { path, reason } => {
+        LeftOut::Skill {
+            ref path,
+            ref reason,
+        } => {
             format!("skill not used: {}: {reason}", path.display())
         }
     }

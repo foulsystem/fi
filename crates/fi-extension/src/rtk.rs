@@ -5,13 +5,10 @@
 //! [rtk](https://github.com/rtk-ai/rtk) shortens what many commands print.
 
 use std::{
-    io,
+    env,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
     time::Duration,
 };
 
@@ -23,37 +20,39 @@ use crate::{Extension, hook};
 const ANSWER: Duration = Duration::from_secs(2);
 
 /// Puts `rtk` in front of the commands it takes. It is the rtk that commands run in `cwd` with the
-/// variables of `env` would find.
+/// variables of `env` would find. None when they would find none.
 #[must_use]
-pub fn extension(cwd: &Path, env: Vec<(String, String)>) -> Extension {
+pub fn extension(cwd: &Path, env: Vec<(String, String)>) -> Option<Extension> {
     within(ANSWER, cwd, env)
 }
 
 /// [`extension`], with how long rtk may take to answer.
-fn within(limit: Duration, cwd: &Path, env: Vec<(String, String)>) -> Extension {
+fn within(limit: Duration, cwd: &Path, env: Vec<(String, String)>) -> Option<Extension> {
+    let path = env.iter().find(|variable| variable.0 == "PATH")?;
+    if !env::split_paths(&path.1).any(|directory| cwd.join(directory).join("rtk").is_file()) {
+        return None;
+    }
     let rtk = Arc::new(Rtk {
         limit,
         cwd: cwd.to_owned(),
         env,
-        missing: AtomicBool::new(false),
     });
-    Extension {
+    Some(Extension {
+        name: "rtk",
         command: hook(move |command| Arc::clone(&rtk).rewrite(command)),
         ..Extension::default()
-    }
+    })
 }
 
 struct Rtk {
     limit: Duration,
     cwd: PathBuf,
     env: Vec<(String, String)>,
-    /// rtk was not found: it is not looked for again.
-    missing: AtomicBool,
 }
 
 impl Rtk {
     async fn rewrite(self: Arc<Self>, command: String) -> String {
-        if !self.missing.load(Ordering::Relaxed) && self.takes(&command).await {
+        if self.takes(&command).await {
             format!("rtk {command}")
         } else {
             command
@@ -75,12 +74,7 @@ impl Rtk {
                 matches!(answer.status.code(), Some(0_i32 | 3_i32))
                     && answer.stdout.strip_prefix(b"rtk ") == Some(command.as_bytes())
             }
-            Ok(Err(error)) => {
-                let missing = error.kind() == io::ErrorKind::NotFound;
-                self.missing.store(missing, Ordering::Relaxed);
-                false
-            }
-            Err(_) => false,
+            Ok(Err(_)) | Err(_) => false,
         }
     }
 }
@@ -95,7 +89,7 @@ mod tests {
     };
 
     use super::{extension, within};
-    use crate::{Extension, Hook};
+    use crate::Hook;
 
     /// A `rtk` that answers `rewrite` as a test needs.
     const RTK: &str = r#"#!/bin/sh
@@ -136,16 +130,13 @@ exit 1
 
         /// The hook, with time for an answer even on a busy machine.
         fn hook(&self) -> Hook<String, String> {
-            self.hook_of(|cwd, env| within(Duration::from_secs(60), cwd, env))
+            let extension = within(Duration::from_secs(60), Path::new("/"), self.env());
+            extension.unwrap().command.unwrap()
         }
 
-        fn hook_of(
-            &self,
-            extension: impl FnOnce(&Path, Vec<(String, String)>) -> Extension,
-        ) -> Hook<String, String> {
+        fn env(&self) -> Vec<(String, String)> {
             let path = format!("{}:/usr/bin:/bin", self.0.display());
-            let env = vec![("PATH".to_owned(), path)];
-            extension(Path::new("/"), env).command.unwrap()
+            vec![("PATH".to_owned(), path)]
         }
     }
 
@@ -174,19 +165,19 @@ exit 1
     async fn a_command_stays_as_written_when_rtk_does_not_answer() {
         let bin = Bin::new("slow");
         bin.install_rtk();
+        let hook = extension(Path::new("/"), bin.env()).unwrap().command;
         let start = Instant::now();
-        assert_eq!(bin.hook_of(extension)("slow".to_owned()).await, "slow");
+        assert_eq!(hook.unwrap()("slow".to_owned()).await, "slow");
         assert!(start.elapsed() >= Duration::from_secs(2));
         assert!(start.elapsed() < Duration::from_secs(4));
     }
 
-    #[tokio::test]
-    async fn a_missing_rtk_is_not_looked_for_again() {
+    #[test]
+    fn a_missing_rtk_is_no_extension() {
         let bin = Bin::new("missing");
-        let hook = bin.hook();
-        assert_eq!(hook("asked".to_owned()).await, "asked");
+        assert!(extension(Path::new("/"), bin.env()).is_none());
+        assert!(extension(Path::new("/"), Vec::new()).is_none());
         bin.install_rtk();
-        assert_eq!(hook("asked".to_owned()).await, "asked");
-        assert_eq!(bin.hook()("asked".to_owned()).await, "rtk asked");
+        assert!(extension(Path::new("/"), bin.env()).is_some());
     }
 }
