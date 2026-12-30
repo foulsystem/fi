@@ -4,14 +4,16 @@
 
 //! Text made safe to draw, and wrapped into the rows of the conversation.
 
-use std::{iter::Peekable, str::Chars};
+use std::{iter::Peekable, ops::Range, str::Chars};
 
 use ratatui::{
-    style::{Color, Style},
+    style::{Color, Modifier, Style},
     text::Span,
 };
 use unicode_segmentation::UnicodeSegmentation as _;
 use unicode_width::UnicodeWidthStr as _;
+
+use crate::theme;
 
 /// `text` without what a terminal would obey: no escape sequence and no control character but
 /// `\n`. A tab is three spaces.
@@ -185,14 +187,14 @@ impl Frame {
         self.width.saturating_sub(PADDING * 2).max(1)
     }
 
-    /// Adds the rows of `line`, cleaned and wrapped, to `rows`.
+    /// Adds the rows of `line`, cleaned and wrapped, its URLs coloured, to `rows`.
     pub(crate) fn wrap(self, line: &Line, rows: &mut Vec<Row>) {
         let text: Vec<(String, Style)> = line
             .spans
             .iter()
             .map(|span| (clean(&span.content).replace('\n', ""), span.style))
             .collect();
-        let cells: Vec<(&str, Style, usize)> = text
+        let mut cells: Vec<(&str, Style, usize)> = text
             .iter()
             .flat_map(|&(ref content, style)| {
                 content
@@ -200,6 +202,7 @@ impl Frame {
                     .map(move |grapheme| (grapheme, style, grapheme.width()))
             })
             .collect();
+        color_urls(&mut cells);
         let mut start = 0;
         let mut joint = Joint::Line;
         loop {
@@ -226,6 +229,70 @@ impl Frame {
             joint = after;
         }
     }
+}
+
+/// Colours the URLs of `cells`. The parser of Markdown may cut one into several spans, so they are
+/// looked for in the whole line.
+fn color_urls(cells: &mut [(&str, Style, usize)]) {
+    let text: String = cells.iter().map(|&(grapheme, _, _)| grapheme).collect();
+    let mut urls = urls(&text).into_iter().peekable();
+    let mut at = 0;
+    for &mut (grapheme, ref mut style, _) in cells {
+        while urls.next_if(|url| url.end <= at).is_some() {}
+        let Some(url) = urls.peek() else {
+            return;
+        };
+        if url.contains(&at) {
+            *style = style.fg(theme::MD_LINK).add_modifier(Modifier::UNDERLINED);
+        }
+        at += grapheme.len();
+    }
+}
+
+/// Where the URLs of `text` are, in bytes.
+fn urls(text: &str) -> Vec<Range<usize>> {
+    let mut urls = Vec::new();
+    let mut from = 0;
+    while let Some(rest) = text.get(from..)
+        && let Some(at) = rest.find("http")
+    {
+        let start = from + at;
+        let found = rest.get(at..).unwrap_or_default();
+        let url = without_punctuation(found.split(ends_url).next().unwrap_or_default());
+        let address = url
+            .strip_prefix("https://")
+            .or_else(|| url.strip_prefix("http://"));
+        from = start + "http".len();
+        if address.is_some_and(|address| !address.is_empty()) {
+            from = start + url.len();
+            urls.push(start..from);
+        }
+    }
+    urls
+}
+
+/// Whether `c` cannot be in a URL. A backslash starts an escape in the string that holds one.
+fn ends_url(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '<' | '>' | '"' | '`' | '\\')
+}
+
+/// `url` without the end that belongs to the sentence around it.
+fn without_punctuation(mut url: &str) -> &str {
+    let unopened =
+        |url: &str, open: char, close: char| url.matches(close).count() > url.matches(open).count();
+    while let Some((last, c)) = url.char_indices().next_back() {
+        let cut = match c {
+            '.' | ',' | ';' | ':' | '!' | '?' | '\'' => true,
+            ')' => unopened(url, '(', ')'),
+            ']' => unopened(url, '[', ']'),
+            _ => false,
+        };
+        if !cut {
+            break;
+        }
+        url = url.get(..last).unwrap_or_default();
+    }
+    url
 }
 
 /// Where the row that starts at `start` ends, where the next one starts, and how it continues.
@@ -297,7 +364,8 @@ pub(crate) fn truncate(text: &str, width: usize) -> String {
 mod tests {
     use ratatui::style::Style;
 
-    use super::{Frame, Joint, Line, clean, truncate};
+    use super::{Frame, Joint, Line, clean, truncate, urls};
+    use crate::theme;
 
     #[test]
     fn nothing_a_terminal_obeys_is_left() {
@@ -366,6 +434,45 @@ mod tests {
         assert_eq!(texts("one twothree", 9), ["one", "twothre", "e"]);
         // A space at the start of the row is no place to cut.
         assert_eq!(texts(" abcdefgh", 7), [" abcd", "efgh"]);
+    }
+
+    #[test]
+    fn a_url_ends_before_what_is_not_its_own() {
+        for (text, found) in [
+            ("(see https://a.b/c).", vec!["https://a.b/c"]),
+            ("https://a.b/A_(b)", vec!["https://a.b/A_(b)"]),
+            ("[http://a.b/x[1]], é", vec!["http://a.b/x[1]"]),
+            ("'https://a.b?c=d#e'!", vec!["https://a.b?c=d#e"]),
+            (r#"{"a":"https://a.b\n"}"#, vec!["https://a.b"]),
+            ("<https://a.b> `http://c`", vec!["https://a.b", "http://c"]),
+            ("http https:// http://. httphttp://a", vec!["http://a"]),
+            ("ftp://a.b a.b/c", vec![]),
+        ] {
+            let urls: Vec<&str> = urls(text)
+                .into_iter()
+                .map(|url| text.get(url).unwrap())
+                .collect();
+            assert_eq!(urls, found, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_url_is_coloured_on_each_of_its_rows() {
+        let mut rows = Vec::new();
+        let frame = Frame {
+            width: 12,
+            bg: None,
+        };
+        let line = Line::styled("é https://a.b/cde f", Style::new());
+        frame.wrap(&line, &mut rows);
+        let coloured: Vec<&str> = rows
+            .iter()
+            .flat_map(|row| &row.spans)
+            .filter(|span| span.style.fg == Some(theme::MD_LINK))
+            .map(|span| &*span.content)
+            .collect();
+        assert_eq!(coloured.concat(), "https://a.b/cde");
+        assert!(coloured.len() > 1, "{coloured:?}");
     }
 
     #[test]
