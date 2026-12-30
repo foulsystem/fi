@@ -128,6 +128,7 @@ fn each_price_is_of_one_model_and_size() {
 /// The details of a model that fi can use.
 fn details() -> serde_json::Value {
     json!({
+        "id": "claude-sonnet-5-6",
         "max_tokens": 128_000_i32,
         "capabilities": {
             "effort": { "supported": true },
@@ -141,6 +142,7 @@ fn a_model_is_usable_with_all_that_every_request_asks_for() {
     let usable = |details: serde_json::Value| Anthropic::usable(&to_raw_value(&details).unwrap());
     assert!(usable(details()));
     for (field, without) in [
+        ("/id", json!("claude-sonnet-5")),
         ("/max_tokens", json!(127_999_i32)),
         ("/capabilities/effort/supported", json!(false)),
         (
