@@ -19,7 +19,7 @@ use crate::{
     block::{Body, Detail, Look},
     footer::{Footer, Totals},
     list::Picker,
-    menu::{Action, COMMANDS, Menu, SIDE, Word},
+    menu::{self, Action, Menu, SIDE, Word},
     prompt::Prompt,
     review::Review,
     search::Search,
@@ -653,20 +653,25 @@ impl App {
         if trimmed.is_empty() {
             return Vec::new();
         }
-        if let Some(question) = side_question(trimmed) {
-            let question = question.to_owned();
-            self.prompt.submit();
-            return self.ask_side(question);
-        }
-        if let Some(named) = COMMANDS.iter().find(|named| named.name == trimmed)
-            && let Action::Ask(ref command) = named.action
-        {
+        if let Some((named, argument)) = menu::named(trimmed) {
             if named.waits && self.working.is_some() {
                 self.notice(BUSY);
                 return Vec::new();
             }
-            self.prompt.clear();
-            return self.ask(command.clone());
+            match named.action {
+                Action::Ask(ref command) => {
+                    self.prompt.clear();
+                    return self.ask(command.clone());
+                }
+                Action::Side => {
+                    self.prompt.submit();
+                    return self.ask_side(argument.to_owned());
+                }
+                Action::Effort => {
+                    self.prompt.clear();
+                    return self.ask_effort(argument);
+                }
+            }
         }
         self.transcript.follow();
         if let Some((command, told)) = shell(trimmed) {
@@ -681,6 +686,21 @@ impl App {
         self.close_menu();
         self.picker = Picker::of(&command);
         vec![Effect::Command(command)]
+    }
+
+    /// Changes the effort to the one called `name`. Without one, opens the list of them.
+    fn ask_effort(&mut self, name: &str) -> Vec<Effect> {
+        if name.is_empty() {
+            self.picker = Some(Picker::efforts(self.footer.effort));
+            return Vec::new();
+        }
+        let mut efforts = Effort::ALL.into_iter();
+        if let Some(effort) = efforts.find(|effort| effort.name().eq_ignore_ascii_case(name)) {
+            return self.set_effort(effort);
+        }
+        let names = Effort::ALL.map(Effort::name).join(", ");
+        self.notice(format!("no effort is called {name}: choose one of {names}"));
+        Vec::new()
     }
 
     /// Asks `question` beside the conversation. Without one, shows the last one again.
@@ -727,6 +747,9 @@ impl App {
         }
         if let Some(ref prompt) = picked.prompt {
             self.prompt.prepend(prompt);
+        }
+        if let Some(Command::Effort(effort)) = picked.command {
+            return self.set_effort(effort);
         }
         picked.command.map(Effect::Command).into_iter().collect()
     }
@@ -819,15 +842,20 @@ impl App {
         Vec::new()
     }
 
+    /// Goes to the effort above, and from the most to the least.
     fn next_effort(&mut self) -> Vec<Effect> {
-        self.footer.effort = match self.footer.effort {
-            Effort::Low => Effort::Medium,
-            Effort::Medium => Effort::High,
-            Effort::High => Effort::Xhigh,
-            Effort::Xhigh => Effort::Max,
-            Effort::Max => Effort::Low,
-        };
-        vec![Effect::Command(Command::Effort(self.footer.effort))]
+        let mut efforts = Effort::ALL.into_iter().cycle();
+        let current = self.footer.effort;
+        let next = efforts
+            .find(|&effort| effort == current)
+            .and(efforts.next());
+        next.map_or_else(Vec::new, |effort| self.set_effort(effort))
+    }
+
+    /// Takes `effort` from the next prompt on.
+    fn set_effort(&mut self, effort: Effort) -> Vec<Effect> {
+        self.footer.effort = effort;
+        vec![Effect::Command(Command::Effort(effort))]
     }
 
     fn copy_answer(&mut self) -> Vec<Effect> {
@@ -1022,12 +1050,6 @@ impl App {
         }
         Vec::new()
     }
-}
-
-/// The question after [`SIDE`] in `text`, which may be empty. None for any other text.
-fn side_question(text: &str) -> Option<&str> {
-    let rest = text.strip_prefix(SIDE)?;
-    (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| rest.trim())
 }
 
 /// The command of the user in `text`, and whether the model is told of it.

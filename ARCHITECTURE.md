@@ -1018,7 +1018,7 @@ What pi does not have:
 - **Side question.** `/btw …` is answered from the context of the session, also while fi works, and is not stored in it. The request has the same start as the others, tools included, so that it reads the cache; a call in the answer is not run. Only its cost is stored, as a request with the purpose `btw`.
 - **Context.** `/context` shows what fills it, by file and by command, and the size a compaction would leave. The parts are estimates, scaled to what the provider counted.
 
-As in pi, `/resume` opens another session, without sending anything until the next message, `/tree` goes back to any entry of this one, and `/model` changes the model from the next prompt on. A message of the user that is gone back to returns to the prompt, to be changed. Only models that take what fi always sends are listed.
+As in pi, `/resume` opens another session, without sending anything until the next message, `/tree` goes back to any entry of this one, `/model` changes the model from the next prompt on, and `/thinking` the effort, as Shift+Tab does. A message of the user that is gone back to returns to the prompt, to be changed. Only models that take what fi always sends are listed.
 
 Going back in the tree does not change files: it could overwrite what the user did meanwhile. The shell keeps its state too.
 

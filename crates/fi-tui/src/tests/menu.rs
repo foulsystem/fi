@@ -44,16 +44,17 @@ fn a_slash_lists_the_commands_with_what_they_do() {
     assert_eq!(
         rows(&mut window),
         [
-            "→ /new      start a new session",
-            "/resume   carry on with another session",
-            "/tree     go back to a point of the session",
-            "/review   see what changed in the files",
-            "/model    choose the model",
-            "/compact  compact the conversation now",
-            "/context  see what fills the context",
-            "/table    scroll and sort a result",
-            "/btw      ask a question beside the work",
-            "/quit     quit fi",
+            "→ /new       start a new session",
+            "/resume    carry on with another session",
+            "/tree      go back to a point of the session",
+            "/review    see what changed in the files",
+            "/model     choose the model",
+            "/thinking  choose the effort",
+            "/compact   compact the conversation now",
+            "/context   see what fills the context",
+            "/table     scroll and sort a result",
+            "/btw       ask a question beside the work",
+            "/quit      quit fi",
         ]
     );
     let mut narrow = Window::new(30, 24);
@@ -61,16 +62,17 @@ fn a_slash_lists_the_commands_with_what_they_do() {
     assert_eq!(
         rows(&mut narrow),
         [
-            "→ /new      start a new ses...",
-            "/resume   carry on with a...",
-            "/tree     go back to a po...",
-            "/review   see what change...",
-            "/model    choose the model",
-            "/compact  compact the con...",
-            "/context  see what fills ...",
-            "/table    scroll and sort...",
-            "/btw      ask a question ...",
-            "/quit     quit fi",
+            "→ /new       start a new se...",
+            "/resume    carry on with ...",
+            "/tree      go back to a p...",
+            "/review    see what chang...",
+            "/model     choose the model",
+            "/thinking  choose the effort",
+            "/compact   compact the co...",
+            "/context   see what fills...",
+            "/table     scroll and sor...",
+            "/btw       ask a question...",
+            "/quit      quit fi",
         ]
     );
 }
