@@ -8,7 +8,8 @@
 //! without a word, `call` makes a call that never ends, `burst` says much in a short time, and
 //! after `hold` the program does not end the UI when the user quits. A command of the user ends at
 //! once, there is one file for `@`, the tree has two messages and the review one file, whose
-//! comments get a short answer. `SIGTERM` ends the UI, as in fi.
+//! comments get a short answer. A side question gets a short answer, the context has two rows and
+//! there is one table. `SIGTERM` ends the UI, as in fi.
 #![expect(
     clippy::unwrap_used,
     clippy::panic,
@@ -21,7 +22,10 @@ use std::{
 };
 
 use fi_core::{Call, CallId, Content, Entry, Event};
-use fi_tui::{Command, Footer, ReviewFile, ReviewKind, ReviewLine, ReviewSign, TreeEntry, Update};
+use fi_tui::{
+    Command, ContextRow, Footer, ReviewFile, ReviewKind, ReviewLine, ReviewSign, SideNews,
+    TableCell, TableData, TreeEntry, Update,
+};
 use serde_json::value::RawValue;
 use tokio::{
     signal::unix::{SignalKind, signal},
@@ -75,6 +79,34 @@ fn review() -> Update {
             line(ReviewSign::Removed, "the old line"),
             line(ReviewSign::Added, "the new line"),
         ]]),
+    }])
+}
+
+/// Two rows, of which the second is the smaller.
+fn context() -> Update {
+    let row = |name: &str, tokens| ContextRow {
+        name: name.to_owned(),
+        tokens,
+        entries: 1,
+    };
+    Update::Context {
+        rows: vec![row("nu: scripted call", 3000), row("system prompt", 1000)],
+        compaction: Some(500),
+    }
+}
+
+/// A table of one column, the larger number first.
+fn table() -> Update {
+    let cell = |text: &str, order| {
+        Some(TableCell {
+            text: text.to_owned(),
+            order,
+        })
+    };
+    Update::Tables(vec![TableData {
+        command: "scripted table".to_owned(),
+        columns: vec!["size".to_owned()],
+        rows: vec![vec![cell("20 kB", 1)], vec![cell("3 kB", 0)]],
     }])
 }
 
@@ -147,6 +179,12 @@ async fn main() {
                 Some(Command::Files) => say(Update::Files(vec!["scripted.txt".to_owned()])),
                 Some(Command::Tree) => say(tree()),
                 Some(Command::Review) => say(review()),
+                Some(Command::Side { id, question }) => say(Update::Side {
+                    id,
+                    news: SideNews::Answer(format!("beside {question}")),
+                }),
+                Some(Command::Context) => say(context()),
+                Some(Command::Tables) => say(table()),
                 Some(Command::Branch(to)) => say(Update::Notice(format!("went to {to:?}"))),
                 Some(_) => {}
             },

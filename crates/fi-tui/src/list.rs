@@ -2,8 +2,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! What takes the place of the prompt while it is open: the tree of the session, and the list of
-//! sessions and of models, which are one [`List`].
+//! What takes the place of the prompt while it is open: the tree of the session, a side question, the
+//! tables, and the list of sessions, of models and of what fills the context, which are one
+//! [`List`].
 
 use std::time::{Duration, SystemTime};
 
@@ -20,6 +21,9 @@ use unicode_width::UnicodeWidthStr as _;
 
 use crate::{
     Command,
+    footer::short,
+    side::Side,
+    table::Tables,
     text::{self, truncate},
     theme,
     tree::Tree,
@@ -65,12 +69,33 @@ pub struct ModelRow {
     pub current: bool,
 }
 
+/// What one thing takes of the context, as the list of them shows it.
+#[derive(Debug, Clone)]
+pub struct ContextRow {
+    /// What it is.
+    pub name: String,
+    /// Its tokens. Those of all rows are what the context has.
+    pub tokens: u64,
+    /// How many entries it is made of: none for what is not stored as entries.
+    pub entries: usize,
+}
+
+/// A row of the context and what all rows take.
+#[derive(Debug)]
+pub(crate) struct Held {
+    row: ContextRow,
+    total: u64,
+}
+
 /// Something that is open in place of the prompt.
 #[derive(Debug)]
 pub(crate) enum Picker {
     Sessions(List<SessionRow>),
     Models(List<ModelRow>),
+    Context(List<Held>),
     Tree(Box<Tree>),
+    Side(Box<Side>),
+    Tables(Box<Tables>),
 }
 
 /// How a picker ends.
@@ -122,8 +147,13 @@ impl Picker {
         match *command {
             Command::Sessions => Some(Self::Sessions(List::default())),
             Command::Models => Some(Self::Models(List::default())),
+            Command::Context => Some(Self::Context(List::default())),
             Command::Tree => Some(Self::Tree(Box::default())),
-            Command::Send(_)
+            // Those open with what they are of.
+            Command::Side { .. }
+            | Command::Tables
+            | Command::StopSide
+            | Command::Send(_)
             | Command::SendAtEnd(_)
             | Command::TakeBack
             | Command::Stop
@@ -144,13 +174,31 @@ impl Picker {
     /// Takes a key. `Some` once it is done with.
     pub(crate) fn key(&mut self, key: KeyEvent) -> Option<Picked> {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        if key.code == KeyCode::Esc
+            && let Self::Tables(ref mut tables) = *self
+            && tables.back()
+        {
+            return None;
+        }
         if key.code == KeyCode::Esc || (key.code == KeyCode::Char('c') && control) {
+            if let Self::Side(ref mut side) = *self {
+                return Some(side.close());
+            }
             return Some(Picked::default());
         }
         match *self {
             Self::Sessions(ref mut list) => list.key(key),
             Self::Models(ref mut list) => list.key(key),
+            Self::Context(ref mut list) => list.key(key),
             Self::Tree(ref mut tree) => tree.key(key),
+            Self::Side(ref mut side) => {
+                side.key(key);
+                None
+            }
+            Self::Tables(ref mut tables) => {
+                tables.key(key);
+                None
+            }
         }
     }
 
@@ -160,7 +208,10 @@ impl Picker {
         match *self {
             Self::Sessions(ref mut list) => list.typed(|query| query.push_str(&text)),
             Self::Models(ref mut list) => list.typed(|query| query.push_str(&text)),
+            Self::Context(ref mut list) => list.typed(|query| query.push_str(&text)),
             Self::Tree(ref mut tree) => tree.typed(|query| query.push_str(&text)),
+            // Nothing is typed there.
+            Self::Side(_) | Self::Tables(_) => {}
         }
     }
 
@@ -171,15 +222,23 @@ impl Picker {
         height: u16,
         wall: SystemTime,
     ) -> Vec<Line<'static>> {
-        // A list takes half of the window, the tree two thirds.
+        // A list takes half of the window, the others two thirds.
         let most = |of: u16| usize::from(of.saturating_sub(AROUND).max(1));
+        let two_thirds = height.saturating_sub(height.div_ceil(3));
         match *self {
             Self::Sessions(ref mut list) => list.lines(width, most(height / 2), wall),
             Self::Models(ref mut list) => list.lines(width, most(height / 2), wall),
-            Self::Tree(ref mut tree) => {
-                let two_thirds = height.saturating_sub(height.div_ceil(3));
-                tree.lines(width, most(two_thirds))
+            // It has a line under its title.
+            Self::Context(ref mut list) => {
+                list.lines(width, most((height / 2).saturating_sub(1)), wall)
             }
+            Self::Tree(ref mut tree) => tree.lines(width, most(two_thirds)),
+            // Around its rows: the two borders, the title and the keys.
+            Self::Side(ref mut side) => {
+                let rows = usize::from(two_thirds.saturating_sub(AROUND - 1).max(1));
+                side.lines(width, rows)
+            }
+            Self::Tables(ref mut tables) => tables.lines(width, most(two_thirds)),
         }
     }
 }
@@ -187,6 +246,8 @@ impl Picker {
 /// The lines every picker is made of.
 pub(crate) struct Panel<'a> {
     pub(crate) title: &'a str,
+    /// What is said below the title.
+    pub(crate) note: Option<&'a str>,
     pub(crate) query: &'a str,
     /// How many rows there are.
     pub(crate) count: usize,
@@ -211,10 +272,9 @@ impl Panel<'_> {
         let title = Style::new().fg(theme::TEXT).add_modifier(Modifier::BOLD);
         let query = truncate(&format!("> {}", self.query), width.saturating_sub(1));
         let cursor = Span::styled(" ", Style::new().add_modifier(Modifier::REVERSED));
-        let mut lines = vec![
-            line(self.title, title),
-            Line::from(vec![Span::raw(query), cursor]),
-        ];
+        let mut lines = vec![line(self.title, title)];
+        lines.extend(self.note.map(|note| line(note, muted)));
+        lines.push(Line::from(vec![Span::raw(query), cursor]));
         if self.count == 0 {
             lines.push(line(&format!("  {}", self.empty), muted));
         }
@@ -256,8 +316,8 @@ pub(crate) trait Item {
     /// The columns of its row.
     fn cells(&self, all: bool, wall: SystemTime) -> Vec<String>;
 
-    /// What taking it asks of fi.
-    fn take(&self) -> Command;
+    /// What taking it asks of fi, if anything.
+    fn take(&self) -> Option<Command>;
 }
 
 impl Item for SessionRow {
@@ -296,8 +356,8 @@ impl Item for SessionRow {
         cells
     }
 
-    fn take(&self) -> Command {
-        Command::Resume(self.id)
+    fn take(&self) -> Option<Command> {
+        Some(Command::Resume(self.id))
     }
 }
 
@@ -334,8 +394,88 @@ impl Item for ModelRow {
         ]
     }
 
-    fn take(&self) -> Command {
-        Command::Model(self.id.clone())
+    fn take(&self) -> Option<Command> {
+        Some(Command::Model(self.id.clone()))
+    }
+}
+
+impl Item for Held {
+    const KEYS: &'static str = "↑↓ move  enter/esc close";
+
+    fn title(_: bool) -> &'static str {
+        "Context"
+    }
+
+    fn same(&self, other: &Self) -> bool {
+        self.row.name == other.row.name
+    }
+
+    fn current(&self) -> bool {
+        false
+    }
+
+    fn words(&self) -> String {
+        text::line(&self.row.name)
+    }
+
+    fn listed(&self) -> bool {
+        true
+    }
+
+    fn cells(&self, _: bool, _: SystemTime) -> Vec<String> {
+        let ContextRow {
+            ref name,
+            tokens,
+            entries,
+        } = self.row;
+        let share = match percent(tokens, self.total) {
+            0 if tokens > 0 => "<1%".to_owned(),
+            share => format!("{share}%"),
+        };
+        let entries = match entries {
+            0 => String::new(),
+            1 => "1 entry".to_owned(),
+            count => format!("{count} entries"),
+        };
+        vec![text::line(name), short(tokens), share, entries]
+    }
+
+    fn take(&self) -> Option<Command> {
+        None
+    }
+}
+
+/// `part` of `whole` in hundredths, rounded.
+fn percent(part: u64, whole: u64) -> u64 {
+    part.saturating_mul(100)
+        .saturating_add(whole / 2)
+        .checked_div(whole)
+        .unwrap_or(0)
+}
+
+/// The title of a list and what is said below it, in place of those of its items.
+#[derive(Debug)]
+struct Heading {
+    title: String,
+    note: Option<String>,
+}
+
+impl List<Held> {
+    /// Takes what fills a context that is compacted above `limit`, and what a compaction would
+    /// leave of it.
+    pub(crate) fn hold(&mut self, rows: Vec<ContextRow>, compaction: Option<u64>, limit: u64) {
+        let total = rows.iter().map(|row| row.tokens).sum::<u64>();
+        let share = total.saturating_mul(100).checked_div(limit).unwrap_or(0);
+        self.heading = Some(Heading {
+            title: format!(
+                "Context: {} of {} (auto), {share}%",
+                short(total),
+                short(limit)
+            ),
+            note: compaction.map(|tokens| format!("a compaction now: about {}", short(tokens))),
+        });
+        let rows = rows.into_iter().map(|row| Held { row, total });
+        self.fill(rows.collect(), false);
     }
 }
 
@@ -352,6 +492,7 @@ fn age(ago: Duration) -> String {
 /// Rows of which one is taken, filtered by what is typed.
 #[derive(Debug)]
 pub(crate) struct List<T> {
+    heading: Option<Heading>,
     rows: Vec<T>,
     /// More rows are to come.
     loading: bool,
@@ -369,6 +510,7 @@ pub(crate) struct List<T> {
 impl<T> Default for List<T> {
     fn default() -> Self {
         Self {
+            heading: None,
             rows: Vec::new(),
             loading: true,
             all: false,
@@ -453,7 +595,7 @@ impl<T: Item> List<T> {
                 let row = self.rows.get(*self.shown.get(self.selected)?)?;
                 // The current one only closes the list.
                 return Some(Picked {
-                    command: (!row.current()).then(|| row.take()),
+                    command: (!row.current()).then(|| row.take()).flatten(),
                     prompt: None,
                 });
             }
@@ -486,8 +628,10 @@ impl<T: Item> List<T> {
         if let Some(first) = widths.first_mut() {
             *first = (*first).min(width.saturating_sub(4 + others).max(LEAST));
         }
+        let heading = self.heading.as_ref();
         let panel = Panel {
-            title: T::title(self.all),
+            title: heading.map_or_else(|| T::title(self.all), |heading| &heading.title),
+            note: heading.and_then(|heading| heading.note.as_deref()),
             query: &self.query,
             count: rows.len(),
             selected: self.selected,

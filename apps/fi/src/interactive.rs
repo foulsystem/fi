@@ -7,6 +7,7 @@
 
 mod review;
 mod shell;
+mod side;
 
 use std::{
     fs,
@@ -21,14 +22,17 @@ use fi_anthropic::{Anthropic, AnthropicError};
 use fi_core::{
     Catalog as _, Cost, Effort, Entry, Event, Journal as _, Model, Outcome, Provider as _,
 };
-use fi_runtime::{Extended, Limits, Message, Queue, Toolbox, Trust, User, When};
+use fi_runtime::{Extended, Found, Limits, Message, Queue, TableError, Toolbox, Trust, User, When};
 use fi_store::{Session, Store, StoreError};
-use fi_tui::{Command, Footer, ModelRow, SessionRow, TreeEntry, Update};
+use fi_tui::{
+    Command, ContextRow, Footer, ModelRow, SessionRow, SideNews, TableCell, TableData, TreeEntry,
+    Update,
+};
 use ignore::WalkBuilder;
 use tokio::{
     sync::{
         mpsc::{self, UnboundedReceiver, UnboundedSender},
-        watch,
+        oneshot, watch,
     },
     task::{self, JoinError, JoinSet},
 };
@@ -47,6 +51,9 @@ const MOST_FILES: usize = 100_000;
 
 /// What the provider answers when asked for its models.
 type Listed = Result<Vec<Model>, AnthropicError>;
+
+/// The tables among the results of a session.
+type Read = Result<Vec<Found>, TableError>;
 
 /// What the UI starts with.
 pub(crate) struct Interactive {
@@ -82,12 +89,19 @@ struct Link {
     context: Option<u64>,
     /// When what the next request is sent after was last stored.
     stored: SystemTime,
-    /// The provider, as asked for its models: a copy, since the loop has the other one.
-    catalog: Anthropic,
+    /// The provider, as asked for its models and side questions: a copy, since the loop has the
+    /// other one.
+    beside: Anthropic,
     /// The question for the models, while it is not answered.
     listing: JoinSet<Listed>,
     /// The question for what changed in the files, while it is not answered.
     reviewing: JoinSet<review::Found>,
+    /// The results that are read for their tables, while they are.
+    reading: JoinSet<Read>,
+    /// The side questions that have not ended.
+    asking: JoinSet<side::Asked>,
+    /// Dropping it stops the last side question.
+    aside: Option<oneshot::Sender<()>>,
 }
 
 impl Link {
@@ -193,7 +207,7 @@ impl Link {
     /// Shows the stored models, and asks the provider for them unless it is being asked.
     fn list_models(&mut self) {
         if self.listing.is_empty() {
-            let catalog = self.catalog.clone();
+            let catalog = self.beside.clone();
             self.listing.spawn(async move { catalog.models().await });
         }
         self.models(true);
@@ -263,6 +277,107 @@ impl Link {
         if self.reviewing.is_empty() {
             self.reviewing.spawn(toolbox.review());
         }
+    }
+
+    /// Asks a side question of the session, at `effort` unless a prompt runs.
+    fn ask(&mut self, id: u64, text: String, effort: Option<Effort>) {
+        let Some(ref updates) = self.updates else {
+            return;
+        };
+        let snapshot = match self.store.snapshot(self.session) {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                let news = SideNews::Failed(described(&error));
+                return self.say(Update::Side { id, news });
+            }
+        };
+        let mut provider = self.beside.clone();
+        provider.set_model(self.footer.model.clone());
+        let question = side::Question {
+            session: self.session,
+            snapshot,
+            id,
+            text,
+            provider,
+            effort,
+        };
+        let (stop, stopped) = oneshot::channel();
+        self.aside = Some(stop);
+        self.asking
+            .spawn(side::ask(question, updates.downgrade(), stopped));
+    }
+
+    /// Stores what a side question cost, and says how it ended.
+    fn answered(&mut self, asked: Result<side::Asked, JoinError>) {
+        let asked = match asked {
+            Ok(asked) => asked,
+            Err(error) => return self.say(Update::Error(described(&error))),
+        };
+        if let Err(error) = self.store.side_tries(asked.session, &asked.tries) {
+            self.say(Update::Error(described(&error)));
+        }
+        if let Some(answer) = asked.answer {
+            let news = match answer {
+                Ok(answer) => SideNews::Answer(answer),
+                Err(error) => SideNews::Failed(described(&error)),
+            };
+            self.say(Update::Side { id: asked.id, news });
+        }
+        self.footer();
+    }
+
+    /// Stops the side question under way and stores what it cost.
+    async fn stop_asking(&mut self) {
+        self.aside = None;
+        while let Some(asked) = self.asking.join_next().await {
+            self.answered(asked);
+        }
+    }
+
+    /// Says what fills the context.
+    fn context(&self) {
+        let limit = self.limits().limit;
+        let update = self.store.snapshot(self.session).map(|snapshot| {
+            let filled = fi_runtime::filled(snapshot.preamble(), &snapshot.history, limit);
+            let rows = filled.rows.into_iter().map(|share| ContextRow {
+                name: share.name,
+                tokens: share.tokens,
+                entries: share.entries,
+            });
+            Update::Context {
+                rows: rows.collect(),
+                compaction: filled.compaction,
+            }
+        });
+        self.answer(update);
+    }
+
+    /// Reads the results for their tables, off this thread, unless that is being done already.
+    fn tables(&mut self) {
+        if !self.reading.is_empty() {
+            return;
+        }
+        match self.store.snapshot(self.session) {
+            Ok(snapshot) => {
+                self.reading.spawn_blocking(move || {
+                    fi_runtime::tables(&snapshot.history, &snapshot.directory)
+                });
+            }
+            Err(error) => self.say(Update::Error(described(&error))),
+        }
+    }
+
+    /// Shows the tables that were read.
+    fn read(&self, read: Result<Read, JoinError>) {
+        let update = match read {
+            Ok(Ok(found)) if found.is_empty() => {
+                Update::Notice("no result of nu is a table".to_owned())
+            }
+            Ok(Ok(found)) => Update::Tables(found.into_iter().map(table).collect()),
+            Ok(Err(error)) => Update::Error(described(&error)),
+            Err(error) => Update::Error(described(&error)),
+        };
+        self.say(update);
     }
 
     /// Shows how a command of the user ended.
@@ -386,9 +501,12 @@ pub(crate) async fn run(start: Interactive) -> Result<ExitCode, FiError> {
             limits: start.limits,
             context: None,
             stored: SystemTime::now(),
-            catalog: start.provider.clone(),
+            beside: start.provider.clone(),
             listing: JoinSet::new(),
             reviewing: JoinSet::new(),
+            reading: JoinSet::new(),
+            asking: JoinSet::new(),
+            aside: None,
         },
         place: start.place,
         provider: start.provider,
@@ -404,6 +522,7 @@ pub(crate) async fn run(start: Interactive) -> Result<ExitCode, FiError> {
     let id: i64 = app.session.id();
     // Ends the UI, before an error is written: it would be lost on the screen of the UI.
     app.link.updates = None;
+    app.link.stop_asking().await;
     app.shell.close().await;
     ui.await.map_err(FiError::Crashed)??;
     served?;
@@ -454,6 +573,14 @@ impl App {
                     self.link.say(review::update(found));
                     continue;
                 }
+                Some(read) = self.link.reading.join_next() => {
+                    self.link.read(read);
+                    continue;
+                }
+                Some(asked) = self.link.asking.join_next() => {
+                    self.link.answered(asked);
+                    continue;
+                }
                 command = self.commands.recv() => command,
             };
             match command {
@@ -476,6 +603,13 @@ impl App {
                 Some(Command::Model(model)) => self.link.model(model),
                 Some(Command::Tree) => self.link.answer(tree(&self.session)),
                 Some(Command::Review) => self.link.review(&self.toolbox),
+                Some(Command::Side { id, question }) => {
+                    let effort = self.link.footer.effort;
+                    self.link.ask(id, question, Some(effort));
+                }
+                Some(Command::StopSide) => self.link.aside = None,
+                Some(Command::Context) => self.link.context(),
+                Some(Command::Tables) => self.link.tables(),
                 Some(Command::Branch(to)) => {
                     if let Err(error) = self.branch(to) {
                         self.link.say(Update::Error(described(&error)));
@@ -561,6 +695,8 @@ impl App {
                     ran = shell.ended() => link.ran(ran),
                     Some(listed) = link.listing.join_next() => link.listed(listed),
                     Some(found) = link.reviewing.join_next() => link.say(review::update(found)),
+                    Some(read) = link.reading.join_next() => link.read(read),
+                    Some(asked) = link.asking.join_next() => link.answered(asked),
                     command = commands.recv(), if flow == Flow::Continue => {
                         flow = asked_while_working(command, link, toolbox, shell, queue, &cancel);
                     }
@@ -645,8 +781,11 @@ impl App {
         }
         self.shell.close().await;
         self.link.waiting(&self.queue, &self.shell);
-        // A review of the session that is left is not shown in the next one.
+        // What was asked of the session that is left is not shown in the next one.
         self.link.reviewing = JoinSet::new();
+        self.link.reading = JoinSet::new();
+        self.link.stop_asking().await;
+        self.link.say(Update::SideForgotten);
         self.link.footer.model = kept.model;
         self.link.footer.effort = kept.effort;
         self.link.footer.directory = in_home(&self.place.cwd);
@@ -768,6 +907,24 @@ struct Next {
     said: Vec<String>,
 }
 
+/// A table of a result, as the UI shows it.
+fn table(found: Found) -> TableData {
+    let rows = found.table.rows.into_iter().map(|row| {
+        let cells = row.into_iter().map(|cell| {
+            cell.map(|cell| TableCell {
+                text: cell.text,
+                order: cell.order,
+            })
+        });
+        cells.collect()
+    });
+    TableData {
+        command: found.command,
+        columns: found.table.columns,
+        rows: rows.collect(),
+    }
+}
+
 /// The entries of `session` on all its branches, as the UI shows them.
 fn tree(session: &Session) -> Result<Update, StoreError> {
     let records = session.entries()?.into_iter();
@@ -835,6 +992,10 @@ fn asked_while_working(
         Some(Command::Models) => link.list_models(),
         Some(Command::Model(model)) => link.model(model),
         Some(Command::Review) => link.review(toolbox),
+        Some(Command::Side { id, question }) => link.ask(id, question, None),
+        Some(Command::StopSide) => link.aside = None,
+        Some(Command::Context) => link.context(),
+        Some(Command::Tables) => link.tables(),
         Some(
             Command::Compact
             | Command::New

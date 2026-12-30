@@ -6,11 +6,13 @@
 
 use std::time::Duration;
 
-use diesel::{ExpressionMethods as _, QueryDsl as _, QueryResult, RunQueryDsl as _};
+use diesel::{
+    ExpressionMethods as _, QueryDsl as _, QueryResult, RunQueryDsl as _, SqliteConnection,
+};
 use fi_core::{Effort, Failure, Stop, ToolRun, Try};
 
 use super::{
-    FI, Journal, millis,
+    Database, FI, Journal, millis,
     schema::{request, session, tool_call},
 };
 use crate::StoreError;
@@ -33,47 +35,7 @@ impl Journal {
                     .first(connection)?;
                 for (index, made) in tries.iter().enumerate() {
                     let entry = head.filter(|_| replying == Some(index));
-                    let tokens = made.tokens;
-                    let count = |tokens: u64| i64::try_from(tokens).unwrap_or(i64::MAX);
-                    let miss = made.cache_miss.as_ref();
-                    diesel::insert_into(request::table)
-                        .values((
-                            (
-                                request::session.eq(self.session),
-                                request::entry.eq(entry),
-                                request::purpose.eq("turn"),
-                                request::provider.eq(made.provider.as_str()),
-                                request::subscription.eq(made.subscription),
-                                request::model.eq(&made.model),
-                                request::answered_by.eq(made.answered_by.as_deref()),
-                                request::effort.eq(made.effort.map(Effort::name)),
-                            ),
-                            (
-                                request::started_at.eq(millis(made.started_at)),
-                                request::first_token_ms.eq(made.first_token.map(lasted)),
-                                request::duration_ms.eq(lasted(made.duration)),
-                                request::stop.eq(made.ended.as_ref().ok().map(|&stop| word(stop))),
-                                request::error.eq(made.ended.as_ref().err().map(failed)),
-                                request::request_id.eq(made.request_id.as_deref()),
-                            ),
-                            (
-                                request::input.eq(tokens.map(|tokens| count(tokens.input))),
-                                request::output.eq(tokens.map(|tokens| count(tokens.output))),
-                                request::thinking
-                                    .eq(tokens.and_then(|tokens| tokens.thinking).map(count)),
-                                request::cache_read
-                                    .eq(tokens.map(|tokens| count(tokens.cache_read))),
-                                request::cache_write_5m
-                                    .eq(tokens.map(|tokens| count(tokens.cache_write_5m))),
-                                request::cache_write_1h
-                                    .eq(tokens.map(|tokens| count(tokens.cache_write_1h))),
-                                request::cache_miss.eq(miss.map(|miss| miss.reason.as_str())),
-                                request::cache_miss_tokens
-                                    .eq(miss.and_then(|miss| miss.tokens).map(count)),
-                            ),
-                            (request::fi_version.eq(FI), request::fi_commit.eq(commit)),
-                        ))
-                        .execute(connection)?;
+                    insert(connection, (self.session, entry, "turn"), commit, made)?;
                 }
                 QueryResult::Ok(())
             })
@@ -111,6 +73,68 @@ impl Journal {
             })
             .map_err(|source| StoreError::Append(source.into()))
     }
+}
+
+impl Database {
+    /// Stores the requests of a side question of `session`. No entry is theirs.
+    pub(crate) fn side_tries(&self, session: i64, tries: &[Try]) -> Result<(), StoreError> {
+        let commit = self.0.commit;
+        self.0
+            .get()
+            .immediate_transaction(|connection| {
+                for made in tries {
+                    insert(connection, (session, None, "btw"), commit, made)?;
+                }
+                QueryResult::Ok(())
+            })
+            .map_err(|source| StoreError::Append(source.into()))
+    }
+}
+
+/// Stores `made`, a request of a session for a purpose, and the entry it gave.
+fn insert(
+    connection: &mut SqliteConnection,
+    (session, entry, purpose): (i64, Option<i64>, &str),
+    commit: Option<&str>,
+    made: &Try,
+) -> QueryResult<()> {
+    let tokens = made.tokens;
+    let count = |tokens: u64| i64::try_from(tokens).unwrap_or(i64::MAX);
+    let miss = made.cache_miss.as_ref();
+    diesel::insert_into(request::table)
+        .values((
+            (
+                request::session.eq(session),
+                request::entry.eq(entry),
+                request::purpose.eq(purpose),
+                request::provider.eq(made.provider.as_str()),
+                request::subscription.eq(made.subscription),
+                request::model.eq(&made.model),
+                request::answered_by.eq(made.answered_by.as_deref()),
+                request::effort.eq(made.effort.map(Effort::name)),
+            ),
+            (
+                request::started_at.eq(millis(made.started_at)),
+                request::first_token_ms.eq(made.first_token.map(lasted)),
+                request::duration_ms.eq(lasted(made.duration)),
+                request::stop.eq(made.ended.as_ref().ok().map(|&stop| word(stop))),
+                request::error.eq(made.ended.as_ref().err().map(failed)),
+                request::request_id.eq(made.request_id.as_deref()),
+            ),
+            (
+                request::input.eq(tokens.map(|tokens| count(tokens.input))),
+                request::output.eq(tokens.map(|tokens| count(tokens.output))),
+                request::thinking.eq(tokens.and_then(|tokens| tokens.thinking).map(count)),
+                request::cache_read.eq(tokens.map(|tokens| count(tokens.cache_read))),
+                request::cache_write_5m.eq(tokens.map(|tokens| count(tokens.cache_write_5m))),
+                request::cache_write_1h.eq(tokens.map(|tokens| count(tokens.cache_write_1h))),
+                request::cache_miss.eq(miss.map(|miss| miss.reason.as_str())),
+                request::cache_miss_tokens.eq(miss.and_then(|miss| miss.tokens).map(count)),
+            ),
+            (request::fi_version.eq(FI), request::fi_commit.eq(commit)),
+        ))
+        .execute(connection)
+        .map(|_| ())
 }
 
 /// A duration, as the database keeps it: in milliseconds.

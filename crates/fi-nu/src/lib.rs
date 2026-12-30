@@ -11,6 +11,7 @@
 
 mod print;
 mod render;
+mod table;
 
 use std::{
     fs::File,
@@ -33,6 +34,8 @@ use nu_protocol::{
 };
 use rustix::process::{Pid, Signal, kill_process_group};
 use tokio::{sync::oneshot, time};
+
+pub use table::{Cell, TABLE_BYTES, Table, TableError, table};
 
 /// What a model must know to write Nushell: the description of a tool that runs it.
 pub const GUIDE: &str = include_str!("guide.md");

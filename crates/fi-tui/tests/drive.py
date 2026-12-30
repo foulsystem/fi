@@ -165,9 +165,31 @@ def a_command_of_the_user_and_the_menus():
     key("C-c")
     typed("/")
     shows("compact the conversation now")
-    for _ in range(6):
-        key("Down")
+    # Round to the last one, which quits.
+    key("Up")
     key("Enter")
+    ended(0)
+
+
+def a_side_question_the_context_and_a_table():
+    start()
+    send("/btw why")
+    shows("Side question")
+    shows("beside why")
+    key("Escape")
+    wait("the end of the side question", lambda: "Side question" not in screen())
+    send("/context")
+    shows("a compaction now: about 500")
+    shows("nu: scripted call")
+    key("Escape")
+    wait("the end of the context", lambda: "a compaction now" not in screen())
+    send("/table")
+    shows("Table 1 of 1: scripted table")
+    key("s")
+    wait("the smaller one first", lambda: screen().find("3 kB") < screen().find("20 kB"))
+    key("Escape")
+    wait("the end of the table", lambda: "Table 1 of 1" not in screen())
+    key("C-d")
     ended(0)
 
 
@@ -217,6 +239,7 @@ for scenario in (
     a_command_of_the_user_and_the_menus,
     the_tree_goes_to_a_message_and_another_is_sent,
     the_review_is_commented_and_sent,
+    a_side_question_the_context_and_a_table,
 ):
     scenario()
     print("ok:", scenario.__name__.replace("_", " "))

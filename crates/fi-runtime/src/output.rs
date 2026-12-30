@@ -16,6 +16,8 @@ const WHOLE: u64 = 16 * 1024;
 const HEAD: u64 = 4 * 1024;
 /// What is sent of its end.
 const TAIL: u64 = WHOLE - HEAD;
+/// What the line between the ends of a cut output says before the name of its file.
+const LEFT_OUT: &str = " bytes left out, all of it is in ";
 
 /// What the model reads of the output saved at `path`: all of it up to 16 KiB, else both its ends
 /// around a line that names the file. Only what is sent is read.
@@ -49,10 +51,18 @@ pub(crate) fn limited(path: &Path) -> io::Result<String> {
     let head = String::from_utf8_lossy(head);
     let newline = if head.ends_with('\n') { "" } else { "\n" };
     Ok(format!(
-        "{head}{newline}[… {left_out} bytes left out, all of it is in {} …]\n{}",
+        "{head}{newline}[… {left_out}{LEFT_OUT}{} …]\n{}",
         path.display(),
         String::from_utf8_lossy(tail)
     ))
+}
+
+/// The file that holds all of the output of which `sent` is what was sent, if it was cut.
+pub(crate) fn saved_at(sent: &str) -> Option<&Path> {
+    sent.lines().find_map(|line| {
+        let marker = line.strip_prefix("[… ")?.strip_suffix(" …]")?;
+        marker.split_once(LEFT_OUT).map(|(_, path)| Path::new(path))
+    })
 }
 
 /// At most `most` bytes of `file`, from where it is.

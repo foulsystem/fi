@@ -43,6 +43,8 @@ const RECALL: &str = "`recall 'regex'` searches earlier entries of this session,
                       sessions, and `recall --all 1253` shows an entry of any of them.";
 /// The line that ends the output of a cancelled command.
 pub(crate) const CANCELLED: &str = "cancelled by user";
+/// How the line that says the shell is new starts.
+const NEW_SHELL: &str = "new shell in ";
 
 /// Why a call gave no result of its own. The model reads it.
 #[derive(Debug, thiserror::Error)]
@@ -407,9 +409,8 @@ impl Toolbox {
         let (mut text, failed) = self.execute(nu, &source, Some(timeout), cancel).await?;
         if self.new_shell.swap(false, Ordering::Relaxed) {
             let cwd = self.workspace.directory().display();
-            text = format!(
-                "new shell in {cwd}: earlier variables, definitions and cd are gone\n{text}"
-            );
+            text =
+                format!("{NEW_SHELL}{cwd}: earlier variables, definitions and cd are gone\n{text}");
         }
         let mut output = reply(text, failed);
         output.content.extend(self.notes());
@@ -524,6 +525,12 @@ fn unwritten(note: Vec<String>) -> ToolOutput {
     let mut output = reply(why, true);
     output.content.extend(note.into_iter().map(Content::Text));
     output
+}
+
+/// What the command of `nu` printed, of the text sent for it: without the line on a new shell.
+pub(crate) fn printed(sent: &str) -> &str {
+    let rest = sent.starts_with(NEW_SHELL).then(|| sent.split_once('\n'));
+    rest.flatten().map_or(sent, |(_, rest)| rest)
 }
 
 /// What a tool that ran says.

@@ -157,9 +157,7 @@ fn store(
         entries = history.len()
     );
     let _entered = span.enter();
-    // A limit in tokens, taken as bytes, leaves a view far enough below it.
-    let max_bytes = usize::try_from(limit).map_or(MOST_BYTES, |limit| limit.min(MOST_BYTES));
-    let text = format!("{HEADER}\n{}", view(history, max_bytes));
+    let text = stored(history, limit);
     let bytes = text.len();
     session.append(&Entry::Compaction(Compaction::View(text)))?;
     span.record("bytes", bytes);
@@ -179,6 +177,13 @@ fn store(
     // The model no longer sees what it has read.
     toolbox.restore(&session.context()?);
     Ok(())
+}
+
+/// What a compaction of `history`, a whole session, stores under `limit`.
+pub(crate) fn stored(history: &[Record], limit: u64) -> String {
+    // A limit in tokens, taken as bytes, leaves a view far enough below it.
+    let max_bytes = usize::try_from(limit).map_or(MOST_BYTES, |limit| limit.min(MOST_BYTES));
+    format!("{HEADER}\n{}", view(history, max_bytes))
 }
 
 /// The text of `content`, or the type of a media.

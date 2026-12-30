@@ -107,8 +107,14 @@ fn estimate(entry: &Entry) -> Option<i64> {
         Entry::Compaction(Compaction::Native { ref native, .. }) => native.get().len(),
         Entry::Effort(_) => return None,
     };
+    i64::try_from(estimated_tokens(bytes)).ok()
+}
+
+/// About how many tokens a model reads in `bytes` of text: one for 2.24.
+#[must_use]
+pub fn estimated_tokens(bytes: usize) -> u64 {
     // 2.24 is 56 / 25.
-    i64::try_from(bytes.saturating_mul(25).div_ceil(56)).ok()
+    u64::try_from(bytes.saturating_mul(25).div_ceil(56)).unwrap_or(u64::MAX)
 }
 
 /// The bytes of `content`, or `None` with a media in it.

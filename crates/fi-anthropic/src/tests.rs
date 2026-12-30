@@ -197,8 +197,8 @@ fn bodies(mock: &MockHttpClient) -> Vec<Value> {
     mock.requests().iter().map(RecordedRequest::json).collect()
 }
 
-/// The messages of a request made from these entries.
-fn messages(entries: &[Entry]) -> Result<Value, AnthropicError> {
+/// The body of a request made from these entries.
+fn body(entries: &[Entry]) -> Result<Value, AnthropicError> {
     let preamble = Preamble {
         session: SESSION,
         system: "",
@@ -214,7 +214,12 @@ fn messages(entries: &[Entry]) -> Result<Value, AnthropicError> {
             tries: &Tries::default(),
         },
     )?;
-    Ok(serde_json::to_value(params).unwrap()["messages"].take())
+    Ok(serde_json::to_value(params).unwrap())
+}
+
+/// The messages of a request made from these entries.
+fn messages(entries: &[Entry]) -> Result<Value, AnthropicError> {
+    Ok(body(entries)?["messages"].take())
 }
 
 fn assistant(provider: &str, parts: Vec<Part>, native: &str) -> Entry {
@@ -319,6 +324,46 @@ async fn every_request_starts_with_the_one_before() {
         body["messages"][4],
         json!({"role": "system", "content": [], "output_config": {"effort": "low"}})
     );
+}
+
+#[tokio::test]
+async fn a_side_question_sends_the_next_request_and_the_question_after_it() {
+    let mock = MockHttpClient::new();
+    let mut journal = session();
+    two_calls(&mock, &mut journal).await;
+    let stored = journal.context().unwrap();
+    let said = |text: &str| Entry::User(vec![Content::Text(text.to_owned())]);
+    // The next request once a prompt has ended, and the one while it waits for the next response,
+    // which ends with the results.
+    let idle = [
+        stored.clone(),
+        vec![Entry::Effort(Effort::Low), said("again")],
+    ]
+    .concat();
+    let running = stored[..4].to_vec();
+    let asked_idle = [&idle[..idle.len() - 1], &[said("why?")]].concat();
+    let asked_running = [running.clone(), vec![said("why?")]].concat();
+    for (next, asked) in [(idle, asked_idle), (running, asked_running)] {
+        let (mut next, mut asked) = (body(&next).unwrap(), body(&asked).unwrap());
+        let (before, after) = (next["messages"].take(), asked["messages"].take());
+        assert_eq!(next.to_string(), asked.to_string());
+        let (before, after) = (before.as_array().unwrap(), after.as_array().unwrap());
+        let (last, before) = before.split_last().unwrap();
+        assert_eq!(
+            Value::from(after[..before.len()].to_vec()).to_string(),
+            Value::from(before.to_vec()).to_string()
+        );
+        let after = &after[before.len()];
+        assert_eq!(after["role"], last["role"]);
+        // The question takes the place of the prompt, or follows the results.
+        if last["content"][0]["type"] == "tool_result" {
+            let results = last["content"].as_array().unwrap();
+            assert_eq!(
+                after["content"].as_array().unwrap()[..results.len()],
+                *results
+            );
+        }
+    }
 }
 
 #[tokio::test]

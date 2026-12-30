@@ -5,6 +5,7 @@
 //! The UI as it is drawn, and what keys and news do to it.
 
 mod blocks;
+mod context;
 mod folds;
 mod keys;
 mod markdown;
@@ -15,6 +16,8 @@ mod review;
 mod scroll;
 mod search;
 mod shell;
+mod side;
+mod table;
 mod window;
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
