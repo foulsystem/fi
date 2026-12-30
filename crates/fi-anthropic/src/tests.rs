@@ -934,6 +934,30 @@ async fn a_compacted_session_sends_its_view_then_the_prompt() {
 }
 
 #[test]
+fn a_profile_of_ant_auth_login_is_found_by_name_or_as_the_active_one() {
+    use anthropic::credentials::profiles::ConfigDir;
+    let scratch = crate::login::tests::Scratch::new("profiles");
+    let dir = ConfigDir::new(&scratch.0);
+    assert!(!crate::is_profile(&dir, None));
+    std::fs::create_dir_all(scratch.0.join("configs")).unwrap();
+    std::fs::write(
+        scratch.0.join("configs/work.json"),
+        r#"{"authentication":{"type":"user_oauth","client_id":"c"}}"#,
+    )
+    .unwrap();
+    assert!(crate::is_profile(&dir, Some("work".to_owned())));
+    assert!(!crate::is_profile(&dir, Some("home".to_owned())));
+    // Without a name, the active profile is `default`.
+    assert!(!crate::is_profile(&dir, None));
+    std::fs::write(
+        scratch.0.join("configs/default.json"),
+        r#"{"authentication":{"type":"user_oauth","client_id":"c"}}"#,
+    )
+    .unwrap();
+    assert!(crate::is_profile(&dir, None));
+}
+
+#[test]
 fn a_client_needs_a_key_or_a_token() {
     let keyed = |builder: ClientBuilder| Anthropic::keyed(builder.build().unwrap(), "m").is_ok();
     assert!(keyed(Client::builder().api_key("k")));

@@ -226,6 +226,11 @@ fn has_profile() -> bool {
     let name: Option<String> = std::env::var("ANTHROPIC_PROFILE")
         .ok()
         .filter(|name| !name.trim().is_empty());
+    is_profile(&dir, name)
+}
+
+/// Whether `dir` holds the profile `name`, or the active one.
+fn is_profile(dir: &anthropic::credentials::profiles::ConfigDir, name: Option<String>) -> bool {
     match name.map_or_else(|| dir.active_profile(), Ok) {
         Ok(name) => dir.load(&name).is_ok(),
         Err(_) => false,
