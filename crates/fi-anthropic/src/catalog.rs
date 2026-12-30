@@ -50,10 +50,12 @@ impl Catalog for Anthropic {
     fn usable(details: &RawValue) -> bool {
         serde_json::from_str(details.get()).is_ok_and(
             |Details {
+                 id,
                  max_tokens,
                  capabilities,
              }| {
-                max_tokens >= MAX_TOKENS
+                !ONE_EFFORT.contains(&id.as_str())
+                    && max_tokens >= MAX_TOKENS
                     && capabilities.effort.supported
                     && capabilities.thinking.types.adaptive.supported
             },
@@ -61,9 +63,23 @@ impl Catalog for Anthropic {
     }
 }
 
+/// The models that refuse a change of effort inside a conversation, which the API does not say of
+/// them. All later ones take it.
+const ONE_EFFORT: [&str; 8] = [
+    "claude-fable-5",
+    "claude-mythos-5",
+    "claude-mythos-preview",
+    "claude-opus-4-6",
+    "claude-opus-4-7",
+    "claude-opus-4-8",
+    "claude-sonnet-4-6",
+    "claude-sonnet-5",
+];
+
 /// What [`Anthropic::usable`] reads of the details of a model: what every request asks for.
 #[derive(Deserialize)]
 struct Details {
+    id: String,
     max_tokens: i64,
     capabilities: Capabilities,
 }
