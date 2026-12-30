@@ -2,36 +2,19 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Claude, through the Messages API.
+//! Claude, through the Messages API. The modules follow the endpoints of its reference.
 
-mod catalog;
 mod claude_code;
 mod login;
-mod prices;
-mod request;
-mod response;
+mod messages;
+mod models;
 #[cfg(test)]
 mod tests;
 
-use std::{
-    error::Error,
-    iter,
-    time::{Duration, Instant},
-};
+use std::time::Duration;
 
-use anthropic::{
-    CallError, StreamError,
-    types::beta::messages::{
-        BetaContentBlockDelta, BetaMessage, BetaMessageStreamEvent, BetaStopReason,
-        MessageCreateParams,
-    },
-};
-use fi_core::{Entry, Event, Events, Failure, Provider, ProviderId, Request, ToolSpec, Try, Turn};
-use metrics::histogram;
+use fi_core::Entry;
 use serde::Deserialize;
-use tokio::time::sleep;
-use tracing::{info, warn};
-use uuid::Uuid;
 
 pub use crate::login::{Login, LoginError, Method};
 
@@ -42,13 +25,6 @@ pub const DEFAULT_MODEL: &str = "claude-opus-5-6";
 const ID: &str = "anthropic";
 /// The provider with a subscription. `native` is not sent back across the two.
 const LOGIN_ID: &str = "anthropic-login";
-
-/// The number of times a failed request is sent again.
-const MOST_RETRIES: u32 = 8;
-/// The longest wait before it is, when the API does not ask for one.
-const LONGEST_DELAY: u64 = 30;
-/// The longest wait the API may ask for.
-const LONGEST_WAIT: Duration = Duration::from_secs(60);
 
 /// How long the API keeps the prompt cache of a request.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -247,180 +223,6 @@ pub fn last_model<'a>(entries: impl DoubleEndedIterator<Item = &'a Entry>) -> Op
     })
 }
 
-impl Provider for Anthropic {
-    type Error = AnthropicError;
-
-    fn id(&self) -> ProviderId {
-        ProviderId::new(self.credential.id())
-    }
-
-    fn model(&self) -> &str {
-        &self.model
-    }
-
-    async fn turn(&self, request: Request<'_>, events: &Events) -> Result<Turn, AnthropicError> {
-        let session = request.preamble.session;
-        // The tools whose names the request changes.
-        let renamed: &[ToolSpec] = match self.credential {
-            Credential::Key => &[],
-            Credential::Login => request.preamble.tools,
-        };
-        let tries = request.tries;
-        // The one in force, which the request says where it changed.
-        let effort = request.entries.iter().rev().find_map(|entry| {
-            if let Entry::Effort(level) = *entry {
-                Some(level)
-            } else {
-                None
-            }
-        });
-        let params = request::params(self.credential, &self.model, self.cache, request)?;
-        let mut retried: u32 = 0;
-        let message = loop {
-            let sent = {
-                // Both credentials are one provider, told apart by `subscription`.
-                let subscription = self.subscription();
-                let mut running =
-                    tries.start(ProviderId::new(ID), subscription, &self.model, effort);
-                let sent = self
-                    .message(params.clone(), session, events, &mut running.record)
-                    .await;
-                running.record.ended = match sent {
-                    Ok(ref message) => {
-                        response::stop(message.stop_reason.as_ref().map(BetaStopReason::as_str))
-                            .or(Err(Failure::Broken))
-                    }
-                    Err(ref error) => Err(response::failure(error)),
-                };
-                sent
-            };
-            let error = match sent {
-                Ok(message) => break message,
-                Err(error) => error,
-            };
-            let Some((reason, asked)) = retryable(&error) else {
-                return Err(error);
-            };
-            let wait =
-                asked.unwrap_or_else(|| Duration::from_secs(LONGEST_DELAY.min(1_u64 << retried)));
-            if wait > LONGEST_WAIT {
-                return Err(AnthropicError::Wait {
-                    wait,
-                    source: Box::new(error),
-                });
-            }
-            if retried == MOST_RETRIES {
-                return Err(error);
-            }
-            // Nobody listening is not a reason to stop.
-            drop(events.send(Event::Retry { reason, wait }));
-            sleep(wait).await;
-            retried += 1;
-        };
-        response::turn(&message, events, renamed)
-    }
-}
-
-impl Anthropic {
-    /// One try: sends the request and reads the whole response. Puts in `record` what it learns
-    /// on the way.
-    async fn message(
-        &self,
-        params: MessageCreateParams,
-        session: Uuid,
-        events: &Events,
-        record: &mut Try,
-    ) -> Result<BetaMessage, AnthropicError> {
-        // fi retries the whole turn itself: the SDK does not retry a response that broke off.
-        let mut call = self
-            .client
-            .beta()
-            .messages()
-            .create_stream(params)
-            .max_retries(0);
-        if let Credential::Login = self.credential {
-            for (name, value) in claude_code::headers(session) {
-                call = call.header(name, value);
-            }
-        }
-        let mut start: Option<Instant> = Some(Instant::now());
-        let mut stream = call.accumulate().await.map_err(|error| {
-            let status: Option<u16> = error.status().map(|status| status.as_u16());
-            // Never the text of an error: the API may quote the request in it.
-            warn!(request_id = error.request_id(), status, "request failed");
-            record.request_id = error.request_id().map(str::to_owned);
-            AnthropicError::Request(error)
-        })?;
-        info!(request_id = stream.request_id(), "response");
-        let request_id: Option<String> = stream.request_id().map(str::to_owned);
-        record.request_id.clone_from(&request_id);
-        let status: Option<u16> = Some(stream.status().as_u16());
-        let broken = |error: StreamError| {
-            warn!(request_id = request_id.as_deref(), status, "request failed");
-            AnthropicError::Stream(error)
-        };
-        while let Some(event) = stream.try_next().await.map_err(&broken)? {
-            if (event.text_delta().is_some() || is_tool_input(&event))
-                && let Some(start) = start.take()
-            {
-                let first_token = start.elapsed();
-                histogram!("fi_first_token_seconds", "model" => self.model.clone())
-                    .record(first_token);
-                record.first_token = Some(first_token);
-            }
-            // The events that bring the tokens, so that a response that breaks off has them.
-            if matches!(
-                event,
-                BetaMessageStreamEvent::MessageStart(_) | BetaMessageStreamEvent::MessageDelta(_)
-            ) && let Some(message) = stream.message_so_far()
-            {
-                response::announced(record, message, self.cache);
-            }
-            if let Some(text) = event.text_delta() {
-                // Nobody listening is not a reason to stop.
-                drop(events.send(Event::Text(text.to_owned())));
-            }
-            if let Some(piece) = thinking(&event) {
-                drop(events.send(Event::Thinking(piece.to_owned())));
-            }
-        }
-        let message = stream.final_message().await.map_err(broken)?;
-        response::announced(record, &message, self.cache);
-        Ok(message)
-    }
-}
-
-/// What the user is told and how long the API asks to wait, when sending the request again may
-/// help.
-fn retryable(error: &AnthropicError) -> Option<(String, Option<Duration>)> {
-    let (retryable, asked): (bool, Option<Duration>) =
-        if let AnthropicError::Request(ref cause) = *error {
-            let asked = if let CallError::Api(ref api) = *cause {
-                api.retry_after()
-            } else {
-                None
-            };
-            (cause.is_retryable(), asked)
-        } else if let AnthropicError::Stream(ref cause) = *error {
-            let asked = if let StreamError::Event(ref event) = *cause {
-                event.retry_after()
-            } else {
-                None
-            };
-            (cause.is_retryable(), asked)
-        } else {
-            return None;
-        };
-    if !retryable {
-        return None;
-    }
-    let reason: Vec<String> =
-        iter::successors(Some::<&dyn Error>(error), |error| (*error).source())
-            .map(ToString::to_string)
-            .collect();
-    Some((reason.join(": "), asked))
-}
-
 /// `wait` in minutes, rounded up, such as `3 h 12 min`.
 fn spelled(wait: Duration) -> String {
     let minutes = wait.as_secs().div_ceil(60);
@@ -428,26 +230,5 @@ fn spelled(wait: Duration) -> String {
         (0, minutes) => format!("{minutes} min"),
         (hours, 0) => format!("{hours} h"),
         (hours, minutes) => format!("{hours} h {minutes} min"),
-    }
-}
-
-/// The piece of readable thinking the event brings, if it brings one.
-fn thinking(event: &BetaMessageStreamEvent) -> Option<&str> {
-    if let BetaMessageStreamEvent::ContentBlockDelta(ref event) = *event
-        && let BetaContentBlockDelta::Thinking(ref delta) = event.delta
-        && !delta.thinking.is_empty()
-    {
-        Some(&delta.thinking)
-    } else {
-        None
-    }
-}
-
-/// Whether the event brings a piece of the input of a tool.
-fn is_tool_input(event: &BetaMessageStreamEvent) -> bool {
-    if let BetaMessageStreamEvent::ContentBlockDelta(ref event) = *event {
-        matches!(event.delta, BetaContentBlockDelta::InputJson(_))
-    } else {
-        false
     }
 }

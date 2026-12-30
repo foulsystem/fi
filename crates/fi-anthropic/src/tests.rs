@@ -2,8 +2,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-mod catalog;
 mod claude_code;
+mod models;
 mod retries;
 mod tries;
 
@@ -26,10 +26,19 @@ use uuid::Uuid;
 
 use crate::{
     Anthropic, AnthropicError, CacheLifetime, Credential, DEFAULT_MODEL, ID, LOGIN_ID, Login,
-    last_model, request, response,
+    last_model,
+    messages::{request, response},
 };
 
 const SESSION: Uuid = Uuid::from_u128(0x6f1c_2b3a_0d4e_4f5a_8b6c_7d8e_9fa0_b1c2);
+
+/// The SDK chooses the version, so an update may change it. Before accepting a new one, read its
+/// migration guide, linked from <https://platform.claude.com/docs/en/api/versioning>, and continue
+/// an old session: its responses are sent back as the old version gave them.
+#[test]
+fn the_api_version_is_the_one_fi_was_written_for() {
+    assert_eq!(Client::API_VERSION, "2026-10-21");
+}
 
 /// Keeps the entries as JSON, as the store does, so that what is lost on the way shows.
 #[derive(Default)]

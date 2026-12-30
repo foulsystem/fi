@@ -600,7 +600,8 @@ Replay rule, in `fi-core`: an entry with the same `ProviderId` is sent as `nativ
 
 All of this section lives in `fi-anthropic`. No other crate knows a Claude header, model name or prompt block.
 
-- Beta Messages API through the SDK, streamed.
+- Beta Messages API through the SDK, streamed. The modules follow the endpoints of the API reference: `messages`, `models`.
+- API version `2026-10-21`, the only one the SDK has types for. A test fails when an update of the SDK changes it.
 - Retries are done by `fi-anthropic`, with those of the SDK turned off: the SDK does not show its waits, and does not retry a reply that broke while streaming. An error the SDK calls retryable is tried again up to 8 times, after 1 s, doubled each time up to 30 s, or after the delay the API asks for. When the API asks for more than 60 s, fi stops and says how long. Each wait is shown. Nothing of a broken reply is stored, and the next try prints its text from the start.
 - Default model `claude-opus-5-6`, adaptive thinking. It is asked for in readable form, `display: "summarized"`, which the newest models leave out otherwise. It goes out as events and stays in `native`; `parts` never holds it.
 - Effort: the first `Effort` entry of the context is the top-level value. A later one is a `system` message with empty `content` and `output_config.effort`, beta `mid-conversation-output-config-2026-07-01`.
