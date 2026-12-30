@@ -125,7 +125,7 @@ impl Anthropic {
             warn!(request_id = request_id.as_deref(), status, "request failed");
             AnthropicError::Stream(error)
         };
-        while let Some(event) = stream.try_next().await.map_err(&broken)? {
+        while let Some(event) = stream.try_next().await.map_err(broken)? {
             if (event.text_delta().is_some() || is_tool_input(&event))
                 && let Some(start) = start.take()
             {
