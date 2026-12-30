@@ -97,26 +97,27 @@ Left out on purpose: Polars and `http`, which fi's build does not include, and t
 
 ## NUON rather than TOON
 
-Confirmed by you on 2026-12-27. Token counts for nine real Nushell results:
+Confirmed by you on 2026-12-27. Counted again on 2026-12-30 with Claude's own tokenizer: `/v1/messages/count_tokens`, for Opus 5.6. Tokens of nine real Nushell results, written with `to json --raw`, `to nuon` and the TOON command line:
 
 | Sample | JSON | NUON | TOON |
 |---|---|---|---|
-| `ls` | 1,099 | 866 | **857** |
-| `ls \| select name size` | 285 | 219 | **196** |
-| 100 `.rs` files | 4,536 | 3,939 | **3,842** |
-| `ps \| first 50` | 2,658 | **1,593** | 1,832 |
-| git log, 50 rows | 1,862 | 1,616 | **1,573** |
-| `open Cargo.toml` | 4,519 | **4,335** | 5,459 |
-| its `workspace` key | 3,302 | **3,222** | 3,984 |
-| list of names | 106 | 106 | **105** |
-| `sys host` | 82 | **76** | 83 |
-| **Total** | 18,449 | **15,972** | 17,931 |
+| `ls` | 1,016 | 787 | **755** |
+| `ls \| select name size` | 335 | 269 | **216** |
+| 100 `.rs` files | 6,033 | 4,944 | **4,745** |
+| `ps \| first 50` | 3,366 | 1,926 | **1,637** |
+| git log, 50 rows | 2,844 | 2,306 | **2,159** |
+| `open Cargo.toml` | 1,996 | **1,841** | 2,090 |
+| its `workspace` key | 1,892 | **1,750** | 1,991 |
+| list of names | **138** | 148 | 139 |
+| `sys host` | 107 | 106 | **101** |
+| **Total** | 17,727 | 14,077 | **13,833** |
 
-- TOON wins slightly on most tables and loses clearly on nested data. Picking the smaller of TOON and JSON per result gives 16,308, still above NUON.
-- NUON was never larger than JSON, needs no routing rule and no dependency, and keeps types such as `139158b`.
-- TOON's own README says compact JSON often wins on nested data. rtk reached the same conclusion: it uses TOON only for uniform flat arrays, and only when the result is shorter than minified JSON.
+- **NUON stays.** The two are 2% apart in total, and both save about 20% on JSON. The first count put NUON 11% ahead of TOON, but with the `o200k` tokenizer and with larger nested samples.
+- TOON is smaller on tables, by 4% to 20%, and larger on nested data, by 14%. Using the smaller of the two for each result would save 5% more than NUON alone, for a dependency, a rule, and a second format for the model to read.
+- NUON keeps types such as `139158b`. TOON is made from JSON, which loses them.
+- TOON's own README says compact JSON often wins on nested data. rtk uses it only for uniform flat arrays, and only when the result is shorter than minified JSON.
 
-Limits: counted with the `o200k` tokenizer, not Claude's, because no API key was available. TOON publishes accuracy benchmarks (72.2% ±2.8 against 69.0% ±2.9 for compact JSON, overlapping); I found none for NUON. To settle it, run these samples through `/v1/messages/count_tokens`.
+Limits: one run of nine samples, on one model. Whether Claude reads one of them better was not measured. TOON publishes accuracy benchmarks (72.2% ±2.8 against 69.0% ±2.9 for compact JSON, overlapping); I found none for NUON.
 
 **Encoding is a small lever either way.** On Opus 5.6, 1,000 tokens of tool output cost $0.005 to cache, then $0.0002 per later turn. Saving 13% of that is worth far less than not sending 60 KB of log, so the output limit comes first.
 
@@ -368,6 +369,7 @@ You asked on 2026-12-29 for projects, commits, exact times, tokens for each mess
 
 - The difference between two requests gave a usable size for 112,815 of 115,529 pairs. It was 0 or less for 1.6%.
 - For tool results of at least 400 bytes, one token is 2.24 bytes. That single ratio has a median error of 11%, against 44% for the usual 4 bytes. Models before Claude 4.7 use an older tokenizer: 2.94.
+- Counted on 2026-12-30 with `count_tokens` for Opus 5.6: 2.7 to 2.9 bytes for Rust, 2.6 for Markdown, 2.0 for NUON, 1.9 for `Cargo.lock` and 1.8 for a list of paths. So `/context` shows source files up to about 30% too large beside tool results, and lists of paths about 20% too small. Its total is what the API counted. An exact count would take one request for each piece, so fi does not call `count_tokens`.
 - Unknown is null, not 0, which would lower every average.
 
 **Projects.** Your 213 pi directories come from about 63 remotes, and 140 no longer exist. tokenmtr knows all 140, 125 of them with a remote. You proposed a `rename` column for a project that moved. `project_location` does that for several moves, several clones and a renamed remote.
