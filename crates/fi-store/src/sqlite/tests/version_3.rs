@@ -364,6 +364,24 @@ fn a_lock_that_cannot_be_looked_at_refuses_the_upgrade() {
 }
 
 #[test]
+fn sessions_that_cannot_be_listed_refuse_the_upgrade() {
+    let (scratch, path) = version_2("older-unlisted");
+    let sessions = scratch.path.join("sessions");
+    drop(locked(&scratch, 1));
+    fs::set_permissions(&sessions, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let refused = Database::open(path.clone());
+
+    // Before anything can fail, so that the directory can be removed.
+    fs::set_permissions(&sessions, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        matches!(refused, Err(StoreError::Lock { path: ref found, .. }) if *found == sessions),
+        "{refused:?}"
+    );
+    assert_eq!(rows(&mut connect(&path), VERSION_OF), ["2"]);
+}
+
+#[test]
 fn an_upgraded_database_has_the_schema_of_a_new_one() {
     let (old, upgraded) = version_2("schema-old");
     fill(&mut connect(&upgraded));
