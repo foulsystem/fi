@@ -159,18 +159,25 @@ impl Link {
         self.footer();
     }
 
-    /// What is said as `model` is chosen: the whole context has to be written to its cache.
+    /// What is said as `model` is chosen: what its cache does not hold has to be written to it.
     fn chosen(&self, model: &str) -> Result<String, StoreError> {
         let listed = self.store.models(Anthropic::NAME)?;
         let name = listed.iter().find(|listed| listed.id == model);
         let name = name.map_or(model, |listed| &listed.name);
         let said = format!("{name} from the next prompt on");
-        let Some(tokens) = self.context else {
+        let Some(context) = self.context else {
             return Ok(said);
         };
+        let lifetime = self.limits.cache_lifetime;
+        let cached = self
+            .store
+            .cached(self.session, Anthropic::NAME, model, lifetime)?;
+        let tokens = context.saturating_sub(cached);
+        if cached > 0 && tokens < 1000 {
+            return Ok(format!("{said}: its cache still holds"));
+        }
         let thousands = (tokens.saturating_add(500) / 1000).max(1);
         let said = format!("{said}: it has to write about {thousands}k tokens to its cache");
-        let lifetime = self.limits.cache_lifetime;
         let price = self
             .store
             .cache_write(Anthropic::NAME, model, tokens, lifetime)?;

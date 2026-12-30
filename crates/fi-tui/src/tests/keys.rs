@@ -319,3 +319,22 @@ fn a_prompt_that_was_stored_comes_back() {
     window.key(KeyCode::Up);
     assert_eq!(window.app.prompt.text(), "stored");
 }
+
+#[test]
+fn a_line_is_deleted_and_brought_back_with_the_keys_of_pi() {
+    let mut window = Window::new(80, 30);
+    window.write("one");
+    window.control('j');
+    window.write("two");
+    window.control('u');
+    window.write("three");
+    let sent = |text: &str| Some(Command::Send(text.to_owned()));
+    let enter = |window: &mut Window| window.command(KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(enter(&mut window), sent("one\nthree"));
+    for undo in ['-', '7'] {
+        window.write("four");
+        window.control('u');
+        window.control(undo);
+        assert_eq!(enter(&mut window), sent("four"), "{undo}");
+    }
+}

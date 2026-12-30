@@ -510,8 +510,13 @@ async fn diagnostics_name_the_previous_response() {
         "cache_miss_reason": {"type": "tools_changed", "cache_missed_input_tokens": 1200_i32}
     }))
     .unwrap();
+    lost.usage.cache_creation_input_tokens = Some(590);
+    // Most of it was found: in the cache of a model that is asked again.
+    let mut found = lost.clone();
+    found.usage.cache_creation_input_tokens = Some(589);
     mock.push_message_stream(text("msg_1"));
     mock.push_message_stream(lost);
+    mock.push_message_stream(found);
     let mut journal = session();
     say(&mock, &echo(), &mut journal, "go").await;
     let shown = say(&mock, &echo(), &mut journal, "again").await;
@@ -529,6 +534,9 @@ async fn diagnostics_name_the_previous_response() {
         *event,
         Event::CacheMiss { ref reason, tokens: 1200 } if reason == "tools_changed"
     )));
+    let shown = say(&mock, &echo(), &mut journal, "once more").await;
+    let missed = |event: &Event| matches!(*event, Event::CacheMiss { .. });
+    assert!(!shown.iter().any(missed));
 }
 
 #[test]

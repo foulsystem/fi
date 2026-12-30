@@ -16,7 +16,9 @@ use serde_json::value::to_raw_value;
 
 use crate::{AnthropicError, CacheLifetime};
 
-/// The turn of a complete response. Reports a lost cache. A call of one of `renamed` gets back the
+/// The turn of a complete response. Reports a lost cache, unless most of what the API misses was
+/// found all the same: it compares with the previous request, and a model asked again after another
+/// one still has its own cache. A call of one of `renamed` gets back the
 /// name of the tool, whatever its case in the response.
 pub(crate) fn turn(
     message: &BetaMessage,
@@ -28,11 +30,14 @@ pub(crate) fn turn(
         .as_ref()
         .and_then(|diagnostics| diagnostics.cache_miss_reason.as_ref())
         && reason.kind().ends_with("_changed")
+        && let tokens = count(reason.cache_missed_input_tokens())
+        && let written = count(message.usage.cache_creation_input_tokens)
+        && written.saturating_add(count(Some(message.usage.input_tokens))) >= tokens / 2
     {
         // Nobody listening is not a reason to stop.
         drop(events.send(Event::CacheMiss {
             reason: reason.kind().to_owned(),
-            tokens: count(reason.cache_missed_input_tokens()),
+            tokens,
         }));
     }
     let stop = stop(message.stop_reason.as_ref().map(BetaStopReason::as_str))?;

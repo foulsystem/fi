@@ -6,7 +6,7 @@
 
 use std::mem;
 
-use crossterm::event::KeyEvent;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{buffer::Buffer, layout::Rect, style::Style, widgets::Widget as _};
 use ratatui_textarea::{CursorMove, TextArea, WrapMode};
 
@@ -98,8 +98,20 @@ impl Prompt {
         self.recalled = None;
     }
 
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "every other key is one of the text area"
+    )]
     pub(crate) fn key(&mut self, key: KeyEvent) {
-        if self.area.input(key) {
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        let changed = match key.code {
+            // As in pi. The text area has other keys for these.
+            KeyCode::Char('u') if control => self.area.delete_line_by_head(),
+            // Most terminals send Ctrl+7 for Ctrl+-.
+            KeyCode::Char('-' | '7') if control => self.area.undo(),
+            _ => self.area.input(key),
+        };
+        if changed {
             self.recalled = None;
         }
     }

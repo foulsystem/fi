@@ -81,6 +81,22 @@ impl Store {
         self.database.cache_write(provider, model, tokens, lifetime)
     }
 
+    /// How many tokens of `session` the cache of `model` still holds, when it keeps them for
+    /// `lifetime`: those of its last request, unless the session was compacted since.
+    ///
+    /// # Errors
+    ///
+    /// When it cannot be read.
+    pub fn cached(
+        &self,
+        session: i64,
+        provider: &str,
+        model: &str,
+        lifetime: Duration,
+    ) -> Result<u64, StoreError> {
+        self.database.cached(session, provider, model, lifetime)
+    }
+
     /// The stored models of `provider`, the latest first.
     ///
     /// # Errors

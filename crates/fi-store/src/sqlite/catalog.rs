@@ -48,11 +48,28 @@ from model_price where provider = ?1 and model = ?2 and valid_from <= ?4
 order by valid_from desc, above_prompt_tokens desc limit 1
 ";
 
+/// What the cache of the model `?3` of the provider `?2` holds of the session `?1`: what its last
+/// request since the time `?4` read and wrote, unless a compaction came after it.
+const CACHED: &str = "
+select cache_read + cache_write_5m + cache_write_1h as tokens from request
+where session = ?1 and provider = ?2 and model = ?3 and cache_read is not null
+  and started_at > max(?4, coalesce(
+    (select max(created_at) from entry where session = ?1 and kind = 'compaction'), 0))
+order by id desc limit 1
+";
+
 /// The row of [`CACHE_WRITE`].
 #[derive(QueryableByName)]
 struct Written {
     #[diesel(sql_type = BigInt)]
     cost: i64,
+}
+
+/// The row of [`CACHED`].
+#[derive(QueryableByName)]
+struct Cached {
+    #[diesel(sql_type = BigInt)]
+    tokens: i64,
 }
 
 /// What the requests of the session `?1` cost. Those without tokens are not in the view.
@@ -174,6 +191,25 @@ impl Database {
             .optional()
             .map_err(|source| StoreError::Models(source.into()))?;
         Ok(row.map(|row| Money(unsigned(row.cost))))
+    }
+
+    pub(crate) fn cached(
+        &self,
+        session: i64,
+        provider: &str,
+        model: &str,
+        lifetime: Duration,
+    ) -> Result<u64, StoreError> {
+        let lifetime = i64::try_from(lifetime.as_millis()).unwrap_or(i64::MAX);
+        let row: Option<Cached> = sql_query(CACHED)
+            .bind::<BigInt, _>(session)
+            .bind::<Text, _>(provider)
+            .bind::<Text, _>(model)
+            .bind::<BigInt, _>(time().saturating_sub(lifetime))
+            .get_result(&mut *self.0.get())
+            .optional()
+            .map_err(|source| StoreError::Models(source.into()))?;
+        Ok(row.map_or(0, |row| unsigned(row.tokens)))
     }
 
     pub(crate) fn models(&self, provider: &str) -> Result<Vec<ListedModel>, StoreError> {

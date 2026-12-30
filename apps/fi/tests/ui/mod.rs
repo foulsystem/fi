@@ -569,6 +569,14 @@ fn listing() -> String {
     json!({ "data": models, "has_more": false, "first_id": "a", "last_id": "b" }).to_string()
 }
 
+/// `reply`, to a request that read `tokens` from the cache.
+fn cached(reply: &str, tokens: u32) -> String {
+    let read = format!("\"cache_read_input_tokens\":{tokens},\"input_tokens\":10");
+    let reply = reply.replace("\"input_tokens\":10", &read);
+    assert!(reply.contains(&read), "{reply}");
+    reply
+}
+
 #[test]
 fn a_model_chosen_while_fi_works_answers_from_the_next_prompt_on() {
     let sandbox = Sandbox::new("ui-choose");
@@ -595,11 +603,30 @@ fn a_model_chosen_while_fi_works_answers_from_the_next_prompt_on() {
     fs::write(sandbox.work.join("release"), "").unwrap();
     let request = sandbox.api.request();
     assert_eq!(model(&request), "claude-opus-5-6");
-    sandbox.api.reply(done());
+    // 1000 tokens less than the context after the next response.
+    sandbox.api.reply(cached(&done(), 8015));
     settle(&terminal);
-    let request = ask(&sandbox, &mut terminal, "more", done());
+    let request = ask(&sandbox, &mut terminal, "more", cached(&done(), 9000));
     assert_eq!(model(&request), "claude-haiku-5-5");
     settle(&terminal);
+    // Each has a cache of its own, which holds what it was last asked.
+    for (name, said) in [
+        (
+            "opus",
+            "Opus from the next prompt on: it has to write about 1k tokens",
+        ),
+        (
+            "haiku",
+            "Haiku from the next prompt on: its cache still holds",
+        ),
+    ] {
+        terminal.type_in("\u{c}");
+        assert_eq!(sandbox.api.request(), "");
+        sandbox.api.reply(listing());
+        terminal.shows("Select a model");
+        terminal.type_in(&format!("{name}\r"));
+        terminal.shows(said);
+    }
     terminal.type_in("\u{4}");
     assert_eq!(terminal.end().0, Some(0_i32));
     sandbox.remove();
