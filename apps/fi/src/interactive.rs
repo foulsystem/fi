@@ -22,7 +22,10 @@ use fi_anthropic::{Anthropic, AnthropicError};
 use fi_core::{
     Catalog as _, Cost, Effort, Entry, Event, Journal as _, Model, Outcome, Provider as _,
 };
-use fi_runtime::{Extended, Found, Limits, Message, Queue, TableError, Toolbox, Trust, User, When};
+use fi_extension::Extensions;
+use fi_runtime::{
+    Extended, Found, Limits, Loaded, Message, Queue, TableError, Toolbox, Trust, User, When,
+};
 use fi_store::{Session, Store, StoreError};
 use fi_tui::{
     Command, ContextRow, Footer, ModelRow, SessionRow, SideNews, TableCell, TableData, TreeEntry,
@@ -67,6 +70,8 @@ pub(crate) struct Interactive {
     pub(crate) limits: Limits,
     /// The effort of the next prompt.
     pub(crate) effort: Effort,
+    /// What it loaded, when it is new.
+    pub(crate) loaded: Option<Loaded>,
     /// Whether the session was interrupted, and goes on at once.
     pub(crate) go_on: bool,
 }
@@ -479,6 +484,8 @@ struct App {
 /// Runs the UI until the user quits or a signal asks to stop, then says how to go on.
 pub(crate) async fn run(start: Interactive) -> Result<ExitCode, FiError> {
     let store = open_store(&start.place.data)?;
+    let loaded = start.loaded.as_ref();
+    let said = loaded.and_then(|new| told(new, &start.place.cwd, &start.place.extensions));
     let (signal, signalled) = watch::channel(false);
     // Before the UI takes the terminal, so that a `kill` meanwhile gives it back.
     tokio::spawn(interrupt(stops(true).map_err(FiError::Signals)?, signal));
@@ -519,7 +526,7 @@ pub(crate) async fn run(start: Interactive) -> Result<ExitCode, FiError> {
         commands,
         signalled: signalled.clone(),
     };
-    let served = app.serve(start.go_on).await;
+    let served = app.serve(said, start.go_on).await;
     let id: i64 = app.session.id();
     // Ends the UI, before an error is written: it would be lost on the screen of the UI.
     app.link.updates = None;
@@ -545,8 +552,11 @@ async fn stopped(signalled: &mut watch::Receiver<bool>) {
 
 impl App {
     /// Shows the session, then does what the UI asks for until it ends.
-    async fn serve(&mut self, go_on: bool) -> Result<(), FiError> {
+    async fn serve(&mut self, said: Option<String>, go_on: bool) -> Result<(), FiError> {
         self.link.show(&self.session)?;
+        if let Some(said) = said {
+            self.link.say(Update::Notice(said));
+        }
         self.link.footer();
         if go_on && self.work(None).await == Flow::End {
             return Ok(());
@@ -819,8 +829,9 @@ impl App {
         let store = crate::open_store(&self.place.data)?;
         let effort = self.link.footer.effort;
         let workspace = self.place.workspace();
-        let (session, left) = self.place.start(store, &workspace, trust, effort).await?;
-        said.extend(left.into_iter().map(crate::left_out));
+        let (session, new) = self.place.start(store, &workspace, trust, effort).await?;
+        said.extend(told(&new, &self.place.cwd, &self.place.extensions));
+        said.extend(new.left.iter().map(crate::left_out));
         let toolbox = self.place.toolbox(&session, workspace, false)?;
         Ok(Next {
             session,
@@ -841,8 +852,9 @@ impl App {
         let workspace = place.workspace();
         let adoption = if session.is_foreign() {
             let trust = load_trust(&place, &mut said)?;
-            let (adoption, left) = place.adoption(&trust).await?;
-            said.extend(left.into_iter().map(crate::left_out));
+            let (adoption, new) = place.adoption(&trust).await?;
+            said.extend(told(&new, &place.cwd, &place.extensions));
+            said.extend(new.left.iter().map(crate::left_out));
             Some(adoption)
         } else {
             None
@@ -1025,6 +1037,25 @@ fn in_home(dir: &Path) -> String {
     }
 }
 
+/// What a new session in `cwd` loaded, one line for each kind. None when that is nothing.
+fn told(loaded: &Loaded, cwd: &Path, extensions: &Extensions) -> Option<String> {
+    let context = loaded.context.iter().map(|file| {
+        file.strip_prefix(cwd)
+            .map_or_else(|_| in_home(file), |file| file.display().to_string())
+    });
+    let extensions = extensions.0.iter().map(|one| one.name.to_owned());
+    let lines: Vec<String> = [
+        ("context", context.collect()),
+        ("skills", loaded.skills.clone()),
+        ("extensions", extensions.collect::<Vec<String>>()),
+    ]
+    .into_iter()
+    .filter(|line| !line.1.is_empty())
+    .map(|(kind, names)| format!("{kind}: {}", names.join(", ")))
+    .collect();
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
 /// The footer of a UI that starts in `cwd`.
 fn footer(cwd: &Path, model: String, effort: Effort, limits: Limits, subscription: bool) -> Footer {
     Footer {
@@ -1081,11 +1112,35 @@ fn branch(dir: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use std::{fs, path::Path};
 
+    use fi_extension::{Extension, Extensions};
+    use fi_runtime::Loaded;
     use tempfile::TempDir;
 
-    use super::{branch, files};
+    use super::{branch, files, told};
+
+    #[test]
+    fn what_was_loaded_is_said_by_kind_without_the_empty_ones() {
+        let cwd = Path::new("/work/app");
+        let none = Extensions::default();
+        assert_eq!(told(&Loaded::default(), cwd, &none), None);
+        let mut new = Loaded {
+            context: vec!["/etc/fi/AGENTS.md".into(), "/work/app/AGENTS.md".into()],
+            ..Loaded::default()
+        };
+        let context = "context: /etc/fi/AGENTS.md, AGENTS.md";
+        assert_eq!(told(&new, cwd, &none).as_deref(), Some(context));
+        new.skills = vec!["a".to_owned(), "b".to_owned()];
+        let rtk = Extensions(vec![Extension {
+            name: "rtk",
+            ..Extension::default()
+        }]);
+        assert_eq!(
+            told(&new, cwd, &rtk),
+            Some(format!("{context}\nskills: a, b\nextensions: rtk"))
+        );
+    }
 
     #[test]
     fn the_files_are_those_that_git_would_not_ignore() {

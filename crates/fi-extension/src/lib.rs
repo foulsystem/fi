@@ -16,6 +16,8 @@ pub type Hook<I, O> = Box<dyn Fn(I) -> Pin<Box<dyn Future<Output = O> + Send>> +
 /// The functions fi calls, each at one place. One that is `None` is not called.
 #[derive(Default)]
 pub struct Extension {
+    /// What the user knows it by.
+    pub name: &'static str,
     /// Changes the system prompt of a new session, before it is stored.
     pub system: Option<Hook<String, String>>,
     /// Changes what the user sent, before it is stored.
@@ -35,6 +37,7 @@ impl fmt::Debug for Extension {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("Extension")
+            .field("name", &self.name)
             .field("system", &self.system.is_some())
             .field("input", &self.input.is_some())
             .field("tool_call", &self.tool_call.is_some())
