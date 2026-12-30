@@ -44,6 +44,27 @@ fn api(statuses: impl IntoIterator<Item = &'static str> + Send + 'static) -> Str
     url
 }
 
+/// An API that answers one request with `json`. Returns its URL.
+fn answering(json: &'static str) -> String {
+    let api = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", api.local_addr().unwrap());
+    thread::spawn(move || {
+        let (mut stream, _) = api.accept().unwrap();
+        stream.read_exact(&mut [0]).unwrap();
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+             connection: close\r\n\r\n{json}",
+            json.len(),
+        )
+        .unwrap();
+        stream.shutdown(Shutdown::Write).unwrap();
+        // Closing with the request unread would reset the connection.
+        io::copy(&mut stream, &mut io::sink()).unwrap();
+    });
+    url
+}
+
 /// What `fi entries` prints of session `session`, with the directories under `scratch`.
 fn entries(scratch: &Path, session: u8) -> String {
     let output = Command::new(env!("CARGO_BIN_EXE_fi"))
@@ -231,4 +252,57 @@ fn a_broken_skill_is_named_and_the_session_goes_on() {
     assert!(stored.contains("- mine: from fi ("), "{stored}");
     assert!(stored.contains("- shared: from the home ("), "{stored}");
     assert!(!stored.contains("from the project"), "{stored}");
+}
+
+/// What `fi models` exits with and prints, against the API at `url`.
+fn models(scratch: &Path, url: &str) -> (Option<i32>, String, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_fi"))
+        .arg("models")
+        .env_clear()
+        // Where `just cov` wants the coverage of the program.
+        .envs(env::var_os("LLVM_PROFILE_FILE").map(|file| ("LLVM_PROFILE_FILE", file)))
+        .env("HOME", scratch.join("home"))
+        .env("XDG_DATA_HOME", scratch.join("data"))
+        .env("ANTHROPIC_API_KEY", "fake")
+        .env("ANTHROPIC_BASE_URL", url)
+        .output()
+        .unwrap();
+    let text = |bytes| String::from_utf8(bytes).unwrap();
+    (
+        output.status.code(),
+        text(output.stdout),
+        text(output.stderr),
+    )
+}
+
+#[test]
+fn models_are_listed_and_without_a_network_the_stored_ones() {
+    let directory = TempDir::new().unwrap();
+    let scratch = directory.path();
+    // Nothing listens on a port that was just given back.
+    let down = {
+        let api = TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://{}", api.local_addr().unwrap())
+    };
+    let (code, listed, said) = models(scratch, &down);
+    assert_eq!((code, listed.as_str()), (Some(1_i32), ""), "{said}");
+    assert!(said.starts_with("error: "), "{said}");
+
+    let page = r#"{"data":[{"type":"model","id":"claude-opus-5-6","display_name":"Claude Opus 5.6","created_at":"2026-01-01T00:00:00Z","max_input_tokens":1000000},{"type":"model","id":"claude-new","display_name":"New","created_at":"2025-01-01T00:00:00Z","retires_at":"2027-03-04T00:00:00Z"}],"has_more":false,"first_id":null,"last_id":null}"#;
+    let table = "\
+name             id               context  input  output  retires
+Claude Opus 5.6  claude-opus-5-6  1M       $4.00  $20.00
+New              claude-new       ?        ?      ?       2027-03-04
+";
+    let (code, listed, said) = models(scratch, &answering(page));
+    assert_eq!((code, listed.as_str()), (Some(0_i32), table), "{said}");
+    assert_eq!(said, "");
+
+    let (code, listed, said) = models(scratch, &down);
+    assert_eq!((code, listed.as_str()), (Some(0_i32), table), "{said}");
+    assert!(said.starts_with("warning: "), "{said}");
+    assert!(
+        said.ends_with("\nthis is the stored list, from 0 minutes ago\n"),
+        "{said}"
+    );
 }

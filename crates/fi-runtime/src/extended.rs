@@ -7,7 +7,7 @@
 use fi_core::{Call, Cancel, ToolOutput, ToolSpec, Tools};
 use fi_extension::Extensions;
 
-use crate::toolbox::{CANCELLED, cancelled, reply};
+use crate::toolbox::{CANCELLED, cancelled, refused};
 
 /// `tools`, whose calls and results go through `extensions`.
 #[derive(Debug)]
@@ -26,12 +26,12 @@ impl<T: Tools + Sync> Tools for Extended<'_, T> {
     async fn run(&self, call: &Call, cancel: &Cancel) -> ToolOutput {
         let changed = tokio::select! {
             biased;
-            () = cancelled(cancel) => return reply(CANCELLED.to_owned(), true),
+            () = cancelled(cancel) => return refused(CANCELLED.to_owned()),
             changed = self.extensions.tool_call(call.clone()) => changed,
         };
         let call = match changed {
             Ok(call) => call,
-            Err(reason) => return reply(reason, true),
+            Err(reason) => return refused(reason),
         };
         let output = self.tools.run(&call, cancel).await;
         // The tool did run, so a cancel keeps what it gave.
@@ -40,7 +40,8 @@ impl<T: Tools + Sync> Tools for Extended<'_, T> {
             () = cancelled(cancel) => None,
             changed = self.extensions.tool_result(&call, &output) => changed,
         };
-        changed.unwrap_or(output)
+        let effect = output.effect;
+        changed.map_or(output, |changed| ToolOutput { effect, ..changed })
     }
 
     fn seen(&self, call: &Call, output: &ToolOutput) {
@@ -52,13 +53,13 @@ impl<T: Tools + Sync> Tools for Extended<'_, T> {
 mod tests {
     use std::{future, time::Duration};
 
-    use fi_core::{Call, CallId, Cancel, Content, ToolOutput, ToolSpec, Tools};
+    use fi_core::{Call, CallId, Cancel, Content, Effect, ToolOutput, ToolSpec, Tools};
     use fi_extension::{Extension, Extensions, hook};
     use serde_json::value::RawValue;
     use tokio::{sync::watch, time};
 
     use super::Extended;
-    use crate::toolbox::reply;
+    use crate::toolbox::{refused, reply};
 
     /// Answers with the name of the call.
     struct Echo(Vec<ToolSpec>);
@@ -75,7 +76,7 @@ mod tests {
 
     /// The text of a call of `a` that goes through `extension`, and whether it failed. The user
     /// cancels after a moment.
-    async fn run(extension: Extension) -> (String, bool) {
+    async fn run(extension: Extension) -> (String, bool, Effect) {
         let extensions = Extensions(vec![extension]);
         let tools = Extended {
             tools: &Echo(Vec::new()),
@@ -99,7 +100,7 @@ mod tests {
         let [Content::Text(ref text)] = output.content[..] else {
             panic!("not one text: {:?}", output.content);
         };
-        (text.clone(), output.failed)
+        (text.clone(), output.failed, output.effect)
     }
 
     #[test]
@@ -123,11 +124,13 @@ mod tests {
                 })
             }),
             tool_result: hook(|(call, output): (Call, ToolOutput)| async move {
-                reply(format!("{} {:?}", call.name, output.content), true)
+                refused(format!("{} {:?}", call.name, output.content))
             }),
             ..Extension::default()
         };
-        assert_eq!(run(extension).await, (r#"b [Text("b")]"#.to_owned(), true));
+        // The effect is the tool's, not what an extension says.
+        let said = r#"b [Text("b")]"#.to_owned();
+        assert_eq!(run(extension).await, (said, true, Effect::Ran));
     }
 
     #[tokio::test]
@@ -136,7 +139,8 @@ mod tests {
             tool_call: hook(|_: Call| async { Err("not today".to_owned()) }),
             ..Extension::default()
         };
-        assert_eq!(run(extension).await, ("not today".to_owned(), true));
+        let refused = ("not today".to_owned(), true, Effect::Refused);
+        assert_eq!(run(extension).await, refused);
     }
 
     #[tokio::test]
@@ -145,12 +149,13 @@ mod tests {
             tool_call: hook(|_: Call| future::pending()),
             ..Extension::default()
         };
-        assert_eq!(run(before).await, ("cancelled by user".to_owned(), true));
+        let cancelled = ("cancelled by user".to_owned(), true, Effect::Refused);
+        assert_eq!(run(before).await, cancelled);
         // The call ran, so its own output is kept.
         let after = Extension {
             tool_result: hook(|_: (Call, ToolOutput)| future::pending()),
             ..Extension::default()
         };
-        assert_eq!(run(after).await, ("a".to_owned(), false));
+        assert_eq!(run(after).await, ("a".to_owned(), false, Effect::Ran));
     }
 }

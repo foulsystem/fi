@@ -116,7 +116,7 @@ impl Extensions {
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use fi_core::{Call, CallId, Outcome, ToolOutput};
+    use fi_core::{Call, CallId, Effect, Outcome, ToolOutput};
     use serde_json::value::RawValue;
 
     use super::{Extension, Extensions, hook};
@@ -160,6 +160,7 @@ mod tests {
         let output = ToolOutput {
             content: Vec::new(),
             failed: false,
+            effect: Effect::Ran,
         };
         for (extensions, failed) in [(vec![turns()], true), (vec![turns(), turns()], false)] {
             let extensions = Extensions(extensions);
@@ -204,6 +205,7 @@ mod tests {
         let output = ToolOutput {
             content: Vec::new(),
             failed: true,
+            effect: Effect::Ran,
         };
         assert!(extensions.tool_result(&call("nu"), &output).await.is_none());
     }

@@ -68,6 +68,7 @@ async fn ask(provider: &Anthropic) -> Result<Turn, AnthropicError> {
     let request = Request {
         preamble,
         entries: &entries,
+        tries: &Tries::default(),
     };
     provider.turn(request, &events).await
 }
@@ -255,6 +256,7 @@ fn the_fingerprint_is_of_the_first_text_that_is_sent() {
     let request = Request {
         preamble,
         entries: &entries,
+        tries: &Tries::default(),
     };
     let params = request::params(
         Credential::Login,

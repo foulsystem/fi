@@ -6,7 +6,7 @@
 
 use std::io::{self, Write};
 
-use fi_core::{Event, Usage};
+use fi_core::{Cost, Event, Usage};
 
 /// The display of one prompt.
 #[derive(Debug, Default)]
@@ -57,8 +57,9 @@ impl Screen {
         Ok(())
     }
 
-    /// Ends the answer and shows the totals of the prompt.
-    pub(crate) fn end(&mut self) -> io::Result<()> {
+    /// Ends the answer and shows the totals of the prompt, which cost `spent`, paid by a
+    /// `subscription` or not.
+    pub(crate) fn end(&mut self, spent: Cost, subscription: bool) -> io::Result<()> {
         self.end_line()?;
         let Usage {
             input,
@@ -66,8 +67,12 @@ impl Screen {
             cache_read,
             cache_write,
         } = self.total;
+        let paid = if subscription { " (sub)" } else { "" };
+        let cost = spent
+            .shown()
+            .map_or_else(String::new, |cost| format!(", {cost}{paid}"));
         eprintln!(
-            "tokens: {input} new, {cache_read} cached, {cache_write} written to cache, {output} out"
+            "tokens: {input} new, {cache_read} cached, {cache_write} written to cache, {output} out{cost}"
         );
         Ok(())
     }

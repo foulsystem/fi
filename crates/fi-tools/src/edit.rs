@@ -10,7 +10,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::write::{WriteError, replace};
+use crate::{
+    changed::{Changed, counted},
+    write::{WriteError, replace},
+};
 
 /// The number of places an ambiguous `old` is reported at.
 const MOST_PLACES: usize = 10;
@@ -97,13 +100,13 @@ pub(crate) struct Span {
 }
 
 /// Replaces each `old` of `edits`, looked for in the file as it is, by its `new`. Says which
-/// lines of the new file changed.
+/// lines of the new file changed, and counts them.
 ///
 /// # Errors
 ///
 /// When an edit is wrong, and then the file is not changed, or the file cannot be read or
 /// replaced.
-pub fn edit(path: &Path, edits: &[Edit]) -> Result<String, EditError> {
+pub fn edit(path: &Path, edits: &[Edit]) -> Result<Changed, EditError> {
     if edits.is_empty() {
         return Err(EditError::NoEdits);
     }
@@ -124,7 +127,10 @@ pub fn edit(path: &Path, edits: &[Edit]) -> Result<String, EditError> {
     }
     let changed = applied(&text, &mut spans)?;
     replace(path, changed.as_bytes())?;
-    Ok(report(&changed, &spans))
+    Ok(Changed {
+        said: report(&changed, &spans),
+        lines: Some(counted(text.as_bytes(), changed.as_bytes())),
+    })
 }
 
 /// `text` with what `spans` found in it replaced. Leaves them in the order of the text.

@@ -6,7 +6,9 @@
 //! before it left. A released module never changes, so every database gets the same schema, new
 //! or old.
 
+mod catalog;
 mod project;
+mod records;
 pub(crate) mod schema;
 mod v1;
 mod v2;
@@ -526,13 +528,16 @@ fn context(connection: &Connection, session: i64) -> Result<Vec<(String, String)
     Ok(rows.into_iter().map(|row| (row.kind, row.body)).collect())
 }
 
-/// Now, as the database keeps it: in milliseconds since 1970.
+/// Now, as the database keeps it.
 fn time() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| {
-            i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
-        })
+    millis(SystemTime::now())
+}
+
+/// `time`, as the database keeps it: in milliseconds since 1970.
+fn millis(time: SystemTime) -> i64 {
+    time.duration_since(UNIX_EPOCH).map_or(0, |since| {
+        i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
+    })
 }
 
 /// A time of the database, which is never before 1970.

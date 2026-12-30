@@ -65,6 +65,7 @@ async fn turn(mock: &MockHttpClient) -> (Result<Turn, AnthropicError>, Unbounded
     let request = Request {
         preamble,
         entries: &entries,
+        tries: &Tries::default(),
     };
     (provider.turn(request, &events).await, shown)
 }

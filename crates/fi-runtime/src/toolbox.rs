@@ -18,11 +18,11 @@ use std::{
     time::Duration,
 };
 
-use fi_core::{Call, Cancel, Content, Entry, Part, ToolOutput, ToolSpec, Tools};
+use fi_core::{Call, Cancel, Content, Effect, Entry, Lines, Part, ToolOutput, ToolSpec, Tools};
 use fi_extension::Extensions;
 use fi_nu::{Ended, Nu, NuError};
 use fi_store::{Checkout, Session};
-use fi_tools::{Contents, EditError, Looks, ReadError, Shown, WriteError};
+use fi_tools::{Changed, Contents, EditError, LineCount, Looks, ReadError, Shown, WriteError};
 use serde_json::{Value, json, value::to_raw_value};
 use tokio::{sync::Mutex, time};
 
@@ -346,11 +346,12 @@ impl Toolbox {
                 Ok(ToolOutput {
                     content,
                     failed: false,
+                    effect: Effect::Ran,
                 })
             }
             Input::Edit { path, edits } => {
-                let said = fi_tools::edit(&self.workspace.directory().join(path), &edits)?;
-                Ok(reply(said, false))
+                let done = fi_tools::edit(&self.workspace.directory().join(path), &edits)?;
+                Ok(edited(done))
             }
             Input::Write { path, content } => {
                 let cwd = self.workspace.directory();
@@ -359,8 +360,7 @@ impl Toolbox {
                 if let Some(note) = unseen {
                     return Ok(unwritten(note));
                 }
-                let said = fi_tools::write(&path, &content)?;
-                Ok(reply(said, false))
+                Ok(edited(fi_tools::write(&path, &content)?))
             }
         }
     }
@@ -375,7 +375,7 @@ impl Toolbox {
         let externals = nu.externals(command);
         let source = tokio::select! {
             biased;
-            () = cancelled(cancel) => return Ok(reply(CANCELLED.to_owned(), true)),
+            () = cancelled(cancel) => return Ok(refused(CANCELLED.to_owned())),
             source = self.changed(command, &externals) => source,
         };
         let (path, log) = create_output(&self.directory)?;
@@ -465,11 +465,30 @@ fn unwritten(note: Vec<String>) -> ToolOutput {
     output
 }
 
+/// What a tool that ran says.
 pub(crate) fn reply(text: String, failed: bool) -> ToolOutput {
     ToolOutput {
         content: vec![Content::Text(text)],
         failed,
+        effect: Effect::Ran,
     }
+}
+
+/// Why a call did not run.
+pub(crate) fn refused(why: String) -> ToolOutput {
+    ToolOutput {
+        effect: Effect::Refused,
+        ..reply(why, true)
+    }
+}
+
+/// The result of an `edit` or a `write`.
+fn edited(done: Changed) -> ToolOutput {
+    let mut output = reply(done.said, false);
+    if let Some(LineCount { added, removed }) = done.lines {
+        output.effect = Effect::Changed(Lines { added, removed });
+    }
+    output
 }
 
 /// An error and its causes, in one line.

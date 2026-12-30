@@ -13,7 +13,7 @@ use std::{
 };
 
 use fi_anthropic::Anthropic;
-use fi_core::{Effort, Event, Journal as _};
+use fi_core::{Cost, Effort, Event, Journal as _};
 use fi_runtime::{Extended, Limits, Queue, Toolbox, Trust, User, When};
 use fi_store::{Session, Store};
 use fi_tui::{Command, Footer, Update};
@@ -52,6 +52,10 @@ struct Link {
     footer: Footer,
     /// The working directory, whose branch the footer shows.
     cwd: std::path::PathBuf,
+    /// The session, whose cost the footer shows.
+    session: i64,
+    /// A connection that the session does not have, to read what it costs.
+    costs: Store,
 }
 
 impl Link {
@@ -62,9 +66,13 @@ impl Link {
         }
     }
 
-    /// Shows the footer, with the branch as it is now.
+    /// Shows the footer, with the branch and the cost as they are now.
     fn footer(&mut self) {
         self.footer.branch = branch(&self.cwd);
+        match self.costs.cost(self.session) {
+            Ok(cost) => self.footer.cost = cost,
+            Err(error) => self.say(Update::Error(described(&error))),
+        }
         self.say(Update::Footer(self.footer.clone()));
     }
 
@@ -97,13 +105,13 @@ impl Link {
 
     fn event(&mut self, event: Event, queue: &Queue) {
         let sent = matches!(event, Event::Sent(_));
-        let ran = matches!(event, Event::Ran(_));
+        // A command may have changed the branch, and a response has a cost.
+        let changed = matches!(event, Event::Ran(_) | Event::Usage(_));
         self.say(Update::Event(event));
         if sent {
             self.waiting(queue);
         }
-        // The command may have changed the branch.
-        if ran {
+        if changed {
             self.footer();
         }
     }
@@ -131,6 +139,7 @@ struct App<'a> {
 
 /// Runs the UI until the user quits or a signal asks to stop, then says how to go on.
 pub(crate) async fn run(start: Interactive<'_>) -> Result<ExitCode, FiError> {
+    let costs = Store::open(&start.place.data)?;
     let (signal, signalled) = watch::channel(false);
     // Before the UI takes the terminal, so that a `kill` meanwhile gives it back.
     tokio::spawn(interrupt(stops(true).map_err(FiError::Signals)?, signal));
@@ -141,8 +150,16 @@ pub(crate) async fn run(start: Interactive<'_>) -> Result<ExitCode, FiError> {
     let mut app = App {
         link: Link {
             updates: Some(updates),
-            footer: footer(&start.place.cwd, start.model, start.effort, start.limits),
+            footer: footer(
+                &start.place.cwd,
+                start.model,
+                start.effort,
+                start.limits,
+                start.provider.subscription(),
+            ),
             cwd: start.place.cwd.clone(),
+            session: start.session.id(),
+            costs,
         },
         place: start.place,
         provider: start.provider,
@@ -315,6 +332,7 @@ impl App<'_> {
     async fn new_session(&mut self) {
         let shown = match self.fresh().await {
             Ok((session, toolbox, said)) => {
+                self.link.session = session.id();
                 self.session = session;
                 self.toolbox = toolbox;
                 self.session.context().map(|entries| (entries, said))
@@ -344,7 +362,7 @@ impl App<'_> {
             loaded = self.load_trust(&mut said)?;
             &loaded
         };
-        let store = Store::open(&self.place.data)?;
+        let store = crate::open_store(&self.place.data)?;
         let effort = self.link.footer.effort;
         let workspace = self.place.workspace();
         let (session, left) = self.place.start(store, &workspace, trust, effort).await?;
@@ -378,7 +396,7 @@ impl App<'_> {
 }
 
 /// The footer of a UI that starts in `cwd`.
-fn footer(cwd: &Path, model: String, effort: Effort, limits: Limits) -> Footer {
+fn footer(cwd: &Path, model: String, effort: Effort, limits: Limits, subscription: bool) -> Footer {
     let inside_home = config::home().and_then(|home| cwd.strip_prefix(home).ok());
     let directory: String = match inside_home {
         Some(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
@@ -392,6 +410,9 @@ fn footer(cwd: &Path, model: String, effort: Effort, limits: Limits) -> Footer {
         model,
         effort,
         limit: limits.limit,
+        // Read each time it is shown.
+        cost: Cost::default(),
+        subscription,
     }
 }
 

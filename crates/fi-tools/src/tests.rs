@@ -13,7 +13,7 @@ use std::{
 
 use tempfile::TempDir;
 
-use crate::{Contents, Edit, EditError, ReadError, WriteError, edit, read, write};
+use crate::{Contents, Edit, EditError, LineCount, ReadError, WriteError, edit, read, write};
 
 mod shown;
 
@@ -200,7 +200,9 @@ fn edited(before: &str, edits: &[(&str, &str)]) -> (Result<String, String>, Stri
         .iter()
         .map(|&(old, new)| replacing(old, new))
         .collect();
-    let said = edit(&path, &edits).map_err(|error| error.to_string());
+    let said = edit(&path, &edits)
+        .map(|done| done.said)
+        .map_err(|error| error.to_string());
     (said, fs::read_to_string(&path).unwrap())
 }
 
@@ -305,7 +307,7 @@ fn edit_takes_newlines_for_those_of_a_crlf_file() {
 fn write_creates_the_directories_and_counts_the_lines() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("a/b/c");
-    assert_eq!(write(&path, "one\ntwo").unwrap(), "wrote 2 lines");
+    assert_eq!(write(&path, "one\ntwo").unwrap().said, "wrote 2 lines");
     assert_eq!(fs::read_to_string(&path).unwrap(), "one\ntwo");
     // As `fs::write` would have made it.
     let plain = file(&directory, "plain", "");
@@ -318,6 +320,30 @@ fn write_creates_the_directories_and_counts_the_lines() {
         panic!("{error:?}");
     };
     assert_eq!(source.kind(), io::ErrorKind::NotADirectory);
+}
+
+#[test]
+fn edit_and_write_count_the_lines_that_differ() {
+    let directory = tempfile::tempdir().unwrap();
+    let count = |added, removed| Some(LineCount { added, removed });
+    let new = directory.path().join("new");
+    assert_eq!(write(&new, "a\nb\nc\n").unwrap().lines, count(3, 0));
+    assert_eq!(write(&new, "a\nb\nc\n").unwrap().lines, count(0, 0));
+    assert_eq!(write(&new, "a\nB\nB2\nc\n").unwrap().lines, count(2, 1));
+    // A last line without its break is another line.
+    assert_eq!(write(&new, "a\nB\nB2\nc").unwrap().lines, count(1, 1));
+    assert_eq!(write(&new, "").unwrap().lines, count(0, 4));
+    let edited = |text: &str, old: &str, new: &str| {
+        let path = file(&directory, "edited", text);
+        edit(&path, &[replacing(old, new)]).unwrap().lines
+    };
+    assert_eq!(edited("a\nb\nc\n", "b\n", ""), count(0, 1));
+    assert_eq!(edited("a\nb\nc\n", "b", "B\nB2"), count(2, 1));
+    assert_eq!(edited("a\nb", "b", "b\n"), count(1, 1));
+    // What cannot be read is not counted.
+    let binary = file(&directory, "binary", "a\n");
+    fs::set_permissions(&binary, Permissions::from_mode(0o200)).unwrap();
+    assert_eq!(write(&binary, "b\n").unwrap().lines, None);
 }
 
 #[test]

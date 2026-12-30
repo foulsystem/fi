@@ -1,0 +1,342 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! What is recorded of each request. The clock of tokio is paused, so waits take no time.
+
+use std::{
+    convert::Infallible,
+    fmt::Write as _,
+    pin::Pin,
+    task::{Context, Poll},
+    time::Duration,
+};
+
+use anthropic::transport::{
+    Body, Bytes, TransportError,
+    http_body::{self, Frame},
+};
+use fi_core::{CacheMiss, ErrorName, Failure, Tokens, Try};
+
+use super::*;
+
+/// A marker that stands for the text of a request, which an error of the API may quote.
+const MARKER: &str = "MARKER_of_the_request";
+
+/// Events of a stream.
+type Sent = Vec<(&'static str, Value)>;
+
+/// The start of a response that used these, then says one word.
+fn started(usage: &Value, miss: &Value) -> Sent {
+    vec![
+        (
+            "message_start",
+            json!({"type": "message_start", "message": {
+                "id": "msg_1", "type": "message", "role": "assistant", "model": "the-answering",
+                "content": [], "stop_reason": null, "stop_sequence": null,
+                "diagnostics": {"cache_miss_reason": miss},
+                "usage": usage,
+            }}),
+        ),
+        (
+            "content_block_start",
+            json!({"type": "content_block_start", "index": 0_i32,
+                "content_block": {"type": "text", "text": ""}}),
+        ),
+        (
+            "content_block_delta",
+            json!({"type": "content_block_delta", "index": 0_i32,
+                "delta": {"type": "text_delta", "text": "done"}}),
+        ),
+    ]
+}
+
+/// A whole response that ends with `stop`.
+fn whole(stop: &str) -> Sent {
+    let usage = json!({
+        "input_tokens": 11_i32, "output_tokens": 1_i32,
+        "cache_read_input_tokens": 13_i32, "cache_creation_input_tokens": 15_i32,
+        "cache_creation": {"ephemeral_5m_input_tokens": 7_i32, "ephemeral_1h_input_tokens": 8_i32},
+    });
+    let miss = json!({"type": "system_changed", "cache_missed_input_tokens": 99_i32});
+    let mut events = started(&usage, &miss);
+    events.extend([
+        (
+            "content_block_stop",
+            json!({"type": "content_block_stop", "index": 0_i32}),
+        ),
+        (
+            "message_delta",
+            json!({"type": "message_delta",
+                "delta": {"stop_reason": stop, "stop_sequence": null},
+                "usage": {"output_tokens": 42_i32,
+                    "output_tokens_details": {"thinking_tokens": 5_i32}}}),
+        ),
+        ("message_stop", json!({"type": "message_stop"})),
+    ]);
+    events
+}
+
+/// The tokens `whole` uses.
+const USED: Tokens = Tokens {
+    input: 11,
+    output: 42,
+    thinking: Some(5),
+    cache_read: 13,
+    cache_write_5m: 7,
+    cache_write_1h: 8,
+};
+
+/// The events as a stream sends them.
+fn text_of(events: &[(&'static str, Value)]) -> String {
+    let mut text = String::new();
+    for &(name, ref data) in events {
+        write!(text, "event: {name}\ndata: {data}\n\n").unwrap();
+    }
+    text
+}
+
+fn answer(mock: &MockHttpClient, body: impl Into<Body>) {
+    let response = hyper::Response::builder()
+        .header("content-type", "text/event-stream")
+        .header("request-id", "req_1")
+        .body(body.into())
+        .unwrap();
+    mock.push_response(response);
+}
+
+fn error(mock: &MockHttpClient, status: u16, kind: &str) {
+    mock.push_json(
+        status,
+        json!({"type": "error", "error": {"type": kind, "message": MARKER}}),
+    );
+}
+
+/// A body that sends this and then nothing more.
+struct Stalls(Option<Bytes>);
+
+impl http_body::Body for Stalls {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        self.0.take().map_or(Poll::Pending, |data| {
+            Poll::Ready(Some(Ok(Frame::data(data))))
+        })
+    }
+}
+
+/// One turn of `provider` on a conversation that asked for two efforts, given up after
+/// `patience`. Returns its tries.
+async fn ask(provider: &Anthropic, patience: Duration) -> Vec<Try> {
+    let preamble = Preamble {
+        session: SESSION,
+        system: "",
+        tools: &[],
+    };
+    let entries = [
+        Entry::Effort(Effort::Low),
+        Entry::User(vec![Content::Text("go".to_owned())]),
+        Entry::Effort(Effort::Max),
+        Entry::User(vec![Content::Text("go on".to_owned())]),
+    ];
+    let (events, _shown) = mpsc::unbounded_channel::<Event>();
+    let tries = Tries::default();
+    let request = Request {
+        preamble,
+        entries: &entries,
+        tries: &tries,
+    };
+    drop(tokio::time::timeout(patience, provider.turn(request, &events)).await);
+    tries.into_vec()
+}
+
+async fn tried(mock: &MockHttpClient) -> Vec<Try> {
+    let provider = Anthropic::new(mock.client(), DEFAULT_MODEL);
+    ask(&provider, Duration::from_hours(1)).await
+}
+
+fn named(name: &str) -> Failure {
+    Failure::Named(ErrorName::parse(name).unwrap())
+}
+
+/// How each try ended.
+fn ends(tries: &[Try]) -> Vec<Result<Stop, Failure>> {
+    tries.iter().map(|made| made.ended.clone()).collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_answer_is_recorded_with_all_it_says() {
+    let mock = MockHttpClient::new();
+    answer(&mock, text_of(&whole("end_turn")));
+    let tries = tried(&mock).await;
+    let [ref made] = tries[..] else {
+        panic!("{tries:?}")
+    };
+    assert_eq!(made.provider, ProviderId::new(ID));
+    assert!(!made.subscription);
+    assert_eq!(made.model, DEFAULT_MODEL);
+    assert_eq!(made.effort, Some(Effort::Max));
+    assert!(made.first_token.is_some());
+    assert_eq!(made.ended, Ok(Stop::Done));
+    assert_eq!(made.answered_by.as_deref(), Some("the-answering"));
+    assert_eq!(made.request_id.as_deref(), Some("req_1"));
+    assert_eq!(made.tokens, Some(USED));
+    assert_eq!(
+        made.cache_miss,
+        Some(CacheMiss {
+            reason: "system_changed".to_owned(),
+            tokens: Some(99),
+        })
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_login_is_the_same_provider_with_a_subscription() {
+    let mock = MockHttpClient::new();
+    answer(&mock, text_of(&whole("tool_use")));
+    let provider = Anthropic {
+        credential: Credential::Login,
+        ..Anthropic::new(mock.client(), DEFAULT_MODEL)
+    };
+    let tries = ask(&provider, Duration::from_hours(1)).await;
+    assert_eq!(tries[0].provider, ProviderId::new(ID));
+    assert!(tries[0].subscription);
+    assert_eq!(ends(&tries), [Ok(Stop::Tools)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn without_the_two_kinds_of_cache_the_written_one_is_the_one_asked_for() {
+    for (lifetime, short, long) in [
+        (CacheLifetime::FiveMinutes, 15, 0),
+        (CacheLifetime::OneHour, 0, 15),
+    ] {
+        let mock = MockHttpClient::new();
+        let usage = json!({"input_tokens": 1_i32, "output_tokens": 2_i32,
+            "cache_creation_input_tokens": 15_i32});
+        let mut events = started(&usage, &Value::Null);
+        events.extend(whole("end_turn").split_off(3));
+        answer(&mock, text_of(&events));
+        let provider = Anthropic::new(mock.client(), DEFAULT_MODEL).with_cache(lifetime);
+        let tries = ask(&provider, Duration::from_hours(1)).await;
+        let tokens = tries[0].tokens.unwrap();
+        assert_eq!(
+            (tokens.cache_write_5m, tokens.cache_write_1h),
+            (short, long)
+        );
+        assert_eq!(tries[0].cache_miss, None);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_failed_request_says_why_and_never_with_its_text() {
+    let mock = MockHttpClient::new();
+    error(&mock, 529, "overloaded_error");
+    mock.push_json(500_u16, format!("<html>{MARKER}"));
+    mock.push_error(TransportError::connect(std::io::Error::other(MARKER)));
+    mock.push_error(TransportError::timeout(std::io::Error::other(MARKER)));
+    answer(&mock, text_of(&whole("end_turn")));
+    let tries = tried(&mock).await;
+    assert_eq!(
+        ends(&tries),
+        [
+            Err(named("overloaded_error")),
+            Err(Failure::Status(500)),
+            Err(Failure::Connection),
+            Err(Failure::Timeout),
+            Ok(Stop::Done),
+        ]
+    );
+    assert!(tries[..4].iter().all(|made| made.tokens.is_none()));
+    assert!(!format!("{tries:?}").contains(MARKER));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_request_is_not_sent_again() {
+    for (kind, ended) in [
+        ("invalid_request_error", named("invalid_request_error")),
+        ("Not a word", Failure::Status(400)),
+    ] {
+        let mock = MockHttpClient::new();
+        error(&mock, 400, kind);
+        let tries = tried(&mock).await;
+        assert_eq!(ends(&tries), [Err(ended)]);
+        assert!(!format!("{tries:?}").contains(MARKER));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stream_that_breaks_off_keeps_the_tokens_it_announced() {
+    let usage = json!({"input_tokens": 11_i32, "output_tokens": 1_i32});
+    let begun = started(&usage, &Value::Null);
+    let mock = MockHttpClient::new();
+    let mut in_error = begun.clone();
+    in_error.push((
+        "error",
+        json!({"type": "error", "error": {"type": "overloaded_error", "message": MARKER}}),
+    ));
+    answer(&mock, text_of(&in_error));
+    mock.push_events_then_error(
+        begun.clone(),
+        TransportError::io(std::io::Error::other(MARKER)),
+    );
+    mock.push_events_then_error(
+        begun,
+        TransportError::timeout(std::io::Error::other(MARKER)),
+    );
+    answer(&mock, text_of(&whole("end_turn")));
+    let tries = tried(&mock).await;
+    assert_eq!(
+        ends(&tries),
+        [
+            Err(named("overloaded_error")),
+            Err(Failure::Broken),
+            Err(Failure::Timeout),
+            Ok(Stop::Done),
+        ]
+    );
+    for made in &tries[..3] {
+        let tokens = made.tokens.unwrap();
+        assert_eq!((tokens.input, tokens.output), (11, 1));
+        assert!(made.first_token.is_some());
+    }
+    assert!(!format!("{tries:?}").contains(MARKER));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_response_that_ends_for_no_known_reason_is_broken() {
+    let mock = MockHttpClient::new();
+    answer(&mock, text_of(&whole("a_new_reason")));
+    let tries = tried(&mock).await;
+    assert_eq!(ends(&tries), [Err(Failure::Broken)]);
+    assert_eq!(tries[0].tokens, Some(USED));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_given_up_is_cancelled_with_what_it_had() {
+    // `mock.client()` does not wait: this one does, so that no timeout of its own ends the try.
+    let provider_of = |mock: &MockHttpClient| {
+        let client = anthropic::Client::builder()
+            .api_key("test")
+            .http_client(mock.clone())
+            .build()
+            .unwrap();
+        Anthropic::new(client, DEFAULT_MODEL)
+    };
+    let mock = MockHttpClient::new();
+    mock.push_stall();
+    let before = ask(&provider_of(&mock), Duration::from_secs(1)).await;
+    assert_eq!(ends(&before), [Err(Failure::Cancelled)]);
+    assert_eq!((before[0].tokens, before[0].first_token), (None, None));
+
+    let usage = json!({"input_tokens": 11_i32, "output_tokens": 1_i32});
+    let begun = text_of(&started(&usage, &Value::Null));
+    answer(&mock, Body::new(Stalls(Some(begun.into()))));
+    let after = ask(&provider_of(&mock), Duration::from_secs(1)).await;
+    assert_eq!(ends(&after), [Err(Failure::Cancelled)]);
+    assert_eq!(after[0].tokens.unwrap().input, 11);
+    assert!(after[0].first_token.is_some());
+}

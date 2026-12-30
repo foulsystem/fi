@@ -52,9 +52,12 @@ pub(crate) fn billing(first_user_text: &str) -> String {
     )
 }
 
+/// The beta of a request with a subscription.
+pub(crate) const LOGIN_BETA: &str = "oauth-2025-04-20";
+
 /// Asked for before the betas of every request.
 pub(crate) fn betas() -> Vec<AnthropicBeta> {
-    ["claude-code-20250219", "oauth-2025-04-20"]
+    ["claude-code-20250219", LOGIN_BETA]
         .map(AnthropicBeta::from)
         .into()
 }

@@ -2,7 +2,7 @@
 
 A minimal coding agent: a loop, four tools, Nushell built in as the shell, SQLite as the default memory, Claude as the first provider.
 
-Status: steps 1 to 9 of the build order are in place, and the first two of the six parts of step 10: messages while fi works with the thinking of the model, and the UI. Of [Storage](#storage), the schema, projects, commits and titles are in place; fi does not yet record requests or tool calls, set prices, import or search. The live checks of steps 2 and 3 passed on 2026-12-27, those of steps 4 to 8 on 2026-12-28. Read [docs/THINKING.md](docs/THINKING.md) before reversing a decision here: it holds the measurements and the options already rejected.
+Status: steps 1 to 9 of the build order are in place, and the first two of the six parts of step 10: messages while fi works with the thinking of the model, and the UI. Of [Storage](#storage), the schema, projects, commits, titles, requests, tool calls, prices and costs are in place; fi does not yet import or search. The live checks of steps 2 and 3 passed on 2026-12-27, those of steps 4 to 8 on 2026-12-28. Read [docs/THINKING.md](docs/THINKING.md) before reversing a decision here: it holds the measurements and the options already rejected.
 
 ## Shape
 
@@ -983,7 +983,7 @@ fi runs commands with the user's rights and does not ask. Isolation belongs to a
 
 It looks and behaves like pi in fullscreen: the conversation scrolls, the prompt and the footer stay in place, with pi's keys and the colours of its dark theme. `fi-tui` only draws and reads keys. Two channels connect it to `fi`, and it knows no session, provider or file. When it ends, the conversation is printed to the normal screen.
 
-The footer shows what the session cost: `$0.42`, or `$0.42+` when the price of some requests is not known.
+The footer shows what the session cost: `$0.42`, `$0.42+` when the price of some requests is not known, or `$?` when that of none is. ` (sub)` follows with a login: the subscription pays, so the amount is what the API would charge.
 
 What pi does not have:
 
