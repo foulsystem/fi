@@ -247,7 +247,7 @@ Everything goes to one JSON Lines file per day (UTC), `~/.local/state/fi/log/`, 
 
 | Metric | Labels |
 |---|---|
-| `fi_tokens_total` | `model`, `kind` (`input`, `output`, `cache_read`, `cache_write`), `purpose` (`turn`, `web`, `compaction`) |
+| `fi_tokens_total` | `model`, `kind` (`input`, `output`, `cache_read`, `cache_write`), `purpose` (`turn`, `btw`, `web`, `compaction`) |
 | `fi_turn_seconds`, `fi_first_token_seconds` | `model` |
 | `fi_tool_seconds`, `fi_tool_output_bytes` | `tool` |
 | `fi_tool_calls_total` | `tool`, `failed` |
