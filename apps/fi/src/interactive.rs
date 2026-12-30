@@ -10,6 +10,7 @@ mod shell;
 mod side;
 
 use std::{
+    collections::HashMap,
     fs,
     io::{self, Write as _},
     path::{Path, PathBuf},
@@ -19,9 +20,7 @@ use std::{
 };
 
 use fi_anthropic::{Anthropic, AnthropicError};
-use fi_core::{
-    Catalog as _, Cost, Effort, Entry, Event, Journal as _, Model, Outcome, Provider as _,
-};
+use fi_core::{Catalog as _, Cost, Effort, Event, Journal as _, Model, Outcome, Provider as _};
 use fi_extension::Extensions;
 use fi_runtime::{
     Extended, Found, Limits, Loaded, Message, Queue, TableError, Toolbox, Trust, User, When,
@@ -94,6 +93,10 @@ struct Link {
     context: Option<u64>,
     /// When what the next request is sent after was last stored.
     stored: SystemTime,
+    /// The model of the last prompt, which may still be answered.
+    asked: String,
+    /// When each model was last sent the context, from which its cache lasts.
+    sent: HashMap<String, SystemTime>,
     /// The provider, as asked for its models and side questions: a copy, since the loop has the
     /// other one.
     beside: Anthropic,
@@ -122,18 +125,22 @@ impl Link {
         self.say(update.unwrap_or_else(|error| Update::Error(described(&error))));
     }
 
-    /// The limits of a prompt of the model the footer shows.
-    fn limits(&self) -> Limits {
-        capped(self.limits, &self.store, &self.footer.model).unwrap_or_else(|error| {
+    /// The limits of a prompt to `model`.
+    fn limits(&self, model: &str) -> Limits {
+        capped(self.limits, &self.store, model).unwrap_or_else(|error| {
             self.say(Update::Error(described(&error)));
             self.limits
         })
     }
 
-    /// Shows the footer, with the branch, the limit and the cost as they are now.
+    /// Shows the footer, with the branch, the limits, the cache and the cost as they are now.
     fn footer(&mut self) {
         self.footer.branch = branch(&self.cwd);
-        self.footer.limit = self.limits().limit;
+        let limits = self.limits(&self.footer.model);
+        self.footer.limit = limits.limit;
+        self.footer.idle_limit = limits.idle_limit;
+        let sent = self.sent.get(&self.footer.model);
+        self.footer.cache = sent.and_then(|sent| sent.checked_add(limits.cache_lifetime));
         match self.store.cost(self.session) {
             Ok(cost) => self.footer.cost = cost,
             Err(error) => self.say(Update::Error(described(&error))),
@@ -147,27 +154,14 @@ impl Link {
         self.footer();
     }
 
-    /// Shows the stored conversation of `session`, as far as it is in its context, and until when
-    /// the cache of its last request lasts.
+    /// Shows the stored conversation of `session`, as far as it is in its context.
     fn show(&mut self, session: &Session) -> Result<(), StoreError> {
         let history = session.history(None)?;
-        self.footer.cache = fi_runtime::requested(&history)
-            .and_then(|start| start.checked_add(self.limits.cache_lifetime));
-        let shown = history
+        self.sent = fi_runtime::requested(&history);
+        self.context = fi_runtime::context_tokens(&history);
+        let entries = fi_runtime::context(&history)
             .iter()
-            .rposition(|record| matches!(record.entry, Entry::Compaction(_)))
-            .unwrap_or(0);
-        self.context = history.iter().skip(shown).rev().find_map(|record| {
-            if let Entry::Assistant { usage, .. } = record.entry {
-                Some(usage.context())
-            } else {
-                None
-            }
-        });
-        let entries = history
-            .into_iter()
-            .skip(shown)
-            .map(|record| (record.created_at, record.entry))
+            .map(|record| (record.created_at, record.entry.clone()))
             .collect();
         self.say(Update::Entries(entries));
         Ok(())
@@ -181,7 +175,8 @@ impl Link {
         self.footer();
     }
 
-    /// What is said as `model` is chosen: what its cache does not hold has to be written to it.
+    /// What is said as `model` is chosen: what its cache does not hold has to be written to it,
+    /// after a compaction if that is too much.
     fn chosen(&self, model: &str) -> Result<String, StoreError> {
         let listed = self.store.models(Anthropic::NAME)?;
         let name = listed.iter().find(|listed| listed.id == model);
@@ -190,16 +185,30 @@ impl Link {
         let Some(context) = self.context else {
             return Ok(said);
         };
-        let lifetime = self.limits.cache_lifetime;
-        let cached = self
-            .store
-            .cached(self.session, Anthropic::NAME, model, lifetime)?;
-        let tokens = context.saturating_sub(cached);
-        if cached > 0 && tokens < 1000 {
-            return Ok(format!("{said}: its cache still holds"));
-        }
+        let limits = self.limits(model);
+        let lifetime = limits.cache_lifetime;
+        let sent = self.sent.get(model).copied();
+        let compacted = if limits.passed(context, sent, SystemTime::now()) {
+            let snapshot = self.store.snapshot(self.session)?;
+            let history = &snapshot.history;
+            fi_runtime::filled(snapshot.preamble(), history, limits.limit).compaction
+        } else {
+            None
+        };
+        let (first, tokens) = if let Some(tokens) = compacted {
+            ("fi compacts the context first, then ", tokens)
+        } else {
+            let cached = self
+                .store
+                .cached(self.session, Anthropic::NAME, model, lifetime)?;
+            let tokens = context.saturating_sub(cached);
+            if cached > 0 && tokens < 1000 {
+                return Ok(format!("{said}: its cache still holds"));
+            }
+            ("", tokens)
+        };
         let thousands = (tokens.saturating_add(500) / 1000).max(1);
-        let said = format!("{said}: it has to write about {thousands}k tokens to its cache");
+        let said = format!("{said}: {first}it has to write about {thousands}k tokens to its cache");
         let price = self
             .store
             .cache_write(Anthropic::NAME, model, tokens, lifetime)?;
@@ -341,7 +350,7 @@ impl Link {
 
     /// Says what fills the context.
     fn context(&self) {
-        let limit = self.limits().limit;
+        let limit = self.limits(&self.footer.model).limit;
         let update = self.store.snapshot(self.session).map(|snapshot| {
             let filled = fi_runtime::filled(snapshot.preamble(), &snapshot.history, limit);
             let rows = filled.rows.into_iter().map(|share| ContextRow {
@@ -431,12 +440,13 @@ impl Link {
             Event::Sent(_) | Event::Ran(_) => self.stored = SystemTime::now(),
             Event::Compacted { .. } => {
                 self.context = None;
+                self.sent.clear();
                 self.stored = SystemTime::now();
             }
             // The request of this response was sent after what was stored before it.
             Event::Usage(usage) => {
                 self.context = Some(usage.context());
-                self.footer.cache = self.stored.checked_add(self.limits.cache_lifetime);
+                self.sent.insert(self.asked.clone(), self.stored);
                 self.stored = SystemTime::now();
             }
             Event::Text(_)
@@ -447,8 +457,12 @@ impl Link {
             | Event::Refused { .. } => {}
         }
         let sent = matches!(event, Event::Sent(_));
-        // A command may have changed the branch, and a response has a cost.
-        let changed = matches!(event, Event::Ran(_) | Event::Usage(_));
+        // A command may have changed the branch, a response has a cost, and both a response and a
+        // compaction change what the cache holds.
+        let changed = matches!(
+            event,
+            Event::Ran(_) | Event::Usage(_) | Event::Compacted { .. }
+        );
         self.say(Update::Event(event));
         if sent {
             self.waiting(queue, shell);
@@ -509,6 +523,8 @@ pub(crate) async fn run(start: Interactive) -> Result<ExitCode, FiError> {
             limits: start.limits,
             context: None,
             stored: SystemTime::now(),
+            asked: start.provider.model().to_owned(),
+            sent: HashMap::new(),
             beside: start.provider.clone(),
             listing: JoinSet::new(),
             reviewing: JoinSet::new(),
@@ -666,6 +682,7 @@ impl App {
             .as_ref()
             .map_or_else(Vec::new, |message| message.commands.clone());
         link.stored = SystemTime::now();
+        provider.model().clone_into(&mut link.asked);
         link.say(Update::Working(true));
         let (cancel, cancelled) = watch::channel(false);
         let (events, mut happened) = mpsc::unbounded_channel();
@@ -678,7 +695,7 @@ impl App {
             cancel: &cancelled,
             queue,
         };
-        let limits = link.limits();
+        let limits = link.limits(provider.model());
         let mut flow = Flow::Continue;
         let ended = {
             let answer = fi_runtime::prompt(provider, &tools, session, message, limits, user);
@@ -744,7 +761,7 @@ impl App {
     /// Compacts the session now.
     fn compact(&mut self) {
         let (events, mut happened) = mpsc::unbounded_channel();
-        let limits = self.link.limits();
+        let limits = self.link.limits(&self.link.footer.model);
         let compacted = fi_runtime::compact(&mut self.session, &self.toolbox, limits, &events);
         while let Ok(event) = happened.try_recv() {
             self.link.event(event, &self.queue, &self.shell);
@@ -1065,11 +1082,11 @@ fn footer(cwd: &Path, model: String, effort: Effort, limits: Limits, subscriptio
         model,
         effort,
         limit: limits.limit,
-        // Read each time it is shown.
+        idle_limit: limits.idle_limit,
+        // These two are read each time it is shown.
         cost: Cost::default(),
-        subscription,
-        // Set when the conversation is shown.
         cache: None,
+        subscription,
     }
 }
 

@@ -709,8 +709,8 @@ fn a_model_chosen_while_fi_works_answers_from_the_next_prompt_on() {
     terminal.type_in("haiku\r");
     // The first response took few tokens, which are said as one thousand.
     terminal.shows("Haiku from the next prompt on: it has to write about 1k tokens");
-    // 90% of its window, which is under the configured limit.
-    terminal.shows("/180k");
+    // It has no cache yet, so the lower limit counts.
+    terminal.shows("/100k");
     fs::write(sandbox.work.join("release"), "").unwrap();
     let request = sandbox.api.request();
     assert_eq!(model(&request), "claude-opus-5-6");
@@ -719,6 +719,8 @@ fn a_model_chosen_while_fi_works_answers_from_the_next_prompt_on() {
     settle(&terminal);
     let request = ask(&sandbox, &mut terminal, "more", cached(&done(), 9000));
     assert_eq!(model(&request), "claude-haiku-5-5");
+    // 90% of its window, which is under the configured limit.
+    terminal.shows("/180k");
     settle(&terminal);
     // Each has a cache of its own, which holds what it was last asked.
     for (name, said) in [
@@ -738,6 +740,37 @@ fn a_model_chosen_while_fi_works_answers_from_the_next_prompt_on() {
         terminal.type_in(&format!("{name}\r"));
         terminal.shows(said);
     }
+    terminal.type_in("\u{4}");
+    assert_eq!(terminal.end().0, Some(0_i32));
+    sandbox.remove();
+}
+
+#[test]
+fn a_switch_to_a_model_without_a_cache_compacts_from_the_idle_limit() {
+    let sandbox = Sandbox::new("ui-switch");
+    let config = sandbox.root.join("config/fi/config.toml");
+    fs::write(config, "[compaction]\nidle_limit = 20000\n").unwrap();
+    let mut terminal = Terminal::start(sandbox.fi(&[]));
+    ask(&sandbox, &mut terminal, "go", cached(&done(), 30_000));
+    settle(&terminal);
+    // Its cache holds the context, so only the other limit counts.
+    ask(&sandbox, &mut terminal, "on", cached(&done(), 30_000));
+    terminal.shows("/200k (auto) cache 60m");
+    settle(&terminal);
+    assert!(!sandbox.entries().contains("\"compaction\""));
+
+    terminal.type_in("\u{c}");
+    assert_eq!(sandbox.api.request(), "");
+    sandbox.api.reply(listing());
+    terminal.shows("claude-haiku-5-5");
+    terminal.type_in("haiku\r");
+    terminal.shows("Haiku from the next prompt on: fi compacts the context first");
+    terminal.shows("/20k (auto)");
+    let request = ask(&sandbox, &mut terminal, "more", cached(&done(), 500));
+    assert_eq!(model(&request), "claude-haiku-5-5");
+    terminal.shows("/180k (auto) cache 60m");
+    settle(&terminal);
+    assert!(sandbox.entries().contains("\"compaction\""));
     terminal.type_in("\u{4}");
     assert_eq!(terminal.end().0, Some(0_i32));
     sandbox.remove();

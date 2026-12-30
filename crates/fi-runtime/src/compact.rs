@@ -6,6 +6,7 @@
 
 use std::{
     borrow::Cow,
+    collections::HashMap,
     mem,
     time::{Duration, SystemTime},
 };
@@ -16,7 +17,7 @@ use fi_store::{Record, Session, StoreError};
 use metrics::counter;
 use tracing::{field, info_span};
 
-use crate::toolbox::Toolbox;
+use crate::{inspect::context, toolbox::Toolbox};
 
 #[cfg(test)]
 mod tests;
@@ -40,59 +41,66 @@ pub struct Limits {
     pub turns: u32,
     /// The context size, in tokens, above which the session is compacted.
     pub limit: u64,
-    /// The same, for a prompt sent once the cache has expired.
+    /// The same, for a prompt to a model whose cache does not hold the context.
     pub idle_limit: u64,
     /// How long the provider keeps its cache, from the start of a request.
     pub cache_lifetime: Duration,
 }
 
 impl Limits {
-    /// Whether the context at the end of `history` is too large to be sent again as it is. One
-    /// without a response never is.
-    fn passed(self, history: &[Record], now: SystemTime) -> bool {
-        let Some(at) = history.iter().rposition(|record| {
-            matches!(record.entry, Entry::Assistant { .. } | Entry::Compaction(_))
-        }) else {
-            return false;
-        };
-        let Some(&Record {
-            entry: Entry::Assistant { usage, .. },
-            ..
-        }) = history.get(at)
-        else {
-            return false;
-        };
-        let expired = || {
-            requested(history).is_some_and(|sent| {
-                now.duration_since(sent)
-                    .is_ok_and(|age| age >= self.cache_lifetime)
-            })
-        };
-        let tokens = usage.context();
-        tokens > self.limit || tokens > self.idle_limit && expired()
+    /// Whether a context of `tokens` is too large to be sent as it is, to a model that was last
+    /// sent it at `sent`, if it was.
+    #[must_use]
+    pub fn passed(self, tokens: u64, sent: Option<SystemTime>, now: SystemTime) -> bool {
+        let cold = sent.is_none_or(|sent| {
+            now.duration_since(sent)
+                .is_ok_and(|age| age >= self.cache_lifetime)
+        });
+        tokens > self.limit || tokens > self.idle_limit && cold
     }
 }
 
-/// When the request of the last response of `history` started, from which the provider keeps its
-/// cache: the entry before a response was stored then.
+/// When the last request with the context of `history` started, for each model that got one. The
+/// provider keeps its cache from then on, and each model has its own.
 #[must_use]
-pub fn requested(history: &[Record]) -> Option<SystemTime> {
-    let at = history
-        .iter()
-        .rposition(|record| matches!(record.entry, Entry::Assistant { .. }))?;
-    let sent = history.get(..at).and_then(<[Record]>::last)?;
-    Some(sent.created_at)
+pub fn requested(history: &[Record]) -> HashMap<String, SystemTime> {
+    let sent = context(history).windows(2).filter_map(|pair| {
+        // The entry before a response was stored as its request started.
+        if let [ref before, ref response] = *pair
+            && let Entry::Assistant { ref origin, .. } = response.entry
+        {
+            Some((origin.model.clone(), before.created_at))
+        } else {
+            None
+        }
+    });
+    sent.collect()
 }
 
-/// Compacts `session` if its context has passed a limit, before it is sent again.
+/// The tokens of the context of `history` at its last response. None without one.
+#[must_use]
+pub fn context_tokens(history: &[Record]) -> Option<u64> {
+    context(history).iter().rev().find_map(|record| {
+        if let Entry::Assistant { usage, .. } = record.entry {
+            Some(usage.context())
+        } else {
+            None
+        }
+    })
+}
+
+/// Compacts `session` if its context has passed a limit, before it is sent to `model`.
 pub(crate) fn when_passed(
     session: &mut Session,
     toolbox: &Toolbox,
+    model: &str,
     limits: Limits,
     events: &Events,
 ) -> Result<(), StoreError> {
     let history = session.history(None)?;
-    if limits.passed(&history, SystemTime::now()) {
+    let sent = requested(&history).get(model).copied();
+    if context_tokens(&history).is_some_and(|tokens| limits.passed(tokens, sent, SystemTime::now()))
+    {
         store(session, toolbox, &history, limits.limit, events)?;
     }
     Ok(())
