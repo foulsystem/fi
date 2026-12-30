@@ -2,7 +2,7 @@
 
 A minimal coding agent: a loop, four tools, Nushell built in as the shell, SQLite as the default memory, Claude as the first provider.
 
-Status: steps 1 to 9 of the build order are in place, and the first two of the six parts of step 10: messages while fi works with the thinking of the model, and the UI. Of [Storage](#storage), the schema, projects, commits, titles, requests, tool calls, prices and costs are in place; fi does not yet import or search. The live checks of steps 2 and 3 passed on 2026-12-27, those of steps 4 to 8 on 2026-12-28. Read [docs/THINKING.md](docs/THINKING.md) before reversing a decision here: it holds the measurements and the options already rejected.
+Status: steps 1 to 9 of the build order are in place, and the first two of the six parts of step 10: messages while fi works with the thinking of the model, and the UI. All of [Storage](#storage) is in place, with `fi import` for pi's sessions and `fi search`. The live checks of steps 2 and 3 passed on 2026-12-27, those of steps 4 to 8 on 2026-12-28. Read [docs/THINKING.md](docs/THINKING.md) before reversing a decision here: it holds the measurements and the options already rejected.
 
 ## Shape
 
@@ -18,14 +18,16 @@ One binary, no required runtime dependency, built from a workspace of small crat
 | `fi-extension` | the [hooks](#extensions) of an extension, and fi's own extensions, one module each; the first is `rtk` | `fi-core` | `tokio` (`process`) |
 | `fi-compaction` | the compacted view, one module per algorithm | nothing | none |
 | `fi-runtime` | a working session: system prompt, built-in tools, `recall`, when to compact | all above except `fi-anthropic` | `globset`, `ignore`, `serde-saphyr` |
+| `fi-pi` | pi's session files, read as fi's entries and requests | `fi-core` | `serde`, `serde_json` |
 | `fi-tui` | the [terminal UI](#terminal-ui): drawing, keys, scrolling, selection | `fi-core` | `ratatui`, `ratatui-textarea`, `pulldown-cmark` |
-| `fi` | the binary: arguments, paths, choice of provider, printing | `fi-core`, `fi-store`, `fi-extension`, `fi-runtime`, `fi-anthropic`, `fi-tui` | `clap`, `toml`, `tempfile` |
+| `fi` | the binary: arguments, paths, choice of provider, printing | `fi-core`, `fi-store`, `fi-extension`, `fi-runtime`, `fi-anthropic`, `fi-pi`, `fi-tui` | `clap`, `toml`, `tempfile` |
 
-Later: `fi-mcp` (MCP servers), `fi-acp` (editors, through the Agent Client Protocol), `fi-pi` (pi session files) and `fi-piext` (pi extensions).
+Later: `fi-mcp` (MCP servers), `fi-acp` (editors, through the Agent Client Protocol) and `fi-piext` (pi extensions).
 
 ```text
 fi ─┬─ fi-tui ──────────────────┐
     ├─ fi-anthropic ────────────┤
+    ├─ fi-pi ───────────────────┤
     └─ fi-runtime ─┬─ fi-store ─┴─ fi-core
                    ├─ fi-nu
                    ├─ fi-tools
@@ -364,7 +366,7 @@ All sessions are in `fi.db`, a SQLite database. No type of `diesel` is public. T
 - **UUID:** each session also has a random one. It is the session id the provider gets, so a session keeps it when it is resumed. People use the number.
 - **Entries never change.** `body` is written once. Only `message_tokens` is filled in later, when the next response tells it.
 - **Times** are in milliseconds since 1970, UTC.
-- **Reading from outside:** `fi entries <id>` prints a session as JSON lines: one for the session, one per entry with every branch, then `{"head": 12}`. `recall` uses it. `body` is plain JSON, so `open fi.db | query db` works from Nushell too.
+- **Reading from outside:** `fi entries <id>` prints a session as JSON lines: one for the session, one per entry with every branch, then `{"head": 12}`. `fi entries --entry <n>` prints the session that holds entry `n`. `recall` uses both. `body` is plain JSON, so `open fi.db | query db` works from Nushell too.
 
 ```sql
 create table project (
@@ -702,6 +704,8 @@ The notes of changed files that fi adds to a user message are left out: they are
 ```nu
 recall "auth token"    # entries of this session matching a regex, with their numbers
 recall 1253            # one entry in full
+recall --all "words"   # all sessions, through `fi search`
+recall --all 1253      # an entry of any session
 ```
 
 A search gives every match, and the [output limit](#tools) of the tools applies to it. An entry with tool calls ends with the number of the entry that holds their results, and each result is shown under its call.
@@ -831,7 +835,7 @@ Data
 - Closures name their parameter: {|f| $f.name }
 - Case-insensitive match: =~ '(?i)text'
 
-recall 'regex' searches earlier entries of this session, ignoring case. recall 1253 shows one in full.
+recall 'regex' searches earlier entries of this session, ignoring case. recall 1253 shows one in full. recall --all 'words' searches all sessions, and recall --all 1253 shows an entry of any of them.
 ```
 
 A guide for writing `.nu` scripts is a skill, not part of this text: it is needed rarely, and this text is in every request.

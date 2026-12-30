@@ -11,7 +11,7 @@ use std::{
 
 use fi_store::{Commit, Places};
 
-use super::{Workspace, languages, main_directory, remote};
+use super::{Workspace, languages, main_directory, remote, remote_of};
 
 /// A directory with its symbolic links resolved, as git gives paths, removed when dropped.
 pub(crate) struct Repositories(pub(crate) PathBuf);
@@ -285,6 +285,21 @@ fn every_form_of_a_remote_gives_host_and_path() {
     }
     assert_eq!(remote("ssh://git@[::1]:22/a").as_deref(), Some("[::1]/a"));
     assert_eq!(remote("http://[::1]/a").as_deref(), Some("[::1]/a"));
+}
+
+#[test]
+fn a_written_remote_is_a_url_or_host_and_path() {
+    for written in [
+        "host/a/b",
+        "host/a/b.git",
+        "git@host:a/b.git",
+        "https://host/a/b",
+    ] {
+        assert_eq!(remote_of(written).as_deref(), Some("host/a/b"), "{written}");
+    }
+    for written in ["", "/srv/a/b", "./a/b", "../a/b", "host", "file:///srv/a"] {
+        assert_eq!(remote_of(written), None, "{written}");
+    }
 }
 
 #[test]

@@ -75,7 +75,7 @@ impl Workspace {
     }
 
     /// What tells which project the directory is of. Nothing outside a repository.
-    pub(crate) async fn places(&self) -> Places {
+    pub async fn places(&self) -> Places {
         let places = async {
             let common = self
                 .line(&["rev-parse", "--path-format=absolute", "--git-common-dir"])
@@ -185,6 +185,19 @@ fn main_directory(common: &str) -> Option<String> {
         _ => path,
     };
     main.to_str().map(str::to_owned)
+}
+
+/// The remote that `written` names, as [`Workspace::places`] gives it: a URL that git reads, or
+/// `host/owner/repo`. Nothing for a local path.
+#[must_use]
+pub fn remote_of(written: &str) -> Option<String> {
+    if written.contains(':') {
+        remote(written)
+    } else if written.starts_with(['/', '.']) {
+        None
+    } else {
+        remote(&format!("https://{written}"))
+    }
 }
 
 /// A remote as `host/owner/repo`, or nothing for a local path. It never holds a user or a

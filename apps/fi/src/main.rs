@@ -3,10 +3,11 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! `fi "<prompt>"`: one prompt, answered in a new session, or with `-c` or `-s` in a stored one.
-//! `fi` without a prompt: a UI, in a terminal. `fi entries`, `fi rm`, `fi project`, `fi models`,
-//! `fi login` and `fi logout`.
+//! `fi` without a prompt: a UI, in a terminal. `fi entries`, `fi search`, `fi import`, `fi rm`,
+//! `fi project`, `fi models`, `fi login` and `fi logout`.
 
 mod config;
+mod import;
 mod interactive;
 mod login;
 mod models;
@@ -32,13 +33,13 @@ use clap::{
 };
 use fi::log::{self, Level, Log, LogError};
 use fi_anthropic::{Anthropic, AnthropicError, Login, LoginError, Method};
-use fi_core::{Catalog as _, Effort, Event, Journal as _, LoopError, Outcome};
+use fi_core::{Catalog as _, Effort, Event, Journal as _, LoopError, Outcome, ToolSpec};
 use fi_extension::{Extensions, rtk};
 use fi_runtime::{
-    Extended, LeftOut, Limits, NewSession, NuError, Queue, ResumeError, StartError, Toolbox, Trust,
-    User, Workspace,
+    Extended, LeftOut, Limits, NewSession, NuError, Queue, ResumeError, StartError, SystemError,
+    Toolbox, Trust, User, Workspace,
 };
-use fi_store::{Project, Session, Store, StoreError, TagKind};
+use fi_store::{Hit, Project, Search, Session, Store, StoreError, TagKind};
 use mimalloc::MiMalloc;
 use tokio::{
     signal::unix::{Signal, SignalKind, signal},
@@ -47,6 +48,7 @@ use tokio::{
 
 use crate::{
     config::{Config, ConfigError},
+    import::{ImportArgs, ImportError},
     interactive::Interactive,
     screen::Screen,
     trust::TrustFileError,
@@ -99,7 +101,16 @@ enum Command {
     /// Forget the sign-in.
     Logout,
     /// Print a session, one JSON object per line.
-    Entries { id: i64 },
+    Entries {
+        id: i64,
+        /// ID is the number of an entry: print the session that holds it.
+        #[arg(long)]
+        entry: bool,
+    },
+    /// Search all sessions by what was written in them, the best first.
+    Search(SearchArgs),
+    /// Import sessions of pi.
+    Import(ImportArgs),
     /// Delete a session.
     Rm { id: i64 },
     /// List the projects, or change them.
@@ -109,6 +120,26 @@ enum Command {
     },
     /// List the models and their prices.
     Models,
+}
+
+/// What `fi search` searches for.
+#[derive(Debug, clap::Args)]
+struct SearchArgs {
+    /// The words, all of them in one message of a session. Words between double quotes are a
+    /// phrase.
+    words: String,
+    /// The number of the only project to search.
+    #[arg(long)]
+    project: Option<i64>,
+    /// The first day to search, as 2026-01-31.
+    #[arg(long, value_name = "DATE")]
+    since: Option<String>,
+    /// The most sessions to give.
+    #[arg(long, default_value_t = 20)]
+    limit: u32,
+    /// Print one JSON object per line.
+    #[arg(long)]
+    json: bool,
 }
 
 /// What `fi project` changes.
@@ -149,6 +180,21 @@ enum Opened {
     Stored(Session),
 }
 
+/// What a session of another agent gets as fi first continues it.
+struct Adoption {
+    system: String,
+    specs: Vec<ToolSpec>,
+}
+
+/// The session of an [`Opened`], started when it was new.
+struct Ready {
+    session: Session,
+    /// What was left out of its system prompt.
+    left: Vec<LeftOut>,
+    /// What it still has to get, when another agent made it.
+    adoption: Option<Adoption>,
+}
+
 /// Why `fi` failed.
 #[derive(Debug, thiserror::Error)]
 enum FiError {
@@ -178,6 +224,10 @@ enum FiError {
     Store(#[from] StoreError),
     #[error(transparent)]
     Start(#[from] StartError),
+    #[error(transparent)]
+    Prompt(#[from] SystemError),
+    #[error(transparent)]
+    Import(#[from] ImportError),
     #[error("no session in {}", .0.display())]
     NoSessionHere(PathBuf),
     #[error("{} is not a directory any more", .0.display())]
@@ -234,7 +284,16 @@ async fn run(args: Args) -> Result<ExitCode, FiError> {
             login::sign_in(&Login::at(&data_dir()?), method).await?;
         }
         Some(Command::Logout) => login::sign_out(&Login::at(&data_dir()?))?,
-        Some(Command::Entries { id }) => entries(id)?,
+        Some(Command::Entries { id, entry }) => entries(id, entry)?,
+        Some(Command::Search(args)) => search(&args)?,
+        Some(Command::Import(args)) => {
+            let store = open_store(&data_dir()?)?;
+            let tally = import::import(&store, &args, tool_env(env::vars_os())).await?;
+            print_answer(&tally.report())?;
+            if tally.failed() {
+                return Ok(ExitCode::FAILURE);
+            }
+        }
         Some(Command::Rm { id }) => {
             open_store(&data_dir()?)?.remove(id)?;
             eprintln!("deleted session {id}");
@@ -273,13 +332,46 @@ fn open_store(data: &Path) -> Result<Store, FiError> {
     Ok(store)
 }
 
-/// Prints session `id`. A reader that stops early, such as `head`, is not a failure.
-fn entries(id: i64) -> Result<(), FiError> {
+/// Prints session `id`, or with `of_entry` the one that holds the entry `id`. A reader that
+/// stops early, such as `head`, is not a failure.
+fn entries(id: i64, of_entry: bool) -> Result<(), FiError> {
     let store = open_store(&data_dir()?)?;
+    let id: i64 = if of_entry { store.session_of(id)? } else { id };
     match store.export(id, &mut io::stdout().lock()) {
         Err(StoreError::Write(ref source)) if source.kind() == io::ErrorKind::BrokenPipe => Ok(()),
         exported => Ok(exported?),
     }
+}
+
+/// Prints the sessions that hold the words of `args`.
+fn search(args: &SearchArgs) -> Result<(), FiError> {
+    let hits = open_store(&data_dir()?)?.search(&Search {
+        words: &args.words,
+        project: args.project,
+        since: args.since.as_deref(),
+        limit: args.limit,
+    })?;
+    let text: String = if args.json {
+        hits.iter()
+            .map(|hit| serde_json::to_string(hit).map(|line| format!("{line}\n")))
+            .collect::<Result<_, _>>()
+            .map_err(|source| FiError::Write(source.into()))?
+    } else {
+        hits.iter().map(found).collect()
+    };
+    print_answer(&text)
+}
+
+/// The lines of one session that a search found.
+fn found(hit: &Hit) -> String {
+    format!(
+        "{}  {}  {}  {}\n  {}\n",
+        hit.session,
+        hit.date,
+        hit.project,
+        hit.title.as_deref().unwrap_or_default(),
+        hit.excerpt
+    )
 }
 
 /// Lists the projects, or changes them.
@@ -369,6 +461,42 @@ impl Place {
         Workspace::new(&self.cwd, self.env.clone())
     }
 
+    /// The session of `opened`, started in `workspace` when it is new.
+    async fn ready(
+        &mut self,
+        opened: Opened,
+        workspace: &Workspace,
+        effort: Effort,
+    ) -> Result<Ready, FiError> {
+        Ok(match opened {
+            Opened::New(store) => {
+                let mut trust: Trust = self.trust.take().unwrap_or_default();
+                // Before the session, so that Ctrl-C at the question leaves none.
+                decide(&self.cwd, &self.user, &mut trust)?;
+                let (session, left) = self.start(store, workspace, &trust, effort).await?;
+                self.trust = Some(trust);
+                Ready {
+                    session,
+                    left,
+                    adoption: None,
+                }
+            }
+            Opened::Stored(session) if session.is_foreign() => {
+                let (adoption, left) = self.adoption().await?;
+                Ready {
+                    session,
+                    left,
+                    adoption: Some(adoption),
+                }
+            }
+            Opened::Stored(session) => Ready {
+                session,
+                left: Vec::new(),
+                adoption: None,
+            },
+        })
+    }
+
     /// A new session, and what was left out of its prompt.
     async fn start(
         &self,
@@ -377,9 +505,7 @@ impl Place {
         trust: &Trust,
         effort: Effort,
     ) -> Result<(Session, Vec<LeftOut>), FiError> {
-        let specs = fi_runtime::specs()
-            .map_err(io::Error::from)
-            .map_err(FiError::Specs)?;
+        let specs = specs()?;
         let new = NewSession {
             workspace,
             user: &self.user,
@@ -389,6 +515,21 @@ impl Place {
             effort,
         };
         Ok(fi_runtime::start(store, new, &self.extensions).await?)
+    }
+
+    /// What a session of another agent gets as it is first continued, and what was left out of
+    /// its prompt. As for a new session, the user is asked about the project first.
+    async fn adoption(&mut self) -> Result<(Adoption, Vec<LeftOut>), FiError> {
+        let path = self.user.join(trust::FILE);
+        let mut trust: Trust = trust::load(&path, config::home().as_deref())?;
+        decide(&self.cwd, &self.user, &mut trust)?;
+        let skills = skill_places(&self.user);
+        let (system, left) =
+            fi_runtime::system_prompt(&self.cwd, &self.user, &skills, &trust, &self.extensions)
+                .await?;
+        self.trust = Some(trust);
+        let specs = specs()?;
+        Ok((Adoption { system, specs }, left))
     }
 
     fn toolbox(
@@ -458,19 +599,11 @@ async fn ask(target: Target) -> Result<ExitCode, FiError> {
         trust,
     };
     let workspace = place.workspace();
-    let (mut session, left) = match opened {
-        Opened::New(store) => {
-            let mut trust: Trust = place.trust.take().unwrap_or_default();
-            // Before the session, so that Ctrl-C at the question leaves none.
-            decide(&place.cwd, &place.user, &mut trust)?;
-            let started = place
-                .start(store, &workspace, &trust, config.effort)
-                .await?;
-            place.trust = Some(trust);
-            started
-        }
-        Opened::Stored(session) => (session, Vec::new()),
-    };
+    let Ready {
+        mut session,
+        left,
+        adoption,
+    } = place.ready(opened, &workspace, config.effort).await?;
     let elsewhere: String = if place.cwd == here {
         String::new()
     } else {
@@ -488,6 +621,10 @@ async fn ask(target: Target) -> Result<ExitCode, FiError> {
     if resumed {
         let effort = prompt.is_some().then_some(config.effort);
         go_on = resume(&mut session, from, effort, ui)?;
+        // Once nothing refuses the session any more, so that a refusal leaves it as it was.
+        if let Some(Adoption { system, specs }) = adoption {
+            fi_runtime::adopt(&mut session, &system, &specs, &place.workspace()).await?;
+        }
         // After the branch: the model sees what is before it, and no more.
         toolbox.restore(&session.context()?);
     }
@@ -518,6 +655,13 @@ async fn ask(target: Target) -> Result<ExitCode, FiError> {
         log.write_metrics();
     }
     ended
+}
+
+/// The tools of every session.
+fn specs() -> Result<Vec<ToolSpec>, FiError> {
+    fi_runtime::specs()
+        .map_err(io::Error::from)
+        .map_err(FiError::Specs)
 }
 
 /// The limits of a prompt, as `config` says them.

@@ -95,7 +95,10 @@ pub(super) fn project_of(
             .do_update()
             .set((
                 project_location::project.eq(project),
-                project_location::last_seen.eq(now),
+                // An import may bring a time before those that are stored.
+                project_location::first_seen
+                    .eq(sql::<BigInt>("min(first_seen, excluded.first_seen)")),
+                project_location::last_seen.eq(sql::<BigInt>("max(last_seen, excluded.last_seen)")),
             ))
             .execute(connection)?;
     }

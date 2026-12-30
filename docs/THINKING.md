@@ -386,6 +386,19 @@ You asked on 2026-12-29 for projects, commits, exact times, tokens for each mess
 
 **Git.** Commit, subject and changed files take 17 ms on fi.
 
+**The import, tried on 2026-12-30** on a copy of the database, with your 496 pi sessions (1.04 GB):
+
+| | |
+|---|---|
+| Time, first and again with nothing new | 14.5 s, 5.7 s |
+| Peak memory | 64 MB |
+| Size of the database | 613 MB, of which 577 MB of entries |
+| Entries, requests | 239,334 and 127,509, of which 2,142 failed |
+| A search | 18 to 34 ms |
+
+- **Against tokenmtr:** the same 491 sessions with usage, and totals within 0.1%: $8,635.73 against $8,637.43 as pi recorded them. 18 sessions differ. In the 8 looked at, tokenmtr counts some requests that keep the cache warm twice, and pi's files hold them once.
+- **Estimated tokens of a reply are too low.** For replies without visible thinking, the median is 0.69 of what the API counted, and 80% are between 0.39 and 1.01. Part of it may be thinking that pi's files do not show. Good enough to compare entries, not to compute a cost.
+
 **Left out:** files touched by each session, which the entries already tell; a rating of sessions; embeddings; compression; quotas, budgets and currencies, which tokenmtr handles.
 
 ## Release build

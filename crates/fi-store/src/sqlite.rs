@@ -7,9 +7,11 @@
 //! or old.
 
 mod catalog;
+mod import;
 mod project;
 mod records;
 pub(crate) mod schema;
+mod search;
 mod v1;
 mod v2;
 mod v3;
@@ -322,16 +324,12 @@ impl Database {
     /// Deletes all that is of session `id`, and the commits that no entry names any more. Some of
     /// their bytes stay until [`Self::clean`].
     pub(crate) fn remove(&self, id: i64) -> Result<(), StoreError> {
-        // The head first: it names an entry.
         let delete = format!(
-            "update session set head = null where id = {id};
-             delete from search where rowid in (select id from entry where session = {id});
-             delete from request where session = {id};
-             delete from tool_call where session = {id};
-             delete from entry where session = {id};
+            "{}
              delete from session where id = {id};
              delete from git_commit where not exists
-               (select 1 from entry where entry.git_commit = git_commit.id);"
+               (select 1 from entry where entry.git_commit = git_commit.id);",
+            erase(id)
         );
         self.0
             .get()
@@ -397,6 +395,21 @@ impl Database {
 }
 
 impl Journal {
+    /// Gives a session of another agent what starts its requests, and records that fi continues
+    /// it. `tools` are their specs, as JSON.
+    pub(crate) fn adopt(&self, system: &str, tools: &str) -> Result<(), StoreError> {
+        diesel::update(session::table.find(self.session))
+            .set((
+                session::system.eq(system),
+                session::tools.eq(tools),
+                session::fi_version.eq(FI),
+                session::last_active_at.eq(time()),
+            ))
+            .execute(&mut *self.connection.get())
+            .map(|_| ())
+            .map_err(|source| StoreError::Resume(source.into()))
+    }
+
     /// The kind and body of each entry from the last compaction to the head, oldest first.
     pub(crate) fn context(&self) -> Result<Vec<(String, String)>, StoreError> {
         context(&self.connection, self.session)
@@ -476,6 +489,18 @@ impl Journal {
             })
             .map_err(|source: diesel::result::Error| StoreError::Append(source.into()))
     }
+}
+
+/// Deletes the entries of session `id`, and all that is of them.
+fn erase(id: i64) -> String {
+    // The head first: it names an entry.
+    format!(
+        "update session set head = null where id = {id};
+         delete from search where rowid in (select id from entry where session = {id});
+         delete from request where session = {id};
+         delete from tool_call where session = {id};
+         delete from entry where session = {id};"
+    )
 }
 
 /// A count of tokens to store: 0 is none.

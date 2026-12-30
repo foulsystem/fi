@@ -35,9 +35,12 @@ diesel::table! {
         id -> BigInt,
         uuid -> Text,
         project -> BigInt,
+        parent -> Nullable<BigInt>,
         origin -> Text,
+        imported_id -> Nullable<Text>,
         fi_version -> Nullable<Text>,
         cwd -> Text,
+        title -> Nullable<Text>,
         created_at -> BigInt,
         last_active_at -> BigInt,
         system -> Text,
@@ -86,6 +89,7 @@ diesel::table! {
         cache_write_1h -> Nullable<BigInt>,
         cache_miss -> Nullable<Text>,
         cache_miss_tokens -> Nullable<BigInt>,
+        reported_cost -> Nullable<BigInt>,
     }
 }
 

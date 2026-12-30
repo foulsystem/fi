@@ -2,7 +2,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! What is recorded of the requests to a provider, and of the tool calls that ran.
+//! What is recorded of the requests to a provider, and of the tool calls that ran, and what an
+//! import of another agent's session gives to store.
 
 use std::{
     sync::{Mutex, PoisonError},
@@ -10,8 +11,9 @@ use std::{
 };
 
 use crate::{
+    catalog::Money,
     contract::Stop,
-    entry::{CallId, Effort, ProviderId},
+    entry::{CallId, Effort, Entry, ProviderId},
 };
 
 /// One request to a provider, whether it gave a response or not.
@@ -41,6 +43,55 @@ pub struct Try {
     pub tokens: Option<Tokens>,
     /// Why the provider's cache was not read in full.
     pub cache_miss: Option<CacheMiss>,
+}
+
+/// One row of a session of another agent, in the order in which it is stored. Its entries are
+/// numbered from 0 in that order, and a row names only entries given before it.
+#[derive(Debug, Clone)]
+pub enum Foreign {
+    /// An entry.
+    Entry {
+        /// The entry it follows, none for a root.
+        parent: Option<usize>,
+        /// When the other agent wrote it.
+        at: SystemTime,
+        /// The entry.
+        entry: Entry,
+    },
+    /// A request.
+    Request {
+        /// The response it gave, none when fi stores none.
+        entry: Option<usize>,
+        /// The request.
+        request: Reported,
+    },
+}
+
+/// A request that another agent made, as far as it tells.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reported {
+    /// What it was for, such as `turn` or `compaction`.
+    pub purpose: String,
+    /// Who was asked.
+    pub provider: String,
+    /// The model asked for.
+    pub model: String,
+    /// The model that answered, when another than the one asked for.
+    pub answered_by: Option<String>,
+    /// The effort asked for, when one was.
+    pub effort: Option<Effort>,
+    /// When it was sent.
+    pub started_at: SystemTime,
+    /// How long it took.
+    pub duration: Option<Duration>,
+    /// Why the response ended, or why there is none.
+    pub ended: Option<Result<Stop, Failure>>,
+    /// What the provider calls the request.
+    pub request_id: Option<String>,
+    /// What it used.
+    pub tokens: Option<Tokens>,
+    /// What the other agent says it cost.
+    pub cost: Option<Money>,
 }
 
 /// Why a request gave no response. It never holds the text of an error, which may quote the
