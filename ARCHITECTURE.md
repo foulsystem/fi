@@ -973,7 +973,7 @@ fi acp                         serve an editor
 
 fi prints the session's number when it starts. Without a prompt, a session continues only if its last entry waits for the model, a `User` or a `Results`. Otherwise fi says that there is nothing to resume and changes nothing.
 
-A continued session keeps its stored system prompt, tools, directory and model: that of its last response. A new session has the model of `config.toml`, and so does an imported one until fi first answers in it, since its last model may be gone or of another provider. The effort always comes from `config.toml`: if it differs from the session's, an `Effort` entry goes before the new prompt.
+A continued session keeps its stored system prompt, tools, directory, effort and model: that of its last response. `config.toml` gives the model and the effort of new sessions. An imported session keeps its effort, but has the model of `config.toml` until fi first answers in it, since its last model may be gone or of another provider.
 
 Text goes to stdout, one line per tool call to stderr. `fi-core` reports through a channel of events, which the terminal UI reads too.
 

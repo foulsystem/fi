@@ -34,8 +34,8 @@ use tokio::{
 
 use self::shell::Shell;
 use crate::{
-    CANCELLED, FiError, Place, Stored, capped, carry_on, config, described, interrupt, models,
-    session_model, stops, trust,
+    CANCELLED, FiError, Kept, Place, Stored, capped, carry_on, config, described, interrupt, kept,
+    models, stops, trust,
 };
 
 /// Said when the UI asks for what has to wait, before it knows that fi works.
@@ -611,7 +611,7 @@ impl App {
         let Next {
             session,
             toolbox,
-            model,
+            kept,
             said,
         } = next;
         let held = self.shell.unhold();
@@ -620,7 +620,8 @@ impl App {
         }
         self.shell.close().await;
         self.link.waiting(&self.queue, &self.shell);
-        self.link.footer.model = model;
+        self.link.footer.model = kept.model;
+        self.link.footer.effort = kept.effort;
         self.link.footer.directory = in_home(&self.place.cwd);
         self.link.cwd.clone_from(&self.place.cwd);
         self.link.session = session.id();
@@ -657,7 +658,10 @@ impl App {
         Ok(Next {
             session,
             toolbox,
-            model: self.model.clone(),
+            kept: Kept {
+                model: self.model.clone(),
+                effort,
+            },
             said,
         })
     }
@@ -676,7 +680,11 @@ impl App {
         } else {
             None
         };
-        let model = session_model(&session, None, &self.model)?;
+        let otherwise = Kept {
+            model: self.model.clone(),
+            effort: self.link.footer.effort,
+        };
+        let kept = kept(&session, None, otherwise)?;
         let toolbox = place.toolbox(&session, workspace, true)?;
         let stored = Stored {
             adoption,
@@ -690,7 +698,7 @@ impl App {
         let next = Next {
             session,
             toolbox,
-            model,
+            kept,
             said,
         };
         Ok((place, next))
@@ -728,8 +736,7 @@ impl App {
 struct Next {
     session: Session,
     toolbox: Toolbox,
-    /// The model it keeps.
-    model: String,
+    kept: Kept,
     /// What there is to say of it.
     said: Vec<String>,
 }

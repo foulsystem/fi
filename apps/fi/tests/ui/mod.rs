@@ -268,7 +268,7 @@ fn a_session_with_nothing_to_go_on_with_is_shown() {
 fn a_continued_session_keeps_its_model_and_a_new_one_has_the_configured_one() {
     let sandbox = Sandbox::new("ui-model");
     let config = sandbox.root.join("config/fi/config.toml");
-    fs::write(&config, "model = \"claude-haiku-5-5\"\n").unwrap();
+    fs::write(&config, "model = \"claude-haiku-5-5\"\neffort = \"low\"\n").unwrap();
     sandbox.session();
     fs::remove_file(&config).unwrap();
     let mut terminal = Terminal::start(sandbox.fi(&["-c"]));
@@ -280,7 +280,7 @@ fn a_continued_session_keeps_its_model_and_a_new_one_has_the_configured_one() {
     assert_eq!(terminal.end().0, Some(0_i32));
 
     let mut terminal = Terminal::start(sandbox.fi(&["-c"]));
-    terminal.shows("claude-haiku-5-5");
+    terminal.shows("claude-haiku-5-5 • low");
     terminal.type_in("two\r");
     assert_eq!(model(&sandbox.api.request()), "claude-haiku-5-5");
     sandbox.api.reply(done());
@@ -291,6 +291,13 @@ fn a_continued_session_keeps_its_model_and_a_new_one_has_the_configured_one() {
     assert_eq!(model(&sandbox.api.request()), "claude-opus-5-6");
     sandbox.api.reply(done());
     settle(&terminal);
+    // The effort of the UI is that of a new session, but not of one that has its own.
+    terminal.type_in("\u{1b}[Z");
+    terminal.shows("claude-opus-5-6 • medium");
+    terminal.type_in("/resume\r");
+    terminal.shows("this project");
+    terminal.type_in("go\r");
+    terminal.shows("claude-haiku-5-5 • low");
     terminal.type_in("\u{4}");
     assert_eq!(terminal.end().0, Some(0_i32));
     sandbox.remove();

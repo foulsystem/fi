@@ -34,7 +34,7 @@ use clap::{
 use fi::log::{self, Level, Log, LogError};
 use fi_anthropic::{Anthropic, AnthropicError, Login, LoginError, Method};
 use fi_core::{
-    Catalog as _, Effort, Event, Journal as _, LoopError, Outcome, Provider as _, ToolSpec,
+    Catalog as _, Effort, Entry, Event, Journal as _, LoopError, Outcome, Provider as _, ToolSpec,
 };
 use fi_extension::{Extensions, rtk};
 use fi_runtime::{
@@ -621,8 +621,13 @@ async fn ask(target: Target) -> Result<ExitCode, FiError> {
         left,
         adoption,
     } = place.ready(opened, &workspace, config.effort).await?;
-    provider.set_model(session_model(&session, from, &config.model)?);
-    let apart = apart(provider.model(), &config.model, &place.cwd, &here);
+    let configured = Kept {
+        model: config.model.clone(),
+        effort: config.effort,
+    };
+    let kept = kept(&session, from, configured.clone())?;
+    let apart = apart(&kept, &configured, &place.cwd, &here);
+    provider.set_model(kept.model);
     eprintln!("session {}, {credential}{apart}", session.id());
     for left_out_of_prompt in left {
         eprintln!("{}", left_out(left_out_of_prompt));
@@ -635,7 +640,7 @@ async fn ask(target: Target) -> Result<ExitCode, FiError> {
         let stored = Stored {
             adoption,
             from,
-            effort: prompt.is_some().then_some(config.effort),
+            effort: prompt.is_some().then_some(kept.effort),
             ui,
         };
         carry_on(&place, &mut session, &toolbox, stored).await?
@@ -651,7 +656,7 @@ async fn ask(target: Target) -> Result<ExitCode, FiError> {
             session,
             toolbox,
             limits,
-            effort: config.effort,
+            effort: kept.effort,
             go_on,
         };
         // On the heap: with the loop in it, it is large.
@@ -671,19 +676,20 @@ async fn ask(target: Target) -> Result<ExitCode, FiError> {
     ended
 }
 
-/// What the session line says after the credential: the model, when the session keeps another one
-/// than the `configured` one, and its directory, when it is not `here`.
-fn apart(model: &str, configured: &str, cwd: &Path, here: &Path) -> String {
-    let model: String = if model == configured {
-        String::new()
-    } else {
-        format!(", {model}")
-    };
-    if cwd == here {
-        model
-    } else {
-        format!("{model} in {}", cwd.display())
+/// What the session line says after the credential: the model and the effort, when the session keeps
+/// another one than the `configured` one, and its directory, when it is not `here`.
+fn apart(kept: &Kept, configured: &Kept, cwd: &Path, here: &Path) -> String {
+    let mut apart = String::new();
+    if kept.model != configured.model {
+        apart = format!(", {}", kept.model);
     }
+    if kept.effort != configured.effort {
+        apart = format!("{apart}, {} effort", kept.effort.name());
+    }
+    if cwd != here {
+        apart = format!("{apart} in {}", cwd.display());
+    }
+    apart
 }
 
 /// The directory of a stored session, which has to be there still.
@@ -755,18 +761,29 @@ fn open(
     })
 }
 
-/// The model that `session` keeps as far as the entry `to`: that of its last response of Claude,
-/// else `configured`, as for a new session and an imported one.
-fn session_model(
-    session: &Session,
-    to: Option<i64>,
-    configured: &str,
-) -> Result<String, StoreError> {
+/// What a session is continued with, whatever is configured since.
+#[derive(Debug, Clone)]
+struct Kept {
+    model: String,
+    effort: Effort,
+}
+
+/// What `session` keeps as far as the entry `to`: the model of its last response of Claude, and its
+/// last effort. `otherwise` is for what it does not have, as a new session and an imported one.
+fn kept(session: &Session, to: Option<i64>, otherwise: Kept) -> Result<Kept, StoreError> {
     let history = session.history(to)?;
     let entries = history.iter().map(|record| &record.entry);
-    Ok(fi_anthropic::last_model(entries)
-        .unwrap_or(configured)
-        .to_owned())
+    let effort = entries.clone().rev().find_map(|entry| {
+        if let Entry::Effort(effort) = *entry {
+            Some(effort)
+        } else {
+            None
+        }
+    });
+    Ok(Kept {
+        model: fi_anthropic::last_model(entries).map_or(otherwise.model, str::to_owned),
+        effort: effort.unwrap_or(otherwise.effort),
+    })
 }
 
 /// What a stored session is made ready with.
