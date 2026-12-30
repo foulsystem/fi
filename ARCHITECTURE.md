@@ -973,7 +973,7 @@ fi acp                         serve an editor
 
 fi prints the session's number when it starts. Without a prompt, a session continues only if its last entry waits for the model, a `User` or a `Results`. Otherwise fi says that there is nothing to resume and changes nothing.
 
-A continued session keeps its stored system prompt, tools and directory. The model comes from `config.toml`. So does the effort: if it differs from the session's, an `Effort` entry goes before the new prompt.
+A continued session keeps its stored system prompt, tools, directory and model: that of its last response. A new session has the model of `config.toml`, and so does an imported one until fi first answers in it, since its last model may be gone or of another provider. The effort always comes from `config.toml`: if it differs from the session's, an `Effort` entry goes before the new prompt.
 
 Text goes to stdout, one line per tool call to stderr. `fi-core` reports through a channel of events, which the terminal UI reads too.
 
@@ -993,13 +993,15 @@ What pi does not have:
 
 - **Shared shell.** `!cmd` runs in the Nushell of the model, so each sees what the other defines. Its output goes with the next message; that of `!!cmd` does not.
 - **Folded turns.** A finished turn becomes one line, such as `14 calls, 3 files, 2 min`, and its last answer.
-- **Cache.** The footer says how long the provider's cache still holds. Changing the model says what it costs.
+- **Cache.** The footer says how long the provider's cache still holds. Changing the model says what it costs: the whole conversation is written to another cache.
 - **Tables.** A result that is one table can be scrolled and sorted.
 - **Review.** All that changed since the last message, as one diff. Comments on its lines become one message. The state before comes from a git index of fi's own, in the directory of the session: the repository is never written to.
 - **Side question.** `/btw …` is answered from the context of the session, without tools, and not stored in it.
 - **Context.** `/context` shows what fills it, by file and by command, and what a compaction would drop.
 
-Going back in the tree does not change files: it could overwrite what the user did meanwhile.
+As in pi, `/resume` opens another session, `/tree` goes back to any entry of this one, and `/model` changes the model from the next prompt on. A message of the user that is gone back to returns to the prompt, to be changed. Only models that take what fi always sends are listed.
+
+Going back in the tree does not change files: it could overwrite what the user did meanwhile. The shell keeps its state too.
 
 ## Build order
 
