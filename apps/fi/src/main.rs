@@ -1038,13 +1038,37 @@ mod tests {
     use std::{error::Error as _, ffi::OsString, os::unix::ffi::OsStringExt as _, time::Duration};
 
     use fi::log::Level;
+    use fi_anthropic::Login;
     use fi_core::{Catalog as _, Model};
     use fi_runtime::Limits;
     use fi_store::Store;
     use serde_json::value::RawValue;
     use tempfile::TempDir;
 
-    use super::{Anthropic, capped, log_level, tool_env};
+    use super::{Anthropic, CredentialChoice, FiError, capped, log_level, provider, tool_env};
+
+    #[test]
+    fn the_choice_of_credential_decides_whether_a_stored_login_is_used() {
+        let directory = TempDir::new().unwrap();
+        let stored = r#"{"anthropic": {"type": "oauth", "refresh": "r", "access": "a", "expires": 4102444800000}}"#;
+        std::fs::write(directory.path().join("auth.json"), stored).unwrap();
+        let (_, used) = provider(
+            Login::at(directory.path()),
+            CredentialChoice::Login,
+            "m".to_owned(),
+        )
+        .unwrap();
+        assert_eq!(used, "Claude subscription");
+        // The login is left alone: the key of the environment, if there is one, or an error.
+        match provider(
+            Login::at(directory.path()),
+            CredentialChoice::Key,
+            "m".to_owned(),
+        ) {
+            Ok((_, used)) => assert_eq!(used, "API key"),
+            Err(error) => assert!(matches!(error, FiError::NoCredential)),
+        }
+    }
 
     #[test]
     fn both_limits_come_before_the_end_of_the_window_of_the_model() {
