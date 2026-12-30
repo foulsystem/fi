@@ -167,8 +167,6 @@ Exit codes and stderr come through, and killing the process group leaves nothing
 
 **Why a process and not a library:** the `rtk` crate exposes only its command line entry point, and says it is "an application, not a library API".
 
-`rtk-engine` is under the Business Source License, so do not link it. The CLI itself is Apache-2.0.
-
 ## Lessons from rig
 
 **Taken, the replay rule.** `rig-core` puts all history conversion in one function (`completion/history.rs`, `adapt`): a turn from the same model keeps its original provider items, any other turn is rebuilt from neutral fields. rig stores both forms and a fingerprint to detect drift. fi also stores both, but writes them once from the same response and never changes them, so it needs no fingerprint.
@@ -831,7 +829,7 @@ Asked by you on 2026-12-28 and 29: it should look and behave like pi, whose defa
 
 ## Claude Code and its SDK
 
-Asked by you on 2026-12-28. The repository of Claude Code (`83819c4`) holds its built-in plugins and its changelog, not the program, and its licence does not allow copying. Its changelog lists bugs that fi could share:
+Asked by you on 2026-12-28. The repository of Claude Code (`83819c4`) holds its built-in plugins and its changelog, not the program. Its changelog lists bugs that fi could share:
 
 | Bug of Claude Code | fi |
 |---|---|
