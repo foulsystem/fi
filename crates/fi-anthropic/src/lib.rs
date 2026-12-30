@@ -147,7 +147,9 @@ impl Anthropic {
     pub fn from_env(model: impl Into<String>) -> Result<Self, AnthropicError> {
         let client = anthropic::Client::from_env().map_err(AnthropicError::Client)?;
         // The profile of `ant auth login` gives the client no key the SDK shows.
-        if has_profile() {
+        let profile = anthropic::credentials::profiles::ConfigDir::from_env()
+            .is_ok_and(|dir| is_profile(&dir, std::env::var("ANTHROPIC_PROFILE").ok()));
+        if profile {
             Ok(Self::new(client, model))
         } else {
             Self::keyed(client, model)
@@ -217,21 +219,13 @@ impl Anthropic {
     }
 }
 
-/// Whether `ant auth login` left the profile the SDK would use. The SDK says no more than that.
-fn has_profile() -> bool {
-    use anthropic::credentials::profiles::ConfigDir;
-    let Ok(dir) = ConfigDir::from_env() else {
-        return false;
-    };
-    let name: Option<String> = std::env::var("ANTHROPIC_PROFILE")
-        .ok()
-        .filter(|name| !name.trim().is_empty());
-    is_profile(&dir, name)
-}
-
-/// Whether `dir` holds the profile `name`, or the active one.
+/// Whether `dir` holds the profile `name`, or the active one when `name` is missing or blank.
+/// The SDK says no more than that about what `ant auth login` left.
 fn is_profile(dir: &anthropic::credentials::profiles::ConfigDir, name: Option<String>) -> bool {
-    match name.map_or_else(|| dir.active_profile(), Ok) {
+    match name
+        .filter(|name| !name.trim().is_empty())
+        .map_or_else(|| dir.active_profile(), Ok)
+    {
         Ok(name) => dir.load(&name).is_ok(),
         Err(_) => false,
     }
