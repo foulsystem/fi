@@ -323,6 +323,21 @@ async fn the_guide_is_right() {
         ("try { ^false } catch { ^echo b }", "b\n"),
         ("^sh -c 'echo o; echo e >&2' o+e>| lines", "[o,e]\n"),
         ("^echo hi o> out; open --raw out", "hi\n"),
+        ("^sh -c 'echo o; echo e >&2' e> /dev/null", "o\n"),
+        ("^echo a o>> ap; ^echo b o>> ap; open --raw ap", "a\nb\n"),
+        (
+            "^sh -c 'echo o; echo e >&2' o+e> both; open --raw both | lines | length",
+            "2\n",
+        ),
+        ("^sh -c 'echo e >&2' e>| str trim", "e\n"),
+        ("with-env {A: b} { ^sh -c 'echo $A' }", "b\n"),
+        ("mut a = 1; $a = 2; $a", "2\n"),
+        ("if 2 > 1 { 'y' } else { 'n' }", "y\n"),
+        ("for f in [a b] { print $f }", "a\nb\n"),
+        ("let x = ('a b' | split row ' '); $x | length", "2\n"),
+        ("(^echo sub | str trim)", "sub\n"),
+        ("mkdir d2; 'd2' | path exists", "true\n"),
+        ("1..3 | length", "3\n"),
         ("'text' > file; 'file' | path exists", "false\n"),
         ("$'x (^echo sub | str trim)'", "x sub\n"),
         ("$env.NOPE?", ""),
@@ -358,6 +373,9 @@ async fn the_guide_is_right() {
         r#""\.""#,
         "open f.json | get nope",
         "ls zz*",
+        "^true && ^echo b",
+        "$(^echo a)",
+        "^echo a 2>&1",
     ] {
         let (ended, written) = shell.run(source).await;
         assert_eq!(ended, Ended::Failed, "{source}: {written}");
