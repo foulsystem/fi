@@ -281,7 +281,42 @@ pub struct Lines {
 
 #[cfg(test)]
 mod tests {
-    use super::ErrorName;
+    use std::time::Duration;
+
+    use super::{CacheMiss, ErrorName, Tokens, Tries};
+    use crate::{ProviderId, Stop};
+
+    #[test]
+    fn a_model_that_declined_has_its_own_tokens_and_none_of_what_came_after() {
+        let tokens = |input| {
+            Some(Tokens {
+                input,
+                ..Tokens::default()
+            })
+        };
+        let tries = Tries::default();
+        let mut running = tries.start(ProviderId::new("p"), false, "asked", None);
+        let record = &mut running.record;
+        record.request_id = Some("req".to_owned());
+        record.first_token = Some(Duration::from_secs(1));
+        record.answered_by = Some("other".to_owned());
+        record.tokens = tokens(2);
+        record.cache_miss = Some(CacheMiss {
+            reason: "model".to_owned(),
+            tokens: None,
+        });
+        running.declined("asked".to_owned(), tokens(1));
+        drop(running);
+
+        let [ref declined, ref answered] = tries.into_vec()[..] else {
+            panic!("not two tries");
+        };
+        assert_eq!(declined.ended, Ok(Stop::Refusal));
+        assert_eq!(declined.answered_by.as_deref(), Some("asked"));
+        assert_eq!(declined.request_id.as_deref(), Some("req"));
+        assert_eq!((declined.tokens, answered.tokens), (tokens(1), tokens(2)));
+        assert_eq!((declined.first_token, &declined.cache_miss), (None, &None));
+    }
 
     #[test]
     fn the_name_of_an_error_is_a_word() {

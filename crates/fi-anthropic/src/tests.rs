@@ -472,6 +472,7 @@ async fn five_minutes_of_cache_change_only_the_lifetime_of_the_conversation() {
         let mock = MockHttpClient::new();
         mock.push_message_stream(text("msg_1"));
         let provider = Anthropic::new(mock.client(), DEFAULT_MODEL).with_cache(lifetime);
+        assert_eq!(provider.cache(), lifetime);
         converse(&provider, "Be brief.", &echo(), &mut session(), "go").await;
         let [ref request] = mock.requests()[..] else {
             panic!("not one request");
@@ -488,6 +489,14 @@ async fn five_minutes_of_cache_change_only_the_lifetime_of_the_conversation() {
     assert_eq!(hour_beta, minutes_beta);
     assert_eq!(CacheLifetime::OneHour.duration().as_secs(), 3600);
     assert_eq!(CacheLifetime::FiveMinutes.duration().as_secs(), 300);
+}
+
+#[test]
+fn only_a_short_cache_is_refreshed_and_just_before_it_is_lost() {
+    assert_eq!(CacheLifetime::OneHour.refresh_after(), None);
+    let short = CacheLifetime::FiveMinutes;
+    let after = short.refresh_after().unwrap().as_secs();
+    assert!((270..=295).contains(&after), "{after}");
 }
 
 #[tokio::test]

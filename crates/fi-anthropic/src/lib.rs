@@ -193,6 +193,12 @@ impl Anthropic {
         self
     }
 
+    /// How long the conversation is kept in the prompt cache.
+    #[must_use]
+    pub fn cache(&self) -> CacheLifetime {
+        self.cache
+    }
+
     /// The model the next requests ask for.
     pub fn set_model(&mut self, model: impl Into<String>) {
         self.model = model.into();
