@@ -15,7 +15,7 @@ One binary, no required runtime dependency, built from a workspace of small crat
 | `fi-store` | projects, sessions, entries, and what they cost, in SQLite | `fi-core` | `diesel` |
 | `fi-nu` | the embedded Nushell engine: run, cancel, NUON | nothing | `nu-*` |
 | `fi-tools` | `read`, `edit`, `write`, and which lines of a file the model has seen | nothing | `similar`, `tempfile`, `base64`, `imagesize` |
-| `fi-extension` | the [hooks](#extensions) of an extension, and fi's own extensions, one module each; the first is `rtk` | `fi-core` | `tokio` (`process`) |
+| `fi-extension` | the [hooks and tools](#extensions) of an extension, and fi's own extensions, one module each; the first is `rtk` | `fi-core` | `tokio` (`process`) |
 | `fi-compaction` | the compacted view, one module per algorithm | nothing | none |
 | `fi-runtime` | a working session: system prompt, built-in tools, `recall`, when to compact | all above except `fi-anthropic` | `git2`, `globset`, `ignore`, `serde-saphyr` |
 | `fi-pi` | pi's session files, read as fi's entries and requests | `fi-core` | `serde`, `serde_json` |
@@ -915,13 +915,14 @@ An extension is a struct of optional functions. fi skips those that are `None`:
 - No hook can change an entry already stored, so none can break [append-only](#append-only).
 - A new hook is added when something needs it.
 
-**Tools**, from step 11 on. An extension can also provide tools: a list of definitions, each with the function that runs it, which gets the call and the cancel. The web tools, MCP servers and pi extensions are all extensions, so nothing else lists the sources.
+**Tools.** An extension can also provide tools: a list of definitions, each with the function that runs it, which gets the call, the cancel and the number of the session. The web tools, MCP servers and pi extensions are all extensions, so nothing else lists the sources. None that fi ships provides one yet.
 
 - A tool with a new name is added after fi's own.
 - A tool named like one of fi's own replaces it, at the same place in the list. fi says so on stderr, because a replaced `edit` or `nu` changes what every session can do.
 - When two extensions provide the same name, the first wins, and fi says which one was left out.
 - The hooks apply to these tools too.
-- The list is stored when a session starts, like the rest of what is [sent first](#append-only). A tool that appears or goes away later is a `Tools` entry.
+- A cancel waits for the tool to return, so that it leaves nothing running. The shell is free meanwhile, so the user can run a command.
+- The list is stored when a session starts, like the rest of what is [sent first](#append-only). What runs is what the extensions provide now: a tool that has gone away answers that it is unknown. From step 11 on, a tool that appears or goes away later is a `Tools` entry; until then, the model of a stored session does not learn of it.
 
 ## pi extensions
 

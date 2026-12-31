@@ -246,7 +246,7 @@ async fn failed_calls_count_only_for_notes_and_a_compaction_forgets_all() {
 /// A session in `scratch`, and tools for it whose calls go through `extensions`.
 pub(super) async fn session(scratch: &Scratch, extensions: &Arc<Extensions>) -> (Session, Toolbox) {
     let cwd = scratch.0.join("cwd");
-    let specs = crate::specs().unwrap();
+    let specs = crate::tools(&Extensions::default()).unwrap().specs;
     let store = Store::open(&scratch.0.join("data")).unwrap();
     let user = scratch.0.join("user");
     let workspace = Workspace::new(&cwd, [("PATH".to_owned(), PATH.to_owned())]);

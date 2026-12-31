@@ -39,7 +39,7 @@ use fi_core::{
 use fi_extension::{Extensions, rtk};
 use fi_runtime::{
     Extended, LeftOut, Limits, Loaded, NewSession, NuError, Queue, ResumeError, StartError,
-    SystemError, Toolbox, Trust, User, Workspace,
+    SystemError, ToolList, Toolbox, Trust, User, Workspace,
 };
 use fi_store::{Hit, Project, Search, Session, Store, StoreError, TagKind};
 use mimalloc::MiMalloc;
@@ -539,7 +539,7 @@ impl Place {
         trust: &Trust,
         effort: Effort,
     ) -> Result<(Session, Loaded), FiError> {
-        let specs = specs()?;
+        let specs = tools(&self.extensions)?.specs;
         let new = NewSession {
             workspace,
             user: &self.user,
@@ -558,7 +558,7 @@ impl Place {
         let (system, loaded) =
             fi_runtime::system_prompt(&self.cwd, &self.user, &skills, trust, &self.extensions)
                 .await?;
-        let specs = specs()?;
+        let specs = tools(&self.extensions)?.specs;
         Ok((Adoption { system, specs }, loaded))
     }
 
@@ -642,6 +642,9 @@ async fn ask(target: Target) -> Result<ExitCode, FiError> {
     provider.set_model(kept.model);
     eprintln!("session {}, {credential}{apart}", session.id());
     loaded.iter().for_each(warn_left_out);
+    for clash in tools(&place.extensions)?.clashes {
+        eprintln!("{clash}");
+    }
     let toolbox = place.toolbox(&session, workspace, resumed)?;
     let ui = prompt.is_none() && terminals();
     let cache = cache(&config, ui);
@@ -720,9 +723,9 @@ fn extensions(cwd: &Path, env: &[(String, String)], rtk: bool) -> Arc<Extensions
     Arc::new(extensions)
 }
 
-/// The tools of every session.
-fn specs() -> Result<Vec<ToolSpec>, FiError> {
-    fi_runtime::specs()
+/// The tools of a session that `extensions` serve.
+fn tools(extensions: &Extensions) -> Result<ToolList, FiError> {
+    fi_runtime::tools(extensions)
         .map_err(io::Error::from)
         .map_err(FiError::Specs)
 }

@@ -42,7 +42,7 @@ pub use messages::{Message, Queue, User, UserCommand, When};
 pub use side::side_question;
 pub use skills::SkillError;
 pub use system::{LeftOut, Loaded, SystemError};
-pub use toolbox::{Toolbox, specs};
+pub use toolbox::{ToolList, Toolbox, tools};
 pub use trust::{Trust, TrustError, Undecided, undecided};
 
 /// Why a session could not be created.

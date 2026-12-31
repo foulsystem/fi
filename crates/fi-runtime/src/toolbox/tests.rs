@@ -31,6 +31,7 @@ use super::{Toolbox, overflows};
 use crate::{Extended, Limits, NewSession, Queue, User, Workspace};
 
 mod commits;
+mod provided;
 mod review;
 mod shown;
 mod user;
@@ -147,7 +148,7 @@ fn turn(stop: Stop, parts: Vec<Part>) -> Turn {
 async fn a_prompt_runs_nu_and_keeps_its_variables() {
     let scratch = Scratch::new("prompt");
     let cwd = scratch.0.join("cwd");
-    let specs = crate::specs().unwrap();
+    let specs = crate::tools(&Extensions::default()).unwrap().specs;
     let store = Store::open(&scratch.0.join("data")).unwrap();
     let user = scratch.0.join("user");
     let workspace = Workspace::new(&cwd, [("PATH".to_owned(), PATH.to_owned())]);
