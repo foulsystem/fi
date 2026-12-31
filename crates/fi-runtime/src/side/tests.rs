@@ -15,8 +15,9 @@ use tokio::sync::mpsc;
 
 use super::{ASIDE, side_question};
 
-/// Answers with `parts`, or fails without them, and keeps what it was asked.
+/// Answers with `parts` and ends with `stop`, or fails without them, and keeps what it was asked.
 struct Aside {
+    stop: Stop,
     parts: Option<Vec<Part>>,
     asked: Mutex<Vec<(String, usize, Vec<String>)>>,
 }
@@ -46,7 +47,7 @@ impl Provider for Aside {
             Some(ref parts) => Ok(Turn {
                 parts: parts.clone(),
                 native: raw("{}"),
-                stop: Stop::Done,
+                stop: self.stop,
                 usage: Usage::default(),
             }),
             None => Err(io::Error::other("refused")),
@@ -105,7 +106,18 @@ async fn asked(
     entries: Vec<Entry>,
     effort: Option<Effort>,
 ) -> (Result<String, io::Error>, Vec<String>) {
+    ended(Stop::Done, parts, entries, effort).await
+}
+
+/// The same, of a response that ends with `stop`.
+async fn ended(
+    stop: Stop,
+    parts: Option<Vec<Part>>,
+    entries: Vec<Entry>,
+    effort: Option<Effort>,
+) -> (Result<String, io::Error>, Vec<String>) {
     let provider = Aside {
+        stop,
         parts,
         asked: Mutex::default(),
     };
@@ -197,6 +209,14 @@ async fn the_answer_is_the_text_and_no_call_is_run() {
     assert_eq!(answer(vec![text("so"), call()]).await, "so");
     let none = "it wanted to use a tool: ask it as a message instead";
     assert_eq!(answer(vec![call()]).await, none);
+}
+
+#[tokio::test]
+async fn a_declined_question_is_said_to_be_and_its_text_is_dropped() {
+    for parts in [vec![], vec![text("First, ")], vec![call()]] {
+        let (answer, _) = ended(Stop::Refusal, Some(parts), vec![], None).await;
+        assert_eq!(answer.unwrap(), "the model declined to answer");
+    }
 }
 
 #[tokio::test]

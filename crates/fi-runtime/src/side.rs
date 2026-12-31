@@ -4,7 +4,7 @@
 
 //! A side question: asked from the context of a session, and no part of it.
 
-use fi_core::{Content, Effort, Entry, Events, Part, Preamble, Provider, Request, Tries};
+use fi_core::{Content, Effort, Entry, Events, Part, Preamble, Provider, Request, Stop, Tries};
 use metrics::counter;
 
 #[cfg(test)]
@@ -16,6 +16,9 @@ const ASIDE: &str = "A side question of the user, apart from the work. Answer it
 
 /// What stands for an answer without text.
 const NO_TEXT: &str = "it wanted to use a tool: ask it as a message instead";
+
+/// What stands for the answer of a model that declined, whose text is incomplete.
+const DECLINED: &str = "the model declined to answer";
 
 /// Asks `question` after `entries`, the context of a session, in one turn whose calls are not run,
 /// and returns the text of the answer. Nothing is stored: the caller keeps what `tries` gets, also
@@ -71,6 +74,9 @@ pub async fn side_question<P: Provider>(
     ] {
         counter!("fi_tokens_total", "model" => provider.model().to_owned(), "kind" => kind, "purpose" => "btw")
             .increment(tokens);
+    }
+    if turn.stop == Stop::Refusal {
+        return Ok(DECLINED.to_owned());
     }
     let text: String = turn
         .parts
