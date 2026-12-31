@@ -162,6 +162,7 @@ impl Picker {
             Command::Side { .. }
             | Command::Tables
             | Command::StopSide
+            | Command::StopChildren
             | Command::Send(_)
             | Command::SendAtEnd(_)
             | Command::TakeBack

@@ -104,7 +104,12 @@ fn each_branch_hears_of_the_calls_before_it_and_of_no_other() {
     drop(child(&scratch, &parent, "second"));
 
     // The report is on the other branch, and so is the second call.
+    let second = scratch.store().children(parent.id()).unwrap()[1].id;
+    let apart = |child| scratch.store().is_apart(parent.id(), child).unwrap();
+    assert_eq!([id, second].map(apart), [false, false]);
     parent.branch(call).unwrap();
+    let apart = |child| scratch.store().is_apart(parent.id(), child).unwrap();
+    assert_eq!([id, second].map(apart), [false, true]);
     let owed = told(&scratch, &mut parent);
     let sessions: Vec<i64> = owed.iter().map(|report| report.session).collect();
     assert_eq!(sessions, [id]);

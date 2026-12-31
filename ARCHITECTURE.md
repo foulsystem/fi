@@ -929,7 +929,7 @@ An extension is a struct of optional functions. fi skips those that are `None`:
 
 ## Subagents
 
-A child is a session that works for another one, its parent. `fi-subagents` runs them, above `fi-runtime`, which does not know of it: its `delegate` is a tool of an [extension](#extensions). The Cargo feature `subagents` builds it in, and `extensions/subagents.toml` turns it on. Both are off by default. The UI does not have it yet, whatever the setting. What is [stored](#storage) does not depend on either, so every fi opens a session that has children.
+A child is a session that works for another one, its parent. `fi-subagents` runs them, above `fi-runtime`, which does not know of it: its `delegate` is a tool of an [extension](#extensions). The Cargo feature `subagents` builds it in, and `extensions/subagents.toml` turns it on. Both are off by default. What is [stored](#storage) does not depend on either, so every fi opens a session that has children.
 
 **`delegate`** starts a child for a `task` and returns its number at once. With `session`, the task goes to a child of the caller instead, while it works or after it ended. The rest is optional: `cwd`, `model` and `effort`, by default those of the parent. A child is never in fast mode, and never asks about trust: it has what its root has, also for this time. What is undecided is not used, and the result of the call says so.
 
@@ -938,9 +938,10 @@ A child is a session that works for another one, its parent. `fi-subagents` runs
 **One task runs all children**, at every level, and the tool asks it over a channel, so nothing is behind a lock:
 
 - A child ends when its model is done and none of its own children is left. Until then their reports wake it. Any other ending stops the children below it.
-- Its report wakes the parent only while the prompt of the parent runs. After a cancel or an error it goes with the next message, so that nothing restarts what was stopped. `fi -c` without a prompt goes on with the reports that wait.
+- Its report wakes the parent only while the prompt of the parent runs, or in the UI once it was done. After a cancel or an error it goes with the next message, so that nothing restarts what was stopped. `fi -c` without a prompt goes on with the reports that wait.
 - At most 16 children of one root are unfinished at once, those that wait for their own included. One more is refused, not queued, so nothing can deadlock, and a chain that only delegates ends too.
 - `fi "…"` returns once no child is left. A signal stops them all, and waits for their commands to end.
+- In the UI, a prompt returns while children work. After a prompt that was done, a report starts the next one by itself, in the turns that are left, unless the child was stopped. Esc stops only the session, `/stop` its children, and the end of the UI all of them. Those of a session that is left for another go on. After `/tree`, a report counts only when the call that started the child is still on the way to the head.
 
 ## pi extensions
 
@@ -1019,6 +1020,7 @@ What pi does not have:
 - **Tables.** `/table` opens the last result of `nu` that is one table, from its saved file when it was cut, to scroll and sort it.
 - **Review.** `/review` shows all that changed since the last prompt started, as one diff, whoever changed it. Comments on its lines become one message. The state before comes from a git repository of fi's own, in the directory of the session: it reads the objects of the user's, in which it changes nothing but the times of some object files, as git does. Ignored files and those above 5 MB are left out, and there is no review outside a git repository.
 - **Side question.** `/btw …` is answered from the context of the session, also while fi works, and is not stored in it. The request has the same start as the others, tools included, so that it reads the cache; a call in the answer is not run. Only its cost is stored, as a request with the purpose `btw`.
+- **Agents.** The footer counts the [children](#subagents) that work for the session. A report is one line until a click or Ctrl+O opens it. `/stop` stops them all.
 - **Context.** `/context` shows what fills it, by file and by command, and the size a compaction would leave. The parts are estimates, scaled to what the provider counted.
 
 As in pi, `/resume` opens another session, without sending anything until the next message, `/tree` goes back to any entry of this one, `/model` changes the model from the next prompt on, `/thinking` the effort, as Shift+Tab does, and `/fast` turns fast mode on or off. A message of the user that is gone back to returns to the prompt, to be changed. Only models that take what fi always sends are listed.

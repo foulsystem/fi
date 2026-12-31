@@ -11,7 +11,7 @@ use crossterm::event::{
     Event as Input, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
     MouseEventKind,
 };
-use fi_core::{Content, Effort, Entry, Event, Part};
+use fi_core::{Content, Effort, Entry, Event, Part, Report};
 use ratatui::{buffer::Buffer, layout::Rect};
 
 use crate::{
@@ -367,7 +367,11 @@ impl App {
                     }
                 }
                 Entry::Effort(_) => {}
-                Entry::Report(ref report) => self.notice(report.heading()),
+                Entry::Report(ref report) => {
+                    if self.report(report.clone(), now) {
+                        sent = at;
+                    }
+                }
                 Entry::Compaction(_) => {
                     self.settle(now);
                     self.totals.compacted();
@@ -399,7 +403,9 @@ impl App {
                 self.transcript.push(Body::User(text));
                 self.turn = Some(Turn::new(message, Duration::ZERO, now));
             }
-            Event::Report(report) => self.notice(report.heading()),
+            Event::Report(report) => {
+                self.report(report, now);
+            }
             Event::Ran(output) => {
                 let running = |call: &Invocation| matches!(call.state, State::Running(Some(_)));
                 self.finish(running, |since| State::Done {
@@ -457,6 +463,25 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Shows a report. Whether it starts a turn: one between a call and the response to it does not.
+    fn report(&mut self, report: Report, now: Instant) -> bool {
+        self.settle(now);
+        self.close();
+        let block = self.transcript.blocks().len();
+        self.transcript.push(Body::Report {
+            report: Box::new(report),
+            opened: None,
+        });
+        let works = self.turn.as_ref().is_some_and(|turn| {
+            let mut blocks = self.transcript.blocks().iter().skip(turn.message);
+            blocks.any(|block| matches!(block.body, Body::Call(_)))
+        });
+        if !works {
+            self.turn = Some(Turn::new(block, Duration::ZERO, now));
+        }
+        !works
     }
 
     /// Adds a piece of the response to the block it belongs to.
@@ -685,7 +710,7 @@ impl App {
         if trimmed.is_empty() {
             return Vec::new();
         }
-        if let Some((named, argument)) = menu::named(trimmed) {
+        if let Some((named, argument)) = menu::named(trimmed, self.footer.children.is_some()) {
             if named.waits && self.working.is_some() {
                 self.notice(BUSY);
                 return Vec::new();
@@ -815,7 +840,7 @@ impl App {
     fn suggest(&mut self) -> Vec<Effect> {
         if self.prompt.mention().is_none() {
             self.files = Files::Unasked;
-            self.menu = Menu::commands(&self.prompt.text());
+            self.menu = Menu::commands(&self.prompt.text(), self.footer.children.is_some());
         } else if matches!(self.files, Files::Unasked) {
             self.files = Files::Asked;
             self.menu = None;
@@ -912,6 +937,7 @@ impl App {
             | Body::Thinking(_)
             | Body::Call(_)
             | Body::Command(_)
+            | Body::Report { .. }
             | Body::Fold { .. }
             | Body::Notice(_)
             | Body::Error(_) => None,
@@ -1007,7 +1033,8 @@ impl App {
         })
     }
 
-    /// Opens or closes the turn whose line is at `at`, if the button was released on it.
+    /// Opens or closes the report at `at`, or the turn whose line is there, if the button was
+    /// released on it.
     fn click(&mut self, at: Position, row: u16, now: Instant) {
         let shown = self.transcript.view(self.height(), now);
         if shown.get(usize::from(row.saturating_sub(self.area.y))) == Some(&at) {

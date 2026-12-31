@@ -630,8 +630,7 @@ async fn ask(target: Target) -> Result<ExitCode, FiError> {
     };
     let env = tool_env(env::vars_os());
     let ui = prompt.is_none() && terminals();
-    // The UI does not wait for them yet.
-    let (subagents, runner) = subagents::new(delegate && !ui);
+    let (subagents, runner) = subagents::new(delegate);
     let extensions = extensions(&cwd, &env, rtk, subagents.as_ref())?;
     let resumed = matches!(opened, Opened::Stored(_));
     let mut place = Place {
@@ -676,6 +675,9 @@ async fn ask(target: Target) -> Result<ExitCode, FiError> {
         asked_next: ui,
     };
     let go_on = resumed && carry_on(&place, &mut session, &toolbox, stored).await?;
+    if let Some(runner) = runner {
+        subagents::run(runner, &place, provider.clone(), configured, &config)?;
+    }
     let limits = limits(&config, cache);
     let ended = if ui {
         let start = Interactive {
@@ -692,9 +694,6 @@ async fn ask(target: Target) -> Result<ExitCode, FiError> {
         // On the heap: with the loop in it, it is large.
         Box::pin(interactive::run(start)).await
     } else {
-        if let Some(runner) = runner {
-            subagents::run(runner, &place, provider.clone(), configured, limits)?;
-        }
         run_loop(&provider, &toolbox, &mut session, prompt, limits, &place)
             .await
             .map(report)

@@ -14,8 +14,9 @@ use fi_subagents::{Local, Made, New, Open, Refused};
 pub(crate) use fi_subagents::{Runner, Subagents};
 
 use crate::{
-    FiError, Kept, Place, Stored, capped, carry_on, config, described, directory, kept, kept_in,
-    left_out, open_store, skill_places, trust,
+    FiError, Kept, Place, Stored, cache, capped, carry_on,
+    config::{self, Config},
+    described, directory, kept, kept_in, left_out, limits, open_store, skill_places, trust,
 };
 
 pub(crate) fn new(enabled: bool) -> (Option<Subagents>, Option<Runner>) {
@@ -38,18 +39,20 @@ pub(crate) fn run(
     place: &Place,
     provider: Anthropic,
     configured: Kept,
-    limits: Limits,
+    config: &Config,
 ) -> Result<(), FiError> {
     let store = open_store(&place.data)?;
+    // As without the UI: nothing runs after the answer of a child.
+    let cache = cache(config, false);
     let seed = Arc::new(Seed {
         place: Place {
             // An answer for this time holds for the children too.
             trust: place.trust.clone(),
             ..place.moved(place.cwd.clone())?
         },
-        provider,
+        provider: provider.with_cache(cache),
         configured,
-        limits,
+        limits: limits(config, cache),
     });
     let make = move |asked| {
         let seed = Arc::clone(&seed);

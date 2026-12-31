@@ -8,10 +8,10 @@ use std::{future::Ready, sync::Arc};
 
 use fi_anthropic::Anthropic;
 use fi_extension::Extension;
-use fi_runtime::{Limits, Queue};
+use fi_runtime::Queue;
 use fi_store::StoreError;
 
-use crate::{FiError, Kept, Place};
+use crate::{FiError, Kept, Place, config::Config};
 
 #[derive(Debug, Clone)]
 pub(crate) enum Subagents {}
@@ -29,6 +29,18 @@ impl Subagents {
     }
 
     pub(crate) fn stop(&self, _: i64) -> Ready<()> {
+        match *self {}
+    }
+
+    pub(crate) fn close(&self) -> Ready<()> {
+        match *self {}
+    }
+
+    pub(crate) fn unfinished(&self, _: i64) -> usize {
+        match *self {}
+    }
+
+    pub(crate) fn changed(&mut self) -> Ready<()> {
         match *self {}
     }
 }
@@ -49,7 +61,7 @@ pub(crate) fn run(
     _: &Place,
     _: Anthropic,
     _: Kept,
-    _: Limits,
+    _: &Config,
 ) -> Result<(), FiError> {
     match runner {}
 }

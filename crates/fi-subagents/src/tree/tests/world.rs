@@ -392,13 +392,13 @@ impl World {
             queue: Arc::default(),
             cancel: watch::Sender::new(false),
         };
-        world.register().await;
+        world.register(Queue::default()).await;
         world
     }
 
     /// Gives the root a new queue.
-    pub(super) async fn register(&mut self) {
-        self.queue = Arc::default();
+    pub(super) async fn register(&mut self, queue: Queue) {
+        self.queue = Arc::new(queue);
         let told = Arc::clone(&self.queue);
         self.seed.subagents.root(1, told).await.unwrap();
     }
@@ -410,11 +410,20 @@ impl World {
 
     /// Prompts the root.
     pub(super) fn prompt(&mut self, text: &str) -> Prompt {
+        self.run(Some(text.to_owned().into()))
+    }
+
+    /// Waits for a report that wakes the root, which then goes on without a message.
+    pub(super) async fn woken(&mut self) -> Prompt {
+        time::timeout(PATIENCE, self.queue.woken()).await.unwrap();
+        self.run(None)
+    }
+
+    fn run(&mut self, message: Option<Message>) -> Prompt {
         let mut root = self.root.take().unwrap();
         let queue = Arc::clone(&self.queue);
         self.cancel = watch::Sender::new(false);
         let cancel = self.cancel.subscribe();
-        let message = Message::from(text.to_owned());
         tokio::spawn(async move {
             let (events, _shown) = mpsc::unbounded_channel();
             let user = User {
@@ -429,7 +438,7 @@ impl World {
             let (provider, session) = (&root.provider, &mut root.session);
             let limits = root.limits;
             let outcome =
-                fi_runtime::prompt(provider, &tools, session, Some(message), limits, user).await;
+                fi_runtime::prompt(provider, &tools, session, message, limits, user).await;
             (root, outcome.unwrap())
         })
     }
@@ -443,6 +452,28 @@ impl World {
 
     pub(super) fn cancel(&self) {
         self.cancel.send_replace(true);
+    }
+
+    /// Sets the root back to after `entry`.
+    pub(super) fn go_back(&mut self, entry: i64) {
+        let root = self.root.as_mut().unwrap();
+        root.session.branch(Some(entry)).unwrap();
+    }
+
+    /// Waits until so many children are unfinished.
+    pub(super) async fn unfinished(&mut self, count: usize) {
+        let subagents = &mut self.seed.subagents;
+        let reached = async {
+            while subagents.unfinished(1) != count {
+                subagents.changed().await;
+            }
+        };
+        time::timeout(PATIENCE, reached).await.unwrap();
+    }
+
+    pub(super) async fn close(&self) {
+        let closed = self.seed.subagents.close();
+        time::timeout(PATIENCE, closed).await.unwrap();
     }
 
     pub(super) async fn stop(&self, session: i64) {

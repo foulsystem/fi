@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use fi_core::{CallId, Content};
+use fi_core::{CallId, Content, Ended, Report};
 use ratatui::{
     style::{Modifier, Style},
     text::Span,
@@ -25,7 +25,7 @@ use crate::{
 /// The rows of the output of a command that are shown without `Ctrl+O`.
 const OUTPUT_ROWS: usize = 5;
 
-/// The lines of a written file that are shown without `Ctrl+O`.
+/// The lines of a written file, or of a report, that are shown without `Ctrl+O`.
 const WRITTEN_LINES: usize = 10;
 
 /// What a call asks for, as far as it is drawn differently.
@@ -183,6 +183,42 @@ pub(crate) fn render_run(
         block.tail(output.trim_end());
     }
     block.time(&run.state, now);
+    block.blank();
+}
+
+/// How much of the text of a report is shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Shown {
+    /// Only how long it is.
+    Folded,
+    Start,
+    Whole,
+}
+
+/// Adds the rows of `report`, on the colour of a call that ended the same way.
+pub(crate) fn render_report(report: &Report, shown: Shown, width: usize, rows: &mut Vec<Row>) {
+    let state = State::Done {
+        output: String::new(),
+        failed: match report.ended {
+            Ended::Done | Ended::Stopped => false,
+            Ended::Failed(_) | Ended::Interrupted => true,
+        },
+        took: None,
+    };
+    let mut block = Block::new(&state, width, shown == Shown::Whole, rows);
+    let mut spans = vec![bold(report.heading())];
+    let text = report.text.trim_end();
+    if shown == Shown::Folded && !text.is_empty() {
+        let ending = match text.lines().count() {
+            1 => "1 line".to_owned(),
+            lines => format!("{lines} lines"),
+        };
+        spans.push(muted(format!(" ({ending}, ctrl+o to expand)")));
+    }
+    block.title(spans);
+    if shown != Shown::Folded && !text.is_empty() {
+        block.head(text);
+    }
     block.blank();
 }
 
@@ -418,7 +454,7 @@ impl<'a> Block<'a> {
         self.rows.append(&mut rows);
     }
 
-    /// The start of a written file.
+    /// The start of a written file or of a report.
     fn head(&mut self, content: &str) {
         self.blank();
         let style = Style::new().fg(theme::TOOL_OUTPUT);

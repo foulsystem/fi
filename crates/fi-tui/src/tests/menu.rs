@@ -7,7 +7,7 @@
 use crossterm::event::{Event as Input, KeyCode, KeyModifiers};
 
 use super::Window;
-use crate::{Command, Update, app::Effect};
+use crate::{Command, Footer, Update, app::Effect};
 
 /// The rows of the list, without their left margin.
 fn rows(window: &mut Window) -> Vec<String> {
@@ -77,6 +77,23 @@ fn a_slash_lists_the_commands_with_what_they_do() {
             "/quit      quit fi",
         ]
     );
+}
+
+#[test]
+fn stop_is_there_only_for_a_fi_that_runs_agents() {
+    let mut window = Window::new(80, 24);
+    window.write("/sto");
+    assert_eq!(rows(&mut window), [""; 0]);
+    let sent = Some(Command::Send("/sto".to_owned()));
+    assert_eq!(enter(&mut window), sent);
+
+    window.update(Update::Footer(Footer {
+        children: Some(0),
+        ..Footer::default()
+    }));
+    window.write("/sto");
+    assert_eq!(rows(&mut window), ["→ /stop      stop the agents"]);
+    assert_eq!(enter(&mut window), Some(Command::StopChildren));
 }
 
 #[test]

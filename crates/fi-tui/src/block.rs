@@ -6,13 +6,14 @@
 
 use std::time::Instant;
 
+use fi_core::Report;
 use ratatui::style::{Modifier, Style};
 
 use crate::{
     markdown,
     text::{self, Frame, Row},
     theme,
-    tools::{self, Invocation, UserRun},
+    tools::{self, Invocation, Shown, UserRun},
 };
 
 /// What a block holds.
@@ -24,6 +25,12 @@ pub(crate) enum Body {
     Answer(String),
     Call(Box<Invocation>),
     Command(Box<UserRun>),
+    /// What a child says at its end.
+    Report {
+        report: Box<Report>,
+        /// What a click made of it, `None` to do as [`Look::detail`] says.
+        opened: Option<bool>,
+    },
     /// The line of a turn, above what it hides.
     Fold {
         line: String,
@@ -33,6 +40,22 @@ pub(crate) enum Body {
     /// Something fi or the UI says.
     Notice(String),
     Error(String),
+}
+
+impl Body {
+    /// What a click opens or closes, if there is such a thing.
+    pub(crate) fn opened(&mut self) -> Option<&mut Option<bool>> {
+        match *self {
+            Self::Fold { ref mut opened, .. } | Self::Report { ref mut opened, .. } => Some(opened),
+            Self::User(_)
+            | Self::Thinking(_)
+            | Self::Answer(_)
+            | Self::Call(_)
+            | Self::Command(_)
+            | Self::Notice(_)
+            | Self::Error(_) => None,
+        }
+    }
 }
 
 /// How much of the turns is shown.
@@ -73,7 +96,7 @@ impl Look {
         self.searching || self.detail == Detail::Everything
     }
 
-    /// Whether a turn is open that a click left `opened`.
+    /// Whether a turn or a report is open that a click left `opened`.
     pub(crate) fn opens(self, opened: Option<bool>) -> bool {
         self.searching || opened.unwrap_or(self.detail != Detail::Folded)
     }
@@ -161,6 +184,16 @@ fn render(body: &Body, look: Look, now: Instant) -> Vec<Row> {
         }
         Body::Command(ref run) => {
             tools::render_run(run, look.width, look.expanded(), now, &mut rows);
+        }
+        Body::Report { ref report, opened } => {
+            let text = if !look.opens(opened) {
+                Shown::Folded
+            } else if look.expanded() || opened == Some(true) {
+                Shown::Whole
+            } else {
+                Shown::Start
+            };
+            tools::render_report(report, text, look.width, &mut rows);
         }
         Body::Fold { ref line, .. } => {
             for line in text::lines(line, Style::new().fg(theme::MUTED)) {

@@ -178,6 +178,8 @@ pub enum Command {
     },
     /// Stop the side question under way.
     StopSide,
+    /// Stop the sessions that work for this one.
+    StopChildren,
     /// Say what fills the context, as [`Update::Context`].
     Context,
     /// Show the results that are tables, as [`Update::Tables`].

@@ -44,6 +44,8 @@ pub struct Footer {
     /// Until when the cache of the model holds the conversation. `None` before its first response
     /// in it.
     pub cache: Option<SystemTime>,
+    /// How many sessions work for this one. `None` when fi cannot run any.
+    pub children: Option<usize>,
 }
 
 impl Footer {
@@ -73,6 +75,7 @@ impl Default for Footer {
             subscription: false,
             quota: None,
             cache: None,
+            children: None,
         }
     }
 }
@@ -198,6 +201,11 @@ pub(crate) fn lines(
             ),
         };
         parts.push(format!("{cost}{paid}"));
+    }
+    match footer.children {
+        None | Some(0) => {}
+        Some(1) => parts.push("1 agent".to_owned()),
+        Some(count) => parts.push(format!("{count} agents")),
     }
     let mut left = parts.join(" ");
     if !left.is_empty() {

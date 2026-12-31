@@ -17,7 +17,7 @@ use crate::{
 /// The turn that is not folded yet.
 #[derive(Debug, Clone)]
 pub(crate) struct Turn {
-    /// The block of its message.
+    /// The block of its message, or of the report that started it.
     pub(crate) message: usize,
     /// The blocks of the answer of its last response, which stay shown.
     pub(crate) answer: Vec<usize>,
@@ -91,6 +91,7 @@ pub(crate) fn line(blocks: &[Block], took: Duration) -> Option<String> {
             Body::User(_)
             | Body::Answer(_)
             | Body::Command(_)
+            | Body::Report { .. }
             | Body::Fold { .. }
             | Body::Notice(_)
             | Body::Error(_) => {}
