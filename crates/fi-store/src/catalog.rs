@@ -6,7 +6,7 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use fi_core::{Cost, Model, Money, Price};
+use fi_core::{Cost, Model, Money, Price, Quota};
 use serde_json::value::RawValue;
 
 use crate::{Store, StoreError};
@@ -63,6 +63,16 @@ impl Store {
     /// When it cannot be read.
     pub fn cost(&self, session: i64) -> Result<Cost, StoreError> {
         self.database.cost(session)
+    }
+
+    /// How much of the subscription was used after the last request of `session` that says so.
+    /// `None` when that was over five hours ago: the shorter limit has started again since.
+    ///
+    /// # Errors
+    ///
+    /// When it cannot be read.
+    pub fn quota(&self, session: i64) -> Result<Option<Quota>, StoreError> {
+        self.database.quota(session)
     }
 
     /// What writing `tokens` to the cache of `model` costs now, to be kept for `lifetime`: at the

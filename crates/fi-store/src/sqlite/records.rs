@@ -131,7 +131,12 @@ fn insert(
                 request::cache_miss.eq(miss.map(|miss| miss.reason.as_str())),
                 request::cache_miss_tokens.eq(miss.and_then(|miss| miss.tokens).map(count)),
             ),
-            (request::fi_version.eq(FI), request::fi_commit.eq(commit)),
+            (
+                request::fi_version.eq(FI),
+                request::fi_commit.eq(commit),
+                request::quota_5h.eq(made.quota.map(|quota| count(quota.five_hours))),
+                request::quota_7d.eq(made.quota.map(|quota| count(quota.seven_days))),
+            ),
         ))
         .execute(connection)
         .map(|_| ())

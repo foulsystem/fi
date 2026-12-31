@@ -16,7 +16,7 @@ use anthropic::transport::{
     Body, Bytes, TransportError,
     http_body::{self, Frame},
 };
-use fi_core::{CacheMiss, ErrorName, Failure, Tokens, Try};
+use fi_core::{CacheMiss, ErrorName, Failure, Quota, Tokens, Try};
 
 use super::*;
 
@@ -192,6 +192,39 @@ async fn an_answer_is_recorded_with_all_it_says() {
             tokens: Some(99),
         })
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_quota_comes_from_the_headers() {
+    let used = |five_hours, seven_days| {
+        Some(Quota {
+            five_hours,
+            seven_days,
+        })
+    };
+    for (five_hours, seven_days, expected) in [
+        (Some("0.02"), Some("0.91"), used(20, 910)),
+        (Some("0"), Some("1.0"), used(0, 1000)),
+        (Some("0.12345"), Some("1.5"), used(123, 1500)),
+        (Some("0.02"), None, None),
+        (Some("0.02"), Some("much"), None),
+        (Some("0.02"), Some("0.x"), None),
+        (None, None, None),
+    ] {
+        let mock = MockHttpClient::new();
+        let mut response = hyper::Response::builder().header("content-type", "text/event-stream");
+        for (window, share) in [("5h", five_hours), ("7d", seven_days)] {
+            if let Some(share) = share {
+                let name = format!("anthropic-ratelimit-unified-{window}-utilization");
+                response = response.header(name, share);
+            }
+        }
+        let body: Body = text_of(&whole("end_turn")).into();
+        mock.push_response(response.body(body).unwrap());
+        let provider = Anthropic::new(mock.client(), DEFAULT_MODEL);
+        let tries = ask(&provider, Duration::from_hours(1)).await;
+        assert_eq!(tries[0].quota, expected, "{five_hours:?} {seven_days:?}");
+    }
 }
 
 #[tokio::test(start_paused = true)]

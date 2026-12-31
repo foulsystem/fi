@@ -7,7 +7,8 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fi_core::{
-    Compaction, Cost, Entry, Journal as _, Model, Money, Price, ProviderId, Stop, Tokens, Try,
+    Compaction, Cost, Entry, Journal as _, Model, Money, Price, ProviderId, Quota, Stop, Tokens,
+    Try,
 };
 use serde_json::value::RawValue;
 
@@ -44,6 +45,7 @@ fn request(model: &str, started: u64, tokens: Tokens) -> Try {
         request_id: None,
         tokens: Some(tokens),
         cache_miss: None,
+        quota: None,
     }
 }
 
@@ -161,6 +163,31 @@ fn both_credentials_of_a_session_count_and_removing_it_removes_them() {
     assert_eq!(store.cost(id).unwrap(), priced(11, 2, 0));
     scratch.store().remove(id).unwrap();
     assert_eq!(store.cost(id).unwrap(), Cost::default());
+}
+
+#[test]
+fn the_quota_is_that_of_the_last_request_that_says_it_in_the_last_five_hours() {
+    let scratch = Scratch::new("quota");
+    let store = scratch.store();
+    let used = |five_hours| Quota {
+        five_hours,
+        seven_days: 910,
+    };
+    let ago = |hours, quota| Try {
+        started_at: SystemTime::now() - Duration::from_hours(hours),
+        quota,
+        ..request("m", 1, tokens(1))
+    };
+    let several = vec![ago(4, Some(used(2))), ago(4, Some(used(3))), ago(4, None)];
+    for (tries, expected) in [
+        (vec![], None),
+        (vec![ago(5, Some(used(1)))], None),
+        (several, Some(used(3))),
+    ] {
+        let mut session = scratch.session();
+        session.tries(&tries, false).unwrap();
+        assert_eq!(store.quota(session.id()).unwrap(), expected);
+    }
 }
 
 /// A model that came out `released` days after 1970.

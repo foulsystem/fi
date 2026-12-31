@@ -188,6 +188,9 @@ pub enum StoreError {
     /// The cost of a session could not be read.
     #[error("cannot read the cost of session {0}")]
     Cost(i64, #[source] Box<dyn Error + Send + Sync>),
+    /// What a session last knew of the subscription could not be read.
+    #[error("cannot read the quota of session {0}")]
+    Quota(i64, #[source] Box<dyn Error + Send + Sync>),
     /// A stored entry is not one this fi knows.
     #[error("cannot decode a stored {kind} entry")]
     Decode {
@@ -1637,9 +1640,9 @@ mod tests {
         fs::create_dir_all(&scratch.path).unwrap();
         scratch
             .database()
-            .batch_execute("pragma user_version = 5")
+            .batch_execute("pragma user_version = 6")
             .unwrap();
-        let (error, newer) = (Store::open(&scratch.path).unwrap_err(), 5);
+        let (error, newer) = (Store::open(&scratch.path).unwrap_err(), 6);
         assert!(
             matches!(error, StoreError::Version { found, .. } if found == newer),
             "{error:?}"

@@ -117,6 +117,7 @@ impl Anthropic {
         info!(request_id = stream.request_id(), "response");
         let request_id: Option<String> = stream.request_id().map(str::to_owned);
         record.request_id.clone_from(&request_id);
+        record.quota = response::quota(|name| stream.header(name));
         let status: Option<u16> = Some(stream.status().as_u16());
         let broken = |error: StreamError| {
             warn!(request_id = request_id.as_deref(), status, "request failed");

@@ -311,7 +311,7 @@ fn a_database_that_an_older_fi_uses_is_not_upgraded() {
 
     drop(held);
     drop(Database::open(path.clone()).unwrap());
-    assert_eq!(rows(&mut connect(&path), VERSION_OF), ["4"]);
+    assert_eq!(rows(&mut connect(&path), VERSION_OF), ["5"]);
     // No lock is kept.
     File::open(scratch.path.join("sessions/1/lock"))
         .unwrap()
@@ -480,7 +480,7 @@ fn two_openings_at_once_upgrade_one_database() {
     let version = "select cast(user_version as text) as value from pragma_user_version";
     let mut copied = connect(&scratch.path.join("fi.db.v2"));
     assert_eq!(rows(&mut copied, version), ["2"]);
-    assert_eq!(rows(&mut connect(&path), version), ["4"]);
+    assert_eq!(rows(&mut connect(&path), version), ["5"]);
 }
 
 #[test]

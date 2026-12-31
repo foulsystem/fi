@@ -43,6 +43,8 @@ pub struct Try {
     pub tokens: Option<Tokens>,
     /// Why the provider's cache was not read in full.
     pub cache_miss: Option<CacheMiss>,
+    /// How much of the subscription was used after it, when the provider says.
+    pub quota: Option<Quota>,
 }
 
 /// One row of a session of another agent, in the order in which it is stored. Its entries are
@@ -161,6 +163,15 @@ pub struct CacheMiss {
     pub tokens: Option<u64>,
 }
 
+/// How much of the limits of a subscription is used, by all that shares it, in thousandths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Quota {
+    /// Of the limit for five hours.
+    pub five_hours: u64,
+    /// Of the limit for seven days.
+    pub seven_days: u64,
+}
+
 /// Where a provider puts each request it sent.
 #[derive(Debug, Default)]
 pub struct Tries(Mutex<Vec<Try>>);
@@ -191,6 +202,7 @@ impl Tries {
                 request_id: None,
                 tokens: None,
                 cache_miss: None,
+                quota: None,
             },
         }
     }
