@@ -4,6 +4,8 @@
 
 //! A failed request is sent again. The clock of tokio is paused, so waits take no time.
 
+use std::time::Duration;
+
 use anthropic::transport::TransportError;
 use tokio::{sync::mpsc::UnboundedReceiver, time::Instant};
 
@@ -83,12 +85,12 @@ async fn turn_of(provider: &Anthropic) -> (Result<Turn, AnthropicError>, Unbound
 }
 
 /// The texts shown and the waits announced, in order.
-fn told(mut shown: UnboundedReceiver<Event>) -> (Vec<String>, Vec<u64>) {
-    let (mut texts, mut waits): (Vec<String>, Vec<u64>) = (Vec::new(), Vec::new());
+fn told(mut shown: UnboundedReceiver<Event>) -> (Vec<String>, Vec<Duration>) {
+    let (mut texts, mut waits): (Vec<String>, Vec<Duration>) = (Vec::new(), Vec::new());
     while let Ok(event) = shown.try_recv() {
         match event {
             Event::Text(text) => texts.push(text),
-            Event::Retry { wait, .. } => waits.push(wait.as_secs()),
+            Event::Retry { wait, .. } => waits.push(wait),
             Event::Call(_)
             | Event::Sent(_)
             | Event::Report(_)
@@ -103,6 +105,15 @@ fn told(mut shown: UnboundedReceiver<Event>) -> (Vec<String>, Vec<u64>) {
         }
     }
     (texts, waits)
+}
+
+/// Checks that each of the `waits` is as many seconds as expected, or up to half as long again.
+fn assert_waits(waits: &[Duration], expected: &[u64]) {
+    assert_eq!(waits.len(), expected.len(), "{waits:?}");
+    for (wait, seconds) in waits.iter().zip(expected) {
+        let least = Duration::from_secs(*seconds);
+        assert!((least..=least * 3 / 2).contains(wait), "{waits:?}");
+    }
 }
 
 fn done(turn: &Turn) {
@@ -165,7 +176,7 @@ async fn a_broken_response_is_asked_again_and_left_out() {
     done(&turn.unwrap());
     let (texts, waits) = told(shown);
     assert_eq!(texts, ["Hal", "Ha", "H", "done"]);
-    assert_eq!(waits, [1, 2, 4]);
+    assert_waits(&waits, &[1, 2, 4]);
     assert_eq!(mock.requests().len(), 4);
     assert_same_requests(&mock);
 }
@@ -180,8 +191,23 @@ async fn the_wait_the_api_asks_for_is_kept() {
     let (turn, shown) = turn(&mock).await;
 
     done(&turn.unwrap());
-    assert_eq!(before.elapsed().as_secs(), 65);
-    assert_eq!(told(shown).1, [5, 60]);
+    let waits = told(shown).1;
+    assert_waits(&waits, &[5, 60]);
+    assert!(before.elapsed() >= waits.iter().sum());
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_refused_at_once_come_back_at_different_times() {
+    let refused = async || {
+        let mock = MockHttpClient::new();
+        mock.push_api_error(429, ErrorType::RateLimit, "slow down");
+        mock.push_message_stream(text("msg_1"));
+        told(turn(&mock).await.1).1
+    };
+    let (one, other) = tokio::join!(refused(), refused());
+    assert_waits(&one, &[1]);
+    assert_waits(&other, &[1]);
+    assert_ne!(one, other);
 }
 
 #[tokio::test(start_paused = true)]
@@ -194,7 +220,7 @@ async fn a_wait_of_hours_is_said_and_not_sat_through() {
 
         let error = turn.unwrap_err();
         assert_eq!(before.elapsed().as_secs(), 0);
-        assert_eq!(told(shown).1, [0_u64; 0]);
+        assert_waits(&told(shown).1, &[]);
         assert_eq!(mock.requests().len(), 1);
         let chain = chain(&error);
         assert!(
@@ -215,8 +241,9 @@ async fn the_ninth_failure_is_the_last() {
     let (turn, shown) = turn(&mock).await;
 
     let error = turn.unwrap_err();
-    assert_eq!(before.elapsed().as_secs(), 121);
-    assert_eq!(told(shown).1, [1, 2, 4, 8, 16, 30, 30, 30]);
+    let waits = told(shown).1;
+    assert_waits(&waits, &[1, 2, 4, 8, 16, 30, 30, 30]);
+    assert!(before.elapsed() >= waits.iter().sum());
     assert_eq!(mock.requests().len(), 9);
     assert_same_requests(&mock);
     assert!(matches!(error, AnthropicError::Request(_)));
@@ -230,7 +257,7 @@ async fn a_wrong_request_is_not_sent_again() {
     let (turn, shown) = turn(&mock).await;
 
     assert!(matches!(turn.unwrap_err(), AnthropicError::Request(_)));
-    assert_eq!(told(shown).1, [0_u64; 0]);
+    assert_waits(&told(shown).1, &[]);
     assert_eq!(mock.requests().len(), 1);
 }
 
@@ -282,7 +309,7 @@ async fn a_failure_that_is_not_of_fast_mode_keeps_it() {
     provider.set_fast(true);
     let (turn, shown) = turn_of(&provider).await;
     turn.unwrap();
-    assert_eq!(told(shown).1, [1]);
+    assert_waits(&told(shown).1, &[1]);
     assert_eq!(speeds(&mock), ["fast", "fast"]);
 }
 
@@ -301,7 +328,7 @@ async fn a_spend_limit_is_said_at_once() {
 
             let chain = chain(&turn.unwrap_err());
             assert!(chain.contains("access returns on the first"), "{chain}");
-            assert_eq!(told(shown).1, [0_u64; 0]);
+            assert_waits(&told(shown).1, &[]);
             assert_eq!(mock.requests().len(), 1);
         }
     }
@@ -321,7 +348,7 @@ async fn a_ramp_limit_is_waited_out() {
     let (turn, shown) = turn(&mock).await;
 
     done(&turn.unwrap());
-    assert_eq!(told(shown).1, [5]);
+    assert_waits(&told(shown).1, &[5]);
 }
 
 #[tokio::test(start_paused = true)]
