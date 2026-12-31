@@ -251,6 +251,8 @@ pub struct Snapshot {
     pub directory: PathBuf,
     /// Each entry from the first of the session to its head, oldest first.
     pub history: Vec<Record>,
+    /// The sessions that the calls of `history` started.
+    pub children: Vec<Child>,
 }
 
 impl Snapshot {
@@ -468,6 +470,7 @@ impl Store {
             tools,
             directory: self.directory(id),
             history: records(self.database.history(id)?)?,
+            children: self.database.children(id)?,
         })
     }
 
@@ -625,8 +628,9 @@ fn locked(path: &Path) -> io::Result<bool> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         opened => opened?,
     };
-    // Dropping the file releases the lock.
-    match lock.try_lock() {
+    // Shared, so that two that ask at once do not take each other for its user. Dropping the file
+    // releases it.
+    match lock.try_lock_shared() {
         Ok(()) => Ok(false),
         Err(TryLockError::WouldBlock) => Ok(true),
         Err(TryLockError::Error(source)) => Err(source),

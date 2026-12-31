@@ -91,7 +91,7 @@ fn filled_with(system: &str, tools: &[ToolSpec], history: &[Record]) -> Filled {
         system,
         tools,
     };
-    filled(preamble, history, LIMIT)
+    filled(preamble, history, &[], LIMIT)
 }
 
 fn share(name: &str, tokens: u64, entries: usize) -> Share {

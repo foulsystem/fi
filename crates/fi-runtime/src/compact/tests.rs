@@ -17,7 +17,7 @@ use fi_core::{
     Part, Provider, ProviderId, Report, Request, Stop, ToolResult, Turn, Usage,
 };
 use fi_extension::Extensions;
-use fi_store::{Places, Record, Session, Store};
+use fi_store::{Places, Record, Session, Store, estimated_tokens};
 use serde_json::value::RawValue;
 use tokio::sync::{mpsc, watch};
 
@@ -196,12 +196,16 @@ fn a_compaction_says_which_sessions_were_started() {
     child
         .append(&Entry::User(vec![text("Look\nclosely")]))
         .unwrap();
+    let before = Store::open(&dir).unwrap().snapshot(session.id()).unwrap();
+    let (history, children) = (&before.history, &before.children);
+    let foreseen = crate::filled(before.preamble(), history, children, 200_000).compaction;
     let (events, _shown) = mpsc::unbounded_channel();
     super::now(&mut session, &tools, 200_000, &events).unwrap();
     let context = session.context().unwrap();
     let view = view_of(&context[0]);
     let listed = format!("\n- session {}: Look\n\n#1 user\n", child.id());
     assert!(view.contains(&listed), "{view}");
+    assert_eq!(foreseen, Some(estimated_tokens(view.len())));
     fs::remove_dir_all(&dir).unwrap();
 }
 

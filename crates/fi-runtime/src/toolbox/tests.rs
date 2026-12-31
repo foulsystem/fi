@@ -284,6 +284,7 @@ async fn recall_asks_the_fi_it_is_given_for_its_session() {
 echo '{}'
 echo "{\"id\":1,\"user\":[{\"text\":\"$*\"}]}"
 echo '{"id":2,"report":{"session":7,"entry":9,"task":"Look","ended":"done","text":"Found."}}'
+echo '{"id":3,"report":{"session":8,"entry":10,"task":"Try","ended":{"failed":"no quota"},"text":""}}'
 "#;
     fs::write(&fi, script).unwrap();
     fs::set_permissions(&fi, fs::Permissions::from_mode(0o700)).unwrap();
@@ -299,8 +300,15 @@ echo '{"id":2,"report":{"session":7,"entry":9,"task":"Look","ended":"done","text
     let (failed, said) = nu(&tools, "recall 2").await;
     assert_eq!(
         (failed, said.trim_end()),
-        (false, "#2 report\nsession 7: Look\nFound.")
+        (false, "#2 report\nsession 7, done: Look\nFound.")
     );
+    let (failed, said) = nu(&tools, "recall 3").await;
+    assert_eq!(
+        (failed, said.trim_end()),
+        (false, "#3 report\nsession 8, failed (no quota): Try")
+    );
+    let (failed, said) = nu(&tools, "recall found | get entry | to json --raw").await;
+    assert_eq!((failed, said.trim_end()), (false, "[2]"));
 }
 
 #[tokio::test]
