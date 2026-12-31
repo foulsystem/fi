@@ -114,11 +114,16 @@ pub(crate) fn line(blocks: &[Block], took: Duration) -> Option<String> {
     if !files.is_empty() {
         parts.push(counted(files.len(), "file"));
     }
-    let seconds = took.as_millis().div_ceil(1000);
-    match seconds {
-        0 => {}
-        1..60 => parts.push(format!("{seconds} s")),
-        _ => parts.push(format!("{} min", seconds / 60)),
+    if !took.is_zero() {
+        parts.push(time(took));
     }
     (!parts.is_empty()).then(|| parts.join(", "))
+}
+
+/// How long something `took`: `12 s`, `3 min`.
+pub(crate) fn time(took: Duration) -> String {
+    match took.as_millis().div_ceil(1000) {
+        seconds @ 0..60 => format!("{seconds} s"),
+        seconds => format!("{} min", seconds / 60),
+    }
 }

@@ -6,7 +6,7 @@
 
 use std::{path::Path, slice};
 
-use fi_core::{Ended, Entry, Journal as _, Origin, Part, ProviderId, Report, Stop, Usage};
+use fi_core::{Effort, Ended, Entry, Journal as _, Origin, Part, ProviderId, Report, Stop, Usage};
 use proptest::prelude::*;
 
 use super::{Scratch, raw, records::made, text};
@@ -173,6 +173,86 @@ fn a_child_is_listed_by_its_parent_only() {
     let listed = scratch.store().sessions().unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].id, parent.id());
+}
+
+#[test]
+fn the_sessions_below_one_are_listed_as_a_tree_with_how_each_ended() {
+    let scratch = Scratch::new("child-tree");
+    let mut top = parent(&scratch);
+    let call = top.head().unwrap();
+    let mut first = child(&scratch, &top, "first");
+    answer(&mut first, "I delegate too.", Stop::Tools);
+    let second = child(&scratch, &top, "second");
+    let mut lowest = child(&scratch, &first, "lowest");
+    answer(&mut lowest, "ok", Stop::Done);
+    let ids = [first.id(), lowest.id(), second.id()];
+    let tree = || {
+        let listed = scratch.store().descendants(top.id()).unwrap();
+        let shown = listed.into_iter();
+        shown
+            .map(|one| (one.id, one.depth, one.task, one.ended))
+            .collect::<Vec<_>>()
+    };
+    let expected = |ended: [Option<Ended>; 3]| {
+        let [first, lowest, second] = ended;
+        vec![
+            (ids[0], 1, "first".to_owned(), first),
+            (ids[1], 2, "lowest".to_owned(), lowest),
+            (ids[2], 1, "second".to_owned(), second),
+        ]
+    };
+    assert_eq!(tree(), expected([None, None, None]), "all are in use");
+    drop((first, second, lowest));
+    let interrupted = Some(Ended::Interrupted);
+    assert_eq!(
+        tree(),
+        expected([interrupted.clone(), Some(Ended::Done), interrupted.clone()])
+    );
+
+    // What a report says holds until the child goes on, and an effort is no work.
+    let failed = Ended::Failed("no credit".to_owned());
+    let store = scratch.store();
+    let known = store.report(top.id(), ids[2]).unwrap().unwrap();
+    let report = Report {
+        ended: failed.clone(),
+        ..known
+    };
+    top.append(&Entry::Report(report)).unwrap();
+    let mut second = scratch.resume(ids[2]).unwrap();
+    second.append(&Entry::Effort(Effort::Low)).unwrap();
+    drop(second);
+    // Children of another branch are listed too.
+    top.branch(call).unwrap();
+    let tree = || store.descendants(top.id()).unwrap().pop().unwrap();
+    assert_eq!(tree().ended, Some(failed));
+    let before = tree();
+    assert!(before.started_at <= before.stored_at, "{before:?}");
+    assert_eq!(before.cost, store.cost(ids[2]).unwrap());
+    let mut second = scratch.resume(ids[2]).unwrap();
+    second.append(&text("more")).unwrap();
+    drop(second);
+    assert_eq!(tree().ended, interrupted);
+    assert_eq!(store.descendants(ids[2]).unwrap(), []);
+}
+
+#[test]
+fn the_log_of_a_session_goes_on_from_an_entry() {
+    let scratch = Scratch::new("child-log");
+    let mut top = parent(&scratch);
+    let store = scratch.store();
+    let log = |after| -> Vec<i64> {
+        let log = store.log(top.id(), after).unwrap();
+        log.iter().map(|record| record.id).collect()
+    };
+    let all = log(None);
+    assert_eq!(all.len(), 2);
+    assert_eq!(log(Some(all[0])), [all[1]]);
+    assert_eq!(log(Some(all[1])), [0_i64; 0]);
+    top.append(&text("more")).unwrap();
+    let last = top.head().unwrap().unwrap();
+    let after = store.log(top.id(), Some(all[1])).unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].id, last);
 }
 
 #[test]

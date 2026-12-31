@@ -80,8 +80,11 @@ fn a_slash_lists_the_commands_with_what_they_do() {
 }
 
 #[test]
-fn stop_is_there_only_for_a_fi_that_runs_agents() {
+fn agents_are_there_only_for_a_fi_that_runs_them() {
     let mut window = Window::new(80, 24);
+    window.write("/ag");
+    assert_eq!(rows(&mut window), [""; 0]);
+    window.control('c');
     window.write("/sto");
     assert_eq!(rows(&mut window), [""; 0]);
     let sent = Some(Command::Send("/sto".to_owned()));
@@ -94,6 +97,9 @@ fn stop_is_there_only_for_a_fi_that_runs_agents() {
     window.write("/sto");
     assert_eq!(rows(&mut window), ["→ /stop      stop the agents"]);
     assert_eq!(enter(&mut window), Some(Command::StopChildren));
+    window.write("/ag");
+    let listed = "→ /agents    see the agents and their logs";
+    assert_eq!(rows(&mut window), [listed]);
 }
 
 #[test]

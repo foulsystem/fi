@@ -3,13 +3,13 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! What takes the place of the prompt while it is open: the tree of the session, a side question, the
-//! tables, and the list of sessions, of models, of efforts and of what fills the context, which are
-//! one [`List`].
+//! tables, and the list of sessions, of models, of efforts, of agents and of what fills the context,
+//! which are one [`List`].
 
 use std::time::{Duration, SystemTime};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use fi_core::Effort;
+use fi_core::{Cost, Effort, Ended};
 use nucleo_matcher::{
     Config, Matcher,
     pattern::{AtomKind, CaseMatching, Normalization, Pattern},
@@ -28,6 +28,7 @@ use crate::{
     text::{self, truncate},
     theme,
     tree::Tree,
+    turn,
 };
 
 /// The lines around the rows: the two borders, the title, what is typed and the keys.
@@ -70,6 +71,38 @@ pub struct ModelRow {
     pub current: bool,
 }
 
+/// A session that a call of another one started, as the list of them shows it.
+#[derive(Debug, Clone)]
+pub struct AgentRow {
+    /// Its number.
+    pub id: i64,
+    /// How many calls lead to it from the session of the UI, from one on.
+    pub depth: usize,
+    /// What it was asked.
+    pub task: String,
+    /// How long it has worked.
+    pub took: Duration,
+    /// How it ended. `None` while it works.
+    pub ended: Option<Ended>,
+    /// What it cost, with all that work for it.
+    pub cost: Cost,
+}
+
+impl AgentRow {
+    /// The line above its log.
+    pub(crate) fn title(&self) -> String {
+        let how = match self.ended {
+            Some(ref ended) => ended.to_string(),
+            None => "working".to_owned(),
+        };
+        let time = turn::time(self.took);
+        let cost = self.cost.shown();
+        let cost = cost.map_or_else(String::new, |cost| format!(", {cost}"));
+        let task = &self.task;
+        text::line(&format!("agent {}, {how}, {time}{cost}: {task}", self.id))
+    }
+}
+
 /// What one thing takes of the context, as the list of them shows it.
 #[derive(Debug, Clone)]
 pub struct ContextRow {
@@ -102,6 +135,7 @@ pub(crate) enum Picker {
     Models(List<ModelRow>),
     Efforts(List<EffortRow>),
     Context(List<Held>),
+    Agents(List<AgentRow>),
     Tree(Box<Tree>),
     Side(Box<Side>),
     Tables(Box<Tables>),
@@ -157,12 +191,15 @@ impl Picker {
             Command::Sessions => Some(Self::Sessions(List::default())),
             Command::Models => Some(Self::Models(List::default())),
             Command::Context => Some(Self::Context(List::default())),
+            Command::Agents => Some(Self::Agents(List::default())),
             Command::Tree => Some(Self::Tree(Box::default())),
             // Those open with what they are of.
             Command::Side { .. }
             | Command::Tables
             | Command::StopSide
             | Command::StopChildren
+            | Command::Log(_)
+            | Command::LeaveAgents
             | Command::Send(_)
             | Command::SendAtEnd(_)
             | Command::TakeBack
@@ -206,6 +243,12 @@ impl Picker {
             if let Self::Side(ref mut side) = *self {
                 return Some(side.close());
             }
+            if matches!(*self, Self::Agents(_)) {
+                return Some(Picked {
+                    command: Some(Command::LeaveAgents),
+                    prompt: None,
+                });
+            }
             return Some(Picked::default());
         }
         match *self {
@@ -213,6 +256,7 @@ impl Picker {
             Self::Models(ref mut list) => list.key(key),
             Self::Efforts(ref mut list) => list.key(key),
             Self::Context(ref mut list) => list.key(key),
+            Self::Agents(ref mut list) => list.key(key),
             Self::Tree(ref mut tree) => tree.key(key),
             Self::Side(ref mut side) => {
                 side.key(key);
@@ -233,6 +277,7 @@ impl Picker {
             Self::Models(ref mut list) => list.typed(|query| query.push_str(&text)),
             Self::Efforts(ref mut list) => list.typed(|query| query.push_str(&text)),
             Self::Context(ref mut list) => list.typed(|query| query.push_str(&text)),
+            Self::Agents(ref mut list) => list.typed(|query| query.push_str(&text)),
             Self::Tree(ref mut tree) => tree.typed(|query| query.push_str(&text)),
             // Nothing is typed there.
             Self::Side(_) | Self::Tables(_) => {}
@@ -253,6 +298,7 @@ impl Picker {
             Self::Sessions(ref mut list) => list.lines(width, most(height / 2), wall),
             Self::Models(ref mut list) => list.lines(width, most(height / 2), wall),
             Self::Efforts(ref mut list) => list.lines(width, most(height / 2), wall),
+            Self::Agents(ref mut list) => list.lines(width, most(height / 2), wall),
             // It has a line under its title.
             Self::Context(ref mut list) => {
                 list.lines(width, most((height / 2).saturating_sub(1)), wall)
@@ -323,6 +369,9 @@ impl Panel<'_> {
 /// What a [`List`] is of.
 pub(crate) trait Item {
     const KEYS: &'static str;
+
+    /// What is said when there is none at all.
+    const NONE: &'static str = "no match";
 
     /// The title of the list, which shows `all` of them or not.
     fn title(all: bool) -> &'static str;
@@ -419,6 +468,51 @@ impl Item for ModelRow {
 
     fn take(&self) -> Option<Command> {
         Some(Command::Model(self.id.clone()))
+    }
+}
+
+impl Item for AgentRow {
+    const KEYS: &'static str = "↑↓ move  enter log  esc close";
+    const NONE: &'static str = "no agent yet";
+
+    fn title(_: bool) -> &'static str {
+        "Agents"
+    }
+
+    fn same(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+
+    fn current(&self) -> bool {
+        false
+    }
+
+    fn words(&self) -> String {
+        text::line(&self.task)
+    }
+
+    fn listed(&self) -> bool {
+        true
+    }
+
+    fn cells(&self, _: bool, _: SystemTime) -> Vec<String> {
+        // Why one failed is above its log.
+        let how = match self.ended {
+            Some(Ended::Failed(_)) => "failed".to_owned(),
+            Some(ref ended) => ended.to_string(),
+            None => "working".to_owned(),
+        };
+        let indent = "  ".repeat(self.depth.saturating_sub(1));
+        vec![
+            format!("{indent}{} {}", self.id, self.words()),
+            how,
+            turn::time(self.took),
+            self.cost.shown().unwrap_or_default(),
+        ]
+    }
+
+    fn take(&self) -> Option<Command> {
+        Some(Command::Log(self.id))
     }
 }
 
@@ -682,10 +776,10 @@ impl<T: Item> List<T> {
             query: &self.query,
             count: rows.len(),
             selected: self.selected,
-            empty: if self.loading && self.rows.is_empty() {
-                "loading"
-            } else {
-                "no match"
+            empty: match (self.rows.is_empty(), self.loading) {
+                (true, true) => "loading",
+                (true, false) => T::NONE,
+                (false, _) => "no match",
             },
             keys: T::KEYS,
         };

@@ -247,8 +247,16 @@ fn the_ui_goes_on_with_a_report_by_itself() {
     set(&sandbox, true);
     let mut terminal = Terminal::start(sandbox.fi(&[]));
     let file = start_child(&sandbox, &mut terminal, "go");
+    terminal.type_in("/agents\r");
+    terminal.shows("2 look  working");
+    terminal.type_in("\r");
+    terminal.shows("exec sleep 60");
     assert!(kill("-9", &file), "it has ended");
     let [root, _] = answer(&sandbox, &[done()], &[done()]);
+    terminal.shows("agent 2, done, ");
+    terminal.type_in("\u{1b}");
+    terminal.shows("2 look  done");
+    terminal.type_in("\u{1b}");
     let told = news(&root[0]);
     assert_eq!(told.len(), 1, "{told:?}");
     assert!(told[0].starts_with("report of session 2, done: look"));

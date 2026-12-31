@@ -21,6 +21,7 @@ use std::{
     io::{self, Write},
     os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _},
     path::{Path, PathBuf},
+    thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -30,7 +31,7 @@ use tracing::info;
 use uuid::Uuid;
 
 pub use catalog::ListedModel;
-pub use children::Child;
+pub use children::{Child, Descendant};
 pub use derived::estimated_tokens;
 pub use import::{Emit, Ending, Imported, Source};
 pub use project::{Checkout, Commit, Places, Project, TagKind, UnknownTagKind};
@@ -41,6 +42,11 @@ const SESSIONS: &str = "sessions";
 
 /// The file of a session directory that the process using the session holds locked.
 const LOCK: &str = "lock";
+
+/// How many times the lock of a session is asked for before the session is said to be in use, and
+/// how long after one another. [`locked`] holds it too, for a moment.
+const TRIES: u32 = 20;
+const APART: Duration = Duration::from_millis(10);
 
 /// Why the store failed.
 #[derive(Debug, thiserror::Error)]
@@ -469,7 +475,7 @@ impl Store {
             system: stored.system,
             tools,
             directory: self.directory(id),
-            history: records(self.database.history(id)?)?,
+            history: records(self.database.history(id, None)?)?,
             children: self.database.children(id)?,
         })
     }
@@ -651,12 +657,14 @@ fn lock(id: i64, directory: &Path) -> Result<File, StoreError> {
         .mode(0o600)
         .open(&path)
         .map_err(failed)?;
-    match file.try_lock() {
-        Ok(()) => {}
-        Err(TryLockError::WouldBlock) => return Err(StoreError::InUse(id)),
-        Err(TryLockError::Error(source)) => return Err(failed(source)),
+    for _ in 0..TRIES {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) => thread::sleep(APART),
+            Err(TryLockError::Error(source)) => return Err(failed(source)),
+        }
     }
-    Ok(file)
+    Err(StoreError::InUse(id))
 }
 
 impl Session {
@@ -866,10 +874,10 @@ mod tests {
     mod tokens;
 
     use std::{
-        fs,
+        fs::{self, File},
         os::unix::fs::PermissionsExt as _,
         path::{Path, PathBuf},
-        process,
+        process, thread,
         time::{Duration, SystemTime, UNIX_EPOCH},
     };
 
@@ -1144,6 +1152,20 @@ mod tests {
         drop(session);
         drop(scratch.resume(id).unwrap());
         scratch.store().remove(id).unwrap();
+    }
+
+    #[test]
+    fn a_look_at_whether_a_session_is_used_does_not_keep_it_from_being_opened() {
+        let scratch = Scratch::new("looked-at");
+        let id = scratch.session().id();
+        let look = File::open(scratch.lock(id)).unwrap();
+        look.try_lock_shared().unwrap();
+        let looking = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(30));
+            drop(look);
+        });
+        drop(scratch.resume(id).unwrap());
+        looking.join().unwrap();
     }
 
     #[test]
