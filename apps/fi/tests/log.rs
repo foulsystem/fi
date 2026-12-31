@@ -133,6 +133,7 @@ async fn answer_two_prompts(log: &Log, scratch: &Path, cwd: &Path) -> Vec<i64> {
             trust: &Trust::default(),
             specs: &specs,
             effort: Effort::High,
+            call: None,
         };
         let extensions = Arc::new(Extensions::default());
         let (mut session, _) = fi_runtime::start(store, new, &extensions).await.unwrap();

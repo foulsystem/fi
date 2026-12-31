@@ -12,7 +12,7 @@ use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 
 use crate::{
-    entry::{Call, Content, Entry, Part, ProviderId, Usage},
+    entry::{Call, Content, Entry, Part, ProviderId, Report, Usage},
     record::{Lines, ToolRun, Tries, Try},
 };
 
@@ -191,6 +191,8 @@ pub enum Event {
     Call(Call),
     /// A message of the user was stored, with this text.
     Sent(String),
+    /// What became of a child was stored.
+    Report(Report),
     /// The last call ended.
     Ran(ToolOutput),
     /// A piece of the readable thinking of the model, never empty.

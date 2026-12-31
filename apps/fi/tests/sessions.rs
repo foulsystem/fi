@@ -27,6 +27,7 @@ use serde_json::{Value, json, value::RawValue};
 mod import;
 #[path = "../../../crates/fi-tui/tests/pty/mod.rs"]
 mod pty;
+mod subagents;
 mod ui;
 
 /// An API that takes one request at a time: the test reads it, then gives the reply.

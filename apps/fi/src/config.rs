@@ -89,10 +89,11 @@ pub(crate) struct Read {
 }
 
 /// `extensions/<name>.toml` of an extension that fi ships.
-#[derive(Debug, PartialEq, Deserialize)]
+#[derive(Debug, Default, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Extension {
-    pub(crate) enabled: bool,
+    /// Without one, each extension has its own default.
+    pub(crate) enabled: Option<bool>,
 }
 
 /// `[log]`.
@@ -148,12 +149,6 @@ impl Default for Compaction {
 impl Default for Read {
     fn default() -> Self {
         Self { skip_shown: true }
-    }
-}
-
-impl Default for Extension {
-    fn default() -> Self {
-        Self { enabled: true }
     }
 }
 
@@ -260,10 +255,14 @@ mod tests {
     }
 
     #[test]
-    fn an_extension_is_on_unless_its_file_says_otherwise() {
+    fn the_file_of_an_extension_turns_it_on_or_off() {
         let enabled = |name, text| read::<Extension>(name, text).map(|read| read.enabled);
-        assert!(enabled("on", None).unwrap());
-        assert!(!enabled("off", Some("enabled = false")).unwrap());
+        assert_eq!(enabled("none", None).unwrap(), None);
+        assert_eq!(enabled("on", Some("enabled = true")).unwrap(), Some(true));
+        assert_eq!(
+            enabled("off", Some("enabled = false")).unwrap(),
+            Some(false)
+        );
         enabled("typo", Some("enable = false")).unwrap_err();
     }
 

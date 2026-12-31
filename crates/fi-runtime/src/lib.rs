@@ -71,6 +71,8 @@ pub struct NewSession<'a> {
     pub specs: &'a [ToolSpec],
     /// Its effort, stored as the first entry.
     pub effort: Effort,
+    /// The number of the entry with the call that starts it, when it is a child.
+    pub call: Option<i64>,
 }
 
 /// Creates a session and stores its system prompt, which goes through `extensions`, in the project
@@ -89,7 +91,10 @@ pub async fn start(
     let cwd = new.workspace.directory();
     let (system, loaded) = system_prompt(cwd, new.user, new.skills, new.trust, extensions).await?;
     let places = new.workspace.places().await;
-    let mut session = store.create(cwd, &system, new.specs, &places)?;
+    let mut session = match new.call {
+        Some(call) => store.create_child(call, cwd, &system, new.specs, &places)?,
+        None => store.create(cwd, &system, new.specs, &places)?,
+    };
     session.append(&Entry::Effort(new.effort))?;
     tag_languages(&mut session, new.workspace).await?;
     Ok((session, loaded))
@@ -221,9 +226,10 @@ fn interrupted(part: &Part) -> Option<ToolResult> {
 
 /// Appends the user's message, if there is one, with the notes of the files that changed since the
 /// model saw them, and runs the loop. The messages of `user.queue` are sent while it runs, at the
-/// [`When`] of each: one entry each, and the turns of `limits` start again. The session is
-/// compacted before a message if its context passed a limit of `limits`, and each time the loop
-/// finds it full.
+/// [`When`] of each: one entry each, and the turns of `limits` start again. While a child works, it
+/// waits for its report once the model is done, and the model goes on with it in the turns that are
+/// left. The session is compacted before a message or a report if its context passed a limit of
+/// `limits`, and each time the loop finds it full.
 ///
 /// # Errors
 ///
@@ -247,6 +253,8 @@ pub async fn prompt<P: Provider>(
         // Before the message, which is then no part of the view.
         compact::when_passed(session, tools.tools, provider, limits, user.events)
             .map_err(LoopError::Journal)?;
+        // Before the message, which the model answers last.
+        messages::tell(session, tools.tools, user).map_err(LoopError::Journal)?;
         if let Some(mut message) = message {
             message.text = messages::input(tools.extensions, &message.text, user.cancel).await;
             messages::store(session, tools.tools, user.events, message, true)
@@ -267,38 +275,36 @@ pub async fn prompt<P: Provider>(
         let side = UserSide {
             events: user.events,
             cancel: user.cancel,
-            waiting: || user.queue.first(When::Now).is_some(),
+            waiting: || user.queue.interrupts(),
+        };
+        let send = async |session: &mut Session, when: When, turns: &mut u32| {
+            messages::send(session, tools, provider, limits, user, when, turns)
+                .await
+                .map_err(LoopError::Journal)
         };
         loop {
             let outcome =
                 fi_core::run(provider, tools, session, preamble, &mut left, &side).await?;
-            let sent = match outcome {
+            match outcome {
                 Outcome::ContextFull => {
                     compact::now(session, tools.tools, limits.limit, user.events)
                         .map_err(LoopError::Journal)?;
-                    continue;
                 }
                 Outcome::Waiting => {
-                    messages::send(session, tools, provider, limits, user, When::Now)
-                        .await
-                        .map_err(LoopError::Journal)?
+                    send(session, When::Now, &mut left.turns).await?;
                 }
                 Outcome::Done => {
-                    messages::send(session, tools, provider, limits, user, When::Now)
-                        .await
-                        .map_err(LoopError::Journal)?
-                        || messages::send(session, tools, provider, limits, user, When::End)
-                            .await
-                            .map_err(LoopError::Journal)?
+                    while !send(session, When::Now, &mut left.turns).await?
+                        && !send(session, When::End, &mut left.turns).await?
+                    {
+                        if let Some(ended) = user.queue.wait(user.cancel).await {
+                            return Ok(ended);
+                        }
+                    }
                 }
                 Outcome::Length | Outcome::Refusal | Outcome::Cancelled | Outcome::MaxTurns => {
                     return Ok(outcome);
                 }
-            };
-            if sent {
-                left.turns = limits.turns;
-            } else if outcome == Outcome::Done {
-                return Ok(outcome);
             }
         }
     };
@@ -398,6 +404,7 @@ mod tests {
             trust: &Trust::default(),
             specs: &[],
             effort: Effort::High,
+            call: None,
         };
         let (ends, mut ended) = mpsc::unbounded_channel();
         let extensions = Extensions(vec![Extension {

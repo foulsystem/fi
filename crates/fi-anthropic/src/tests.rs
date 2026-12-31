@@ -653,6 +653,7 @@ async fn thinking_is_shown_as_it_comes_and_no_empty_piece_is() {
             Event::Text(text) => Some(format!("text {text}")),
             Event::Call(_)
             | Event::Sent(_)
+            | Event::Report(_)
             | Event::Ran(_)
             | Event::Retry { .. }
             | Event::Usage(_)

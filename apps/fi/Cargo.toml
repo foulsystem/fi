@@ -16,6 +16,7 @@ fi-extension.workspace = true
 fi-pi.workspace = true
 fi-runtime.workspace = true
 fi-store.workspace = true
+fi-subagents = { workspace = true, optional = true }
 fi-tui.workspace = true
 ignore.workspace = true
 metrics-util.workspace = true
@@ -29,6 +30,10 @@ toml.workspace = true
 tracing.workspace = true
 tracing-appender.workspace = true
 tracing-subscriber.workspace = true
+
+[features]
+# Sessions that work for another one, with the tool `delegate`. A setting turns them on.
+subagents = ["dep:fi-subagents"]
 
 [dev-dependencies]
 rustix = { workspace = true, features = ["pty", "termios"] }

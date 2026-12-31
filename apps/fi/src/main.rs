@@ -12,6 +12,7 @@ mod interactive;
 mod login;
 mod models;
 mod screen;
+mod subagents;
 mod trust;
 
 use std::{
@@ -41,7 +42,7 @@ use fi_runtime::{
     Extended, LeftOut, Limits, Loaded, NewSession, NuError, Queue, ResumeError, StartError,
     SystemError, ToolList, Toolbox, Trust, User, Workspace,
 };
-use fi_store::{Hit, Project, Search, Session, Store, StoreError, TagKind};
+use fi_store::{Hit, Project, Record, Search, Session, Store, StoreError, TagKind};
 use mimalloc::MiMalloc;
 use tokio::{
     signal::unix::{Signal, SignalKind, signal},
@@ -53,6 +54,7 @@ use crate::{
     import::{ImportArgs, ImportError},
     interactive::Interactive,
     screen::Screen,
+    subagents::Subagents,
     trust::TrustFileError,
 };
 
@@ -462,6 +464,8 @@ struct Place {
     env: Vec<(String, String)>,
     /// Whether commands go through rtk.
     rtk: bool,
+    /// What gives sessions the tool `delegate`, when they have it.
+    subagents: Option<Subagents>,
     /// Those of `cwd`.
     extensions: Arc<Extensions>,
     skip_shown: bool,
@@ -476,18 +480,20 @@ impl Place {
     }
 
     /// The same in `cwd`, where the trust is not read yet.
-    fn moved(&self, cwd: PathBuf) -> Self {
-        Self {
+    fn moved(&self, cwd: PathBuf) -> Result<Self, FiError> {
+        let subagents = self.subagents.clone();
+        Ok(Self {
             data: self.data.clone(),
             user: self.user.clone(),
             fi: self.fi.clone(),
             env: self.env.clone(),
             rtk: self.rtk,
-            extensions: extensions(&cwd, &self.env, self.rtk),
+            extensions: extensions(&cwd, &self.env, self.rtk, subagents.as_ref())?,
+            subagents,
             skip_shown: self.skip_shown,
             trust: None,
             cwd,
-        }
+        })
     }
 
     /// The session of `opened`, started in `workspace` when it is new.
@@ -502,7 +508,7 @@ impl Place {
                 let mut trust: Trust = self.trust.take().unwrap_or_default();
                 // Before the session, so that Ctrl-C at the question leaves none.
                 decide(&self.cwd, &self.user, &mut trust)?;
-                let (session, loaded) = self.start(store, workspace, &trust, effort).await?;
+                let (session, loaded) = self.start(store, workspace, &trust, effort, None).await?;
                 self.trust = Some(trust);
                 Ready {
                     session,
@@ -531,13 +537,15 @@ impl Place {
         })
     }
 
-    /// A new session, and what its prompt was made of.
+    /// A new session, and what its prompt was made of. The entry `call` started it, when it is a
+    /// child.
     async fn start(
         &self,
         store: Store,
         workspace: &Workspace,
         trust: &Trust,
         effort: Effort,
+        call: Option<i64>,
     ) -> Result<(Session, Loaded), FiError> {
         let specs = tools(&self.extensions)?.specs;
         let new = NewSession {
@@ -547,6 +555,7 @@ impl Place {
             trust,
             specs: &specs,
             effort,
+            call,
         };
         Ok(fi_runtime::start(store, new, &self.extensions).await?)
     }
@@ -585,7 +594,8 @@ async fn ask(target: Target) -> Result<ExitCode, FiError> {
     // First, so that a broken file leaves no session and sends no request.
     let user = xdg_dir("XDG_CONFIG_HOME", ".config")?;
     let config: Config = config::read(&user.join("config.toml"))?;
-    let rtk: config::Extension = config::read(&user.join("extensions/rtk.toml"))?;
+    let rtk = enabled(&user, "rtk", true)?;
+    let delegate = enabled(&user, "subagents", false)?;
     let level = log_level(env::var_os("FI_LOG"), config.log.level)?;
     // A stored session has its system prompt already.
     let trust: Option<Trust> = match target {
@@ -614,7 +624,10 @@ async fn ask(target: Target) -> Result<ExitCode, FiError> {
         Opened::Stored(ref session) => directory(session)?,
     };
     let env = tool_env(env::vars_os());
-    let extensions = extensions(&cwd, &env, rtk.enabled);
+    let ui = prompt.is_none() && terminals();
+    // The UI does not wait for them yet.
+    let (subagents, runner) = subagents::new(delegate && !ui);
+    let extensions = extensions(&cwd, &env, rtk, subagents.as_ref())?;
     let resumed = matches!(opened, Opened::Stored(_));
     let mut place = Place {
         data,
@@ -622,7 +635,8 @@ async fn ask(target: Target) -> Result<ExitCode, FiError> {
         cwd,
         fi: env::current_exe().map_err(FiError::Exe)?,
         env,
-        rtk: rtk.enabled,
+        rtk,
+        subagents,
         extensions,
         skip_shown: config.read.skip_shown,
         trust,
@@ -637,16 +651,13 @@ async fn ask(target: Target) -> Result<ExitCode, FiError> {
         model: config.model.clone(),
         effort: config.effort,
     };
-    let kept = kept(&session, from, configured.clone())?;
+    let kept: Kept = kept(&session, from, configured.clone())?;
     let apart = apart(&kept, &configured, &place.cwd, &here);
     provider.set_model(kept.model);
     eprintln!("session {}, {credential}{apart}", session.id());
     loaded.iter().for_each(warn_left_out);
-    for clash in tools(&place.extensions)?.clashes {
-        eprintln!("{clash}");
-    }
+    warn_clashes(&place.extensions)?;
     let toolbox = place.toolbox(&session, workspace, resumed)?;
-    let ui = prompt.is_none() && terminals();
     let cache = cache(&config, ui);
     provider = provider.with_cache(cache);
     // Whether a resumed session has something to go on with. Last of what can fail before the
@@ -655,7 +666,7 @@ async fn ask(target: Target) -> Result<ExitCode, FiError> {
         adoption,
         from,
         effort: prompt.is_some().then_some(kept.effort),
-        ui,
+        asked_next: ui,
     };
     let go_on = resumed && carry_on(&place, &mut session, &toolbox, stored).await?;
     let limits = limits(&config, cache);
@@ -674,11 +685,10 @@ async fn ask(target: Target) -> Result<ExitCode, FiError> {
         // On the heap: with the loop in it, it is large.
         Box::pin(interactive::run(start)).await
     } else {
-        let tools = Extended {
-            tools: &toolbox,
-            extensions: &place.extensions,
-        };
-        run_loop(&provider, &tools, &mut session, prompt, limits, &place.data)
+        if let Some(runner) = runner {
+            subagents::run(runner, &place, provider.clone(), configured, limits)?;
+        }
+        run_loop(&provider, &toolbox, &mut session, prompt, limits, &place)
             .await
             .map(report)
     };
@@ -714,13 +724,37 @@ fn directory(session: &Session) -> Result<PathBuf, FiError> {
     }
 }
 
+/// Whether the extension `name` is on, as its file in `user` says, or else as it is by `default`.
+fn enabled(user: &Path, name: &str, default: bool) -> Result<bool, FiError> {
+    let path = user.join(format!("extensions/{name}.toml"));
+    let read: config::Extension = config::read(&path)?;
+    Ok(read.enabled.unwrap_or(default))
+}
+
+/// Says on stderr which tools of `extensions` replace another one, or are left out.
+fn warn_clashes(extensions: &Extensions) -> Result<(), FiError> {
+    for clash in tools(extensions)?.clashes {
+        eprintln!("{clash}");
+    }
+    Ok(())
+}
+
 /// The extensions of a session that works in `cwd`.
-fn extensions(cwd: &Path, env: &[(String, String)], rtk: bool) -> Arc<Extensions> {
+fn extensions(
+    cwd: &Path,
+    env: &[(String, String)],
+    rtk: bool,
+    subagents: Option<&Subagents>,
+) -> Result<Arc<Extensions>, FiError> {
     let mut extensions = Extensions::default();
     if rtk {
         extensions.0.extend(rtk::extension(cwd, env.to_vec()));
     }
-    Arc::new(extensions)
+    if let Some(subagents) = subagents {
+        let delegate = subagents.extension().map_err(io::Error::from);
+        extensions.0.push(delegate.map_err(FiError::Specs)?);
+    }
+    Ok(Arc::new(extensions))
 }
 
 /// The tools of a session that `extensions` serve.
@@ -793,7 +827,11 @@ struct Kept {
 /// What `session` keeps as far as the entry `to`: the model of its last response of Claude, and its
 /// last effort. `otherwise` is for what it does not have, as a new session and an imported one.
 fn kept(session: &Session, to: Option<i64>, otherwise: Kept) -> Result<Kept, StoreError> {
-    let history = session.history(to)?;
+    Ok(kept_in(&session.history(to)?, otherwise))
+}
+
+/// As [`kept`], of a session with this `history`.
+fn kept_in(history: &[Record], otherwise: Kept) -> Kept {
     let entries = history.iter().map(|record| &record.entry);
     let effort = entries.clone().rev().find_map(|entry| {
         if let Entry::Effort(effort) = *entry {
@@ -802,10 +840,10 @@ fn kept(session: &Session, to: Option<i64>, otherwise: Kept) -> Result<Kept, Sto
             None
         }
     });
-    Ok(Kept {
+    Kept {
         model: fi_anthropic::last_model(entries).map_or(otherwise.model, str::to_owned),
         effort: effort.unwrap_or(otherwise.effort),
-    })
+    }
 }
 
 /// What a stored session is made ready with.
@@ -816,12 +854,12 @@ struct Stored {
     from: Option<i64>,
     /// The effort of the prompt that goes with it.
     effort: Option<Effort>,
-    /// Whether the UI is there to ask for what comes next.
-    ui: bool,
+    /// Whether what comes next is asked later: in the UI, or by the parent of a child.
+    asked_next: bool,
 }
 
 /// Makes a stored session ready to go on, and returns whether it has something to go on with.
-/// Only the UI can do without.
+/// Only one that is asked later can do without.
 async fn carry_on(
     place: &Place,
     session: &mut Session,
@@ -830,8 +868,7 @@ async fn carry_on(
 ) -> Result<bool, FiError> {
     let from = stored.from;
     let go_on = match fi_runtime::resume(session, from, stored.effort) {
-        // The UI waits for what to ask.
-        Err(ResumeError::Nothing) if stored.ui => {
+        Err(ResumeError::Nothing) if stored.asked_next => {
             if from.is_some() {
                 session.branch(from)?;
             }
@@ -903,20 +940,25 @@ fn left_out(left: &LeftOut) -> String {
     }
 }
 
-/// Runs the loop, showing what it does. A signal of [`stops`] cancels it.
+/// Runs the loop, showing what it does. A signal of [`stops`] cancels it. No child works any more
+/// when it returns.
 async fn run_loop(
     provider: &Anthropic,
-    tools: &Extended<'_, Toolbox>,
+    toolbox: &Toolbox,
     session: &mut Session,
     prompt: Option<String>,
     limits: Limits,
-    data: &Path,
+    place: &Place,
 ) -> Result<Outcome, FiError> {
     // A connection that the session does not have, to read what it costs.
-    let costs = Store::open(data)?;
+    let costs = Store::open(&place.data)?;
     let limits = capped(limits, &costs, provider.model())?;
     let id: i64 = session.id();
     let before = costs.cost(id)?;
+    let queue = Arc::new(Queue::default());
+    if let Some(ref subagents) = place.subagents {
+        subagents.root(id, Arc::clone(&queue)).await?;
+    }
     let (cancel, cancelled) = watch::channel(false);
     // `nohup` ignores the end of the terminal and points stderr elsewhere: listening would undo
     // it.
@@ -924,16 +966,24 @@ async fn run_loop(
     tokio::spawn(interrupt(signals, cancel));
     let (events, mut shown) = mpsc::unbounded_channel::<Event>();
     let mut screen = Screen::default();
+    let tools = Extended {
+        tools: toolbox,
+        extensions: &place.extensions,
+    };
     let answer = async {
         let user = User {
             events: &events,
             cancel: &cancelled,
-            queue: &Queue::default(),
+            queue: &queue,
         };
         let message = prompt.map(Into::into);
-        let outcome = fi_runtime::prompt(provider, tools, session, message, limits, user).await;
+        let outcome = fi_runtime::prompt(provider, &tools, session, message, limits, user).await;
         // Ends the display.
         drop(events);
+        // None works after the end of a prompt that is done.
+        if let Some(ref subagents) = place.subagents {
+            subagents.stop(id).await;
+        }
         outcome
     };
     let display = async {

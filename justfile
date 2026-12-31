@@ -34,18 +34,20 @@ fmt:
 fmt-check:
     cargo fmt --all --check
 
-# Lint every target, and the fuzz crate, which is a workspace of its own.
+# Lint every target, `fi` with its feature too, and the fuzz crate, which is a workspace of its own.
 clippy:
     cargo lint
+    cargo clippy -q -p fi --all-targets --features subagents --locked --message-format=short -- -D warnings
     cargo clippy -q --manifest-path fuzz/Cargo.toml --target-dir target --locked --message-format=short -- -D warnings
 
 # Fail on lifetime bounds (`'b: 'a`) and `for<'a>`, which no lint covers.
 lifetimes:
     ! grep -rnE --include='*.rs' "for<'|'[a-z_]+: *'" apps crates
 
-# Run every test.
+# Run every test, and those of `fi` with its feature too.
 test:
     cargo tests
+    cargo tests --features fi/subagents -E 'package(=fi)'
 
 # Run the tests of the crates with uncommitted changes, and of the crates that use them.
 test-changed: (_test-since "HEAD")
@@ -71,6 +73,7 @@ _test-since *rev:
     if [[ -z "$filter" ]]; then echo "No crate changed: nothing to test."; exit 0; fi
     echo "Tests of: $filter"
     cargo tests --no-tests pass -E "$filter"
+    cargo tests --no-tests pass --features fi/subagents -E "($filter) & package(=fi)"
 
 # Check licences, bans and sources. Advisories have their own workflow: a new one must not fail an unrelated change.
 deny *checks="licenses bans sources":

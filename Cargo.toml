@@ -23,6 +23,7 @@ fi-nu = { path = "crates/fi-nu" }
 fi-pi = { path = "crates/fi-pi" }
 fi-runtime = { path = "crates/fi-runtime" }
 fi-store = { path = "crates/fi-store" }
+fi-subagents = { path = "crates/fi-subagents" }
 fi-tools = { path = "crates/fi-tools" }
 fi-tui = { path = "crates/fi-tui" }
 futures-core = { version = "0.3", default-features = false }

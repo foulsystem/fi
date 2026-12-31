@@ -2,16 +2,18 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! The messages of the user: how they wait while the loop runs, and how each is stored.
+//! The messages of the user and the reports of children: how they wait while the loop runs, and how
+//! each is stored.
 
 use std::{
     collections::VecDeque,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
-use fi_core::{Cancel, Content, Entry, Event, Events, Journal as _, Provider};
+use fi_core::{Cancel, Content, Entry, Event, Events, Journal as _, Outcome, Provider, Report};
 use fi_extension::Extensions;
 use fi_store::{Session, StoreError};
+use tokio::sync::Notify;
 
 use crate::{
     Extended,
@@ -77,22 +79,30 @@ pub struct User<'a> {
 /// When a message that waits is sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum When {
-    /// After the results of the calls that run, or else once the model is done.
+    /// After the results of the calls that run, or else once the model is done, as a report is.
     Now,
     /// Once the model is done and no message waits for now.
     End,
 }
 
-/// The messages of the user that wait to be sent. [`prompt`](crate::prompt) sends them, while
-/// another task may add some or take them back.
+/// The messages of the user and the reports of children that wait to be sent.
+/// [`prompt`](crate::prompt) sends them, while another task may add some or take messages back. It
+/// does not return with an answer while a child works.
 #[derive(Debug, Default)]
-pub struct Queue(Mutex<Lists>);
+pub struct Queue {
+    lists: Mutex<Lists>,
+    /// Tells the prompt that waits that there is something new.
+    changed: Notify,
+}
 
 #[derive(Debug, Default)]
 struct Lists {
     // An `Arc` tells one message from another that says the same.
     now: VecDeque<Arc<Message>>,
     end: VecDeque<Arc<Message>>,
+    reports: Vec<Report>,
+    /// How many children work, each of which is to report.
+    working: usize,
 }
 
 impl Lists {
@@ -108,6 +118,28 @@ impl Queue {
     /// Adds a message.
     pub fn push(&self, when: When, message: Message) {
         self.lists().list(when).push_back(Arc::new(message));
+        self.changed.notify_one();
+    }
+
+    /// Says that a child starts to work: [`Self::report`] comes later.
+    pub fn child_works(&self) {
+        let mut lists = self.lists();
+        lists.working = lists.working.saturating_add(1);
+    }
+
+    /// Adds the report of a child that no longer works.
+    pub fn report(&self, report: Report) {
+        let mut lists = self.lists();
+        lists.working = lists.working.saturating_sub(1);
+        lists.reports.push(report);
+        drop(lists);
+        self.changed.notify_one();
+    }
+
+    /// Adds the reports of children that ended before this queue was there.
+    pub fn owe(&self, reports: Vec<Report>) {
+        self.lists().reports.extend(reports);
+        self.changed.notify_one();
     }
 
     /// The texts of the messages that wait, without taking them, each with its [`When`]: those for
@@ -121,9 +153,12 @@ impl Queue {
             .collect()
     }
 
-    /// Takes back every message that is not stored: those for now first, each list in order.
+    /// Takes back every message that is not stored: those for now first, each list in order. The
+    /// reports stay, as the user did not write them.
     pub fn take(&self) -> Vec<Message> {
-        let Lists { now, end } = std::mem::take(&mut *self.lists());
+        let mut lists = self.lists();
+        let now = std::mem::take(&mut lists.now);
+        let end = std::mem::take(&mut lists.end);
         now.into_iter()
             .chain(end)
             .map(Arc::unwrap_or_clone)
@@ -133,6 +168,46 @@ impl Queue {
     /// The message that is sent next among those for `when`.
     pub(crate) fn first(&self, when: When) -> Option<Arc<Message>> {
         self.lists().list(when).front().map(Arc::clone)
+    }
+
+    /// Whether a message or a report is to be sent before the model goes on.
+    pub(crate) fn interrupts(&self) -> bool {
+        let lists = self.lists();
+        !lists.now.is_empty() || !lists.reports.is_empty()
+    }
+
+    /// Takes the reports that are not stored.
+    pub fn take_reports(&self) -> Vec<Report> {
+        std::mem::take(&mut self.lists().reports)
+    }
+
+    /// Once the model is done: waits until there is something to send, while a child works. Else
+    /// says how the prompt ends.
+    pub async fn wait(&self, cancel: &Cancel) -> Option<Outcome> {
+        loop {
+            {
+                let lists = self.lists();
+                let told = lists.working == 0 && lists.reports.is_empty();
+                if *cancel.borrow() {
+                    return Some(if told {
+                        Outcome::Done
+                    } else {
+                        Outcome::Cancelled
+                    });
+                }
+                if !lists.reports.is_empty() || !lists.now.is_empty() || !lists.end.is_empty() {
+                    return None;
+                }
+                if told {
+                    return Some(Outcome::Done);
+                }
+            }
+            tokio::select! {
+                biased;
+                () = toolbox::cancelled(cancel) => return Some(Outcome::Cancelled),
+                () = self.changed.notified() => {}
+            }
+        }
     }
 
     /// Calls `store` if `message` still is the first for `when`, as it may have been taken back.
@@ -163,13 +238,14 @@ impl Queue {
     }
 
     fn lists(&self) -> MutexGuard<'_, Lists> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.lists.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
-/// Stores the messages that are sent together to `provider` for `when`, each as an entry of its own,
-/// after a compaction if the context passed a limit. Says whether one was stored. A cancel stops it, and
-/// the rest waits on.
+/// Stores what is sent together to `provider` for `when`, each as an entry of its own, after a
+/// compaction if the context passed a limit: the messages, and before those for now the reports. Says
+/// whether one was stored. A message starts the `turns` again, a report does not: else a session that
+/// only delegates would never end. A cancel stops it, and the rest waits on.
 pub(crate) async fn send(
     session: &mut Session,
     tools: &Extended<'_, Toolbox>,
@@ -177,12 +253,17 @@ pub(crate) async fn send(
     limits: Limits,
     user: User<'_>,
     when: When,
+    turns: &mut u32,
 ) -> Result<bool, StoreError> {
-    if *user.cancel.borrow() || user.queue.first(when).is_none() {
+    let waits = match when {
+        When::Now => user.queue.interrupts(),
+        When::End => user.queue.first(when).is_some(),
+    };
+    if *user.cancel.borrow() || !waits {
         return Ok(false);
     }
     compact::when_passed(session, tools.tools, provider, limits, user.events)?;
-    let mut sent = false;
+    let mut sent = when == When::Now && tell(session, tools.tools, user)?;
     while !*user.cancel.borrow()
         && let Some(message) = user.queue.first(when)
     {
@@ -196,12 +277,30 @@ pub(crate) async fn send(
         })?;
         if let Some(last) = stored {
             sent = true;
+            *turns = limits.turns;
             if last {
                 break;
             }
         }
     }
     Ok(sent)
+}
+
+/// Stores every report that waits, and says whether there was one. It is not cut in the store of the
+/// child, which still has all of it if this one is not stored.
+pub(crate) fn tell(
+    session: &mut Session,
+    toolbox: &Toolbox,
+    user: User<'_>,
+) -> Result<bool, StoreError> {
+    let reports = user.queue.take_reports();
+    let told = !reports.is_empty();
+    for mut report in reports {
+        report.text = toolbox.cut(report.text);
+        session.append(&Entry::Report(report.clone()))?;
+        drop(user.events.send(Event::Report(report)));
+    }
+    Ok(told)
 }
 
 /// `text` as the extensions change it, or as written if the user cancels meanwhile.

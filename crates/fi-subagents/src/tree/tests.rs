@@ -1,0 +1,326 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! What holds for every agent runs with each. What only the tree does runs with the barest.
+
+use fi_core::Outcome;
+use serde_json::json;
+
+use world::{Kind, Say, World, send, start};
+
+use super::UNFINISHED;
+
+mod world;
+
+#[tokio::test]
+async fn a_message_reaches_a_child_that_works_and_its_report_wakes_the_parent() {
+    for kind in Kind::ALL {
+        let mut world = World::new("message", kind).await;
+        let prompt = world.prompt("go");
+        world.next(1).await.delegate(start("look"));
+        let child = world.next(2).await;
+        assert_eq!(child.lines(), ["user: look"], "{kind:?}");
+        assert_eq!(world.stored(2), ["user: look"], "{kind:?}");
+
+        let root = world.next(1).await;
+        let work = world.work("");
+        let started = format!("result: session 2 started in {}", work.display());
+        assert_eq!(root.last(), started.trim_end_matches('/'), "{kind:?}");
+        root.delegate(send(2, "closer"));
+        let root = world.next(1).await;
+        let sent = "result: sent to session 2, which still works";
+        assert_eq!(root.last(), sent, "{kind:?}");
+        root.say(Say::Done("I wait."));
+
+        child.say(Say::Done("Far."));
+        let child = world.next(2).await;
+        let known = ["user: look", "assistant", "user: closer"];
+        assert_eq!(child.lines(), known, "{kind:?}");
+        child.say(Say::Done("Near."));
+
+        let root = world.next(1).await;
+        assert_eq!(root.last(), "report of 2: Done Near.", "{kind:?}");
+        root.say(Say::Done("Good."));
+        assert_eq!(world.ended(prompt).await, Outcome::Done, "{kind:?}");
+        world.remove();
+    }
+}
+
+#[tokio::test]
+async fn a_child_that_ended_goes_on_with_all_it_knew() {
+    for kind in Kind::ALL {
+        for (said, report) in [
+            (Say::Fails, "report of 2: Failed("),
+            (Say::Done("Which one?"), "report of 2: Done Which one?"),
+        ] {
+            let mut world = World::new("goes-on", kind).await;
+            let prompt = world.prompt("go");
+            world.next(1).await.delegate(start("look"));
+            world.next(1).await.say(Say::Done("I wait."));
+            world.next(2).await.say(said);
+
+            let root = world.next(1).await;
+            assert!(root.last().starts_with(report), "{kind:?}: {}", root.last());
+            root.delegate(send(2, "the first"));
+            let root = world.next(1).await;
+            assert_eq!(root.last(), "result: session 2 goes on", "{kind:?}");
+            root.say(Say::Done("I wait."));
+
+            let child = world.next(2).await;
+            let lines = child.lines();
+            assert_eq!(lines.first().unwrap(), "user: look", "{kind:?}");
+            assert_eq!(lines.last().unwrap(), "user: the first", "{kind:?}");
+            child.say(Say::Done("Found."));
+            let root = world.next(1).await;
+            assert_eq!(root.last(), "report of 2: Done Found.", "{kind:?}");
+            root.say(Say::Done("Good."));
+            assert_eq!(world.ended(prompt).await, Outcome::Done, "{kind:?}");
+            world.remove();
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_stop_ends_a_child_and_those_below_it_and_no_other() {
+    for kind in Kind::ALL {
+        let mut world = World::new("stop", kind).await;
+        let prompt = world.prompt("go");
+        world.next(1).await.delegate(start("a"));
+        world.next(2).await.delegate(start("below a"));
+        let below = world.next(3).await;
+        world.next(1).await.delegate(start("b"));
+        let other = world.next(4).await;
+        world.next(2).await.say(Say::Done("I wait."));
+        world.stores(2, 4).await;
+
+        world.stop(2).await;
+        drop(below);
+        assert!(world.is_free(2) && world.is_free(3), "{kind:?}");
+        assert!(!world.is_free(4), "{kind:?}");
+        let root = world.next(1).await;
+        root.say(Say::Done("I wait."));
+        let root = world.next(1).await;
+        assert_eq!(root.last(), "report of 2: Stopped I wait.", "{kind:?}");
+        root.say(Say::Done("I wait."));
+        other.say(Say::Done("Done."));
+        world.next(1).await.say(Say::Done("Good."));
+        assert_eq!(world.ended(prompt).await, Outcome::Done, "{kind:?}");
+        world.remove();
+    }
+}
+
+#[tokio::test]
+async fn a_child_that_waits_for_its_own_ends_after_their_reports() {
+    for kind in Kind::ALL {
+        let mut world = World::new("waits", kind).await;
+        let prompt = world.prompt("go");
+        world.next(1).await.delegate(start("a"));
+        world.next(1).await.say(Say::Done("I wait."));
+        world.next(2).await.delegate(start("below a"));
+        world.next(2).await.say(Say::Done("I wait too."));
+        world.next(3).await.say(Say::Done("Lowest."));
+
+        let child = world.next(2).await;
+        assert_eq!(child.last(), "report of 3: Done Lowest.", "{kind:?}");
+        world.owed(0).await;
+        child.say(Say::Done("Middle."));
+        let root = world.next(1).await;
+        assert_eq!(root.last(), "report of 2: Done Middle.", "{kind:?}");
+        root.say(Say::Done("Good."));
+        assert_eq!(world.ended(prompt).await, Outcome::Done, "{kind:?}");
+        world.remove();
+    }
+}
+
+#[tokio::test]
+async fn one_more_child_than_the_cap_is_refused_at_any_level() {
+    for chain in [false, true] {
+        let name = if chain { "cap-chain" } else { "cap-flat" };
+        let mut world = World::with_turns(name, Kind::Bare, 99).await;
+        let prompt = world.prompt("go");
+        let mut parent = 1;
+        for count in 0..UNFINISHED {
+            world.next(parent).await.delegate(start("work"));
+            let child = i64::try_from(count).unwrap() + 2;
+            if chain {
+                world.next(parent).await.say(Say::Done("I wait."));
+                parent = child;
+            }
+        }
+        world.next(parent).await.delegate(start("one more"));
+        let refused = world.next(parent).await.last();
+        assert!(
+            refused.starts_with("result: 16 sessions already work"),
+            "{refused}"
+        );
+        world.cancel();
+        assert_eq!(world.ended(prompt).await, Outcome::Cancelled);
+        world.stop(1).await;
+        let last = i64::try_from(UNFINISHED).unwrap() + 1;
+        assert!((2..=last).all(|child| world.is_free(child)));
+    }
+}
+
+#[tokio::test]
+async fn reports_that_wait_together_take_one_request() {
+    let mut world = World::new("together", Kind::Bare).await;
+    let prompt = world.prompt("go");
+    world.next(1).await.delegate(start("a"));
+    world.next(1).await.delegate(start("b"));
+    let root = world.next(1).await;
+    world.next(2).await.say(Say::Done("A."));
+    world.next(3).await.say(Say::Done("B."));
+    world.owed(2).await;
+    root.say(Say::Done("I wait."));
+
+    let root = world.next(1).await;
+    let mut lines = root.lines().split_off(6);
+    lines.sort();
+    assert_eq!(lines, ["report of 2: Done A.", "report of 3: Done B."]);
+    root.say(Say::Done("Good."));
+    assert_eq!(world.ended(prompt).await, Outcome::Done);
+    world.remove();
+}
+
+#[tokio::test]
+async fn after_a_cancel_a_report_waits_for_the_next_message() {
+    let mut world = World::new("cancel", Kind::Bare).await;
+    let prompt = world.prompt("go");
+    world.next(1).await.delegate(start("a"));
+    world.next(1).await.say(Say::Done("I wait."));
+    let child = world.next(2).await;
+    world.stores(1, 4).await;
+    world.cancel();
+    assert_eq!(world.ended(prompt).await, Outcome::Cancelled);
+    child.say(Say::Done("A."));
+    world.owed(1).await;
+
+    let prompt = world.prompt("more");
+    let root = world.next(1).await;
+    let lines = root.lines().split_off(4);
+    assert_eq!(lines, ["report of 2: Done A.", "user: more"]);
+    root.say(Say::Done("Good."));
+    assert_eq!(world.ended(prompt).await, Outcome::Done);
+    world.remove();
+}
+
+#[tokio::test]
+async fn reports_do_not_give_a_session_more_turns() {
+    let mut world = World::with_turns("turns", Kind::Bare, 3).await;
+    let prompt = world.prompt("go");
+    world.next(1).await.delegate(start("a"));
+    world.next(1).await.say(Say::Done("I wait."));
+    world.next(2).await.say(Say::Done("A."));
+    world.next(1).await.delegate(send(2, "again"));
+    assert_eq!(world.ended(prompt).await, Outcome::MaxTurns);
+    world.next(2).await.say(Say::Done("A."));
+    world.stop(1).await;
+    world.remove();
+}
+
+#[tokio::test]
+async fn a_child_that_crashes_is_reported_and_so_is_the_end_of_those_below() {
+    let mut world = World::new("crash", Kind::Bare).await;
+    let prompt = world.prompt("go");
+    world.next(1).await.delegate(start("a"));
+    world.next(1).await.say(Say::Done("I wait."));
+    world.next(2).await.delegate(start("below a"));
+    let below = world.next(3).await;
+    world.next(2).await.say(Say::Panics);
+
+    let root = world.next(1).await;
+    assert_eq!(root.last(), r#"report of 2: Failed("it crashed") "#);
+    assert!(world.is_free(3), "nobody would read what it finds");
+    drop(below);
+    root.say(Say::Done("Too bad."));
+    assert_eq!(world.ended(prompt).await, Outcome::Done);
+    world.remove();
+}
+
+#[tokio::test]
+async fn a_message_that_came_too_late_starts_the_child_again() {
+    let mut world = World::new("late", Kind::Bare).await;
+    let prompt = world.prompt("go");
+    world.next(1).await.delegate(start("a"));
+    let child = world.next(2).await;
+    world.next(1).await.delegate(send(2, "more"));
+    world.next(1).await.say(Say::Done("I wait."));
+    child.say(Say::Fails);
+
+    let child = world.next(2).await;
+    assert_eq!(child.lines(), ["user: a", "user: more"]);
+    child.say(Say::Done("Done."));
+    let root = world.next(1).await;
+    assert_eq!(root.last(), "report of 2: Done Done.");
+    root.say(Say::Done("Good."));
+    assert_eq!(world.ended(prompt).await, Outcome::Done);
+    world.remove();
+}
+
+#[tokio::test]
+async fn a_call_that_cannot_be_followed_leaves_no_session() {
+    let mut world = World::new("refused", Kind::Bare).await;
+    let prompt = world.prompt("go");
+    world.next(1).await.delegate(start("a"));
+    world.next(2).await.delegate(start("below a"));
+    let below = world.next(3).await;
+    let mut root = world.next(1).await;
+    for (input, why) in [
+        (send(3, "more"), "session 3 is none that this one started"),
+        (send(9, "more"), "session 9 is none that this one started"),
+        (send(1, "more"), "session 1 is none that this one started"),
+        (json!({ "task": "a", "cwd": "none" }), "/work/none: "),
+    ] {
+        root.delegate(input);
+        root = world.next(1).await;
+        assert!(root.last().contains(why), "{}", root.last());
+    }
+    world.cancel();
+    assert_eq!(world.ended(prompt).await, Outcome::Cancelled);
+    world.stop(1).await;
+    drop((root, below));
+    assert!(world.is_free(3));
+    assert!(!world.is_free(4), "there is none");
+}
+
+#[tokio::test]
+async fn children_work_at_the_same_time_each_in_its_directory() {
+    let mut world = World::new("directories", Kind::Local).await;
+    let prompt = world.prompt("go");
+    for name in ["one", "two"] {
+        let input = json!({ "task": "look", "cwd": name });
+        world.next(1).await.delegate(input);
+    }
+    world.next(1).await.say(Say::Done("I wait."));
+    // Both have asked before one is answered.
+    let (one, two) = (world.next(2).await, world.next(3).await);
+    for (child, id, name) in [(two, 3, "two"), (one, 2, "one")] {
+        child.say(Say::Call("nu", json!({ "command": "$env.PWD" })));
+        let child = world.next(id).await;
+        let there = format!("result: {}", world.work(name).display());
+        assert_eq!(child.last(), there);
+        child.say(Say::Done("Seen."));
+        world.next(1).await.say(Say::Done("I wait."));
+    }
+    assert_eq!(world.ended(prompt).await, Outcome::Done);
+    world.remove();
+}
+
+#[tokio::test]
+async fn a_message_reaches_a_local_child_between_two_calls() {
+    let mut world = World::new("between", Kind::Local).await;
+    let prompt = world.prompt("go");
+    world.next(1).await.delegate(start("look"));
+    let child = world.next(2).await;
+    world.next(1).await.delegate(send(2, "closer"));
+    world.next(1).await.say(Say::Done("I wait."));
+    child.say(Say::Call("nu", json!({ "command": "'far'" })));
+    let child = world.next(2).await;
+    let known = ["user: look", "assistant", "result: far", "user: closer"];
+    assert_eq!(child.lines(), known);
+    child.say(Say::Done("Near."));
+    world.next(1).await.say(Say::Done("Good."));
+    assert_eq!(world.ended(prompt).await, Outcome::Done);
+    world.remove();
+}

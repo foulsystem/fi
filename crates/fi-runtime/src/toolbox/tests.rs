@@ -150,15 +150,15 @@ async fn a_prompt_runs_nu_and_keeps_its_variables() {
     let cwd = scratch.0.join("cwd");
     let specs = crate::tools(&Extensions::default()).unwrap().specs;
     let store = Store::open(&scratch.0.join("data")).unwrap();
-    let user = scratch.0.join("user");
     let workspace = Workspace::new(&cwd, [("PATH".to_owned(), PATH.to_owned())]);
     let new = NewSession {
         workspace: &workspace,
-        user: &user,
+        user: &scratch.0.join("user"),
         skills: &[],
         trust: &crate::Trust::default(),
         specs: &specs,
         effort: Effort::High,
+        call: None,
     };
     let extensions = Arc::new(Extensions::default());
     let (mut session, _) = crate::start(store, new, &extensions).await.unwrap();

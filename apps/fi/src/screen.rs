@@ -31,6 +31,10 @@ impl Screen {
                 self.end_line()?;
                 eprintln!("{} {}", call.name, call.input.get());
             }
+            Event::Report(report) => {
+                self.end_line()?;
+                eprintln!("{}", report.heading());
+            }
             Event::Sent(_) | Event::Thinking(_) | Event::Ran(_) => {}
             Event::Retry { reason, wait } => {
                 self.end_line()?;

@@ -108,6 +108,7 @@ fn news(event: Event) -> Option<SideNews> {
         Event::Call(_)
         | Event::Thinking(_)
         | Event::Sent(_)
+        | Event::Report(_)
         | Event::Ran(_)
         | Event::Usage(_)
         | Event::Compacted { .. }

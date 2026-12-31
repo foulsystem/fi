@@ -4,6 +4,8 @@
 
 //! The children of a session: those that its calls started.
 
+use std::path::PathBuf;
+
 use diesel::sql_types::{BigInt, Bool, Nullable, Text};
 use fi_core::{Ended, Entry, Report};
 
@@ -26,6 +28,15 @@ pub struct Child {
     moved: bool,
 }
 
+/// A session whose model waits for the result of a call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Caller {
+    /// Its last entry, which has the call.
+    pub entry: i64,
+    /// Its directory.
+    pub cwd: PathBuf,
+}
+
 /// What a parent was not told yet of a child.
 enum News {
     /// It is still in use.
@@ -46,6 +57,28 @@ impl Session {
 }
 
 impl Store {
+    /// As [`Session::children`], of session `id`, also while it is in use.
+    ///
+    /// # Errors
+    ///
+    /// When they cannot be read.
+    pub fn children(&self, id: i64) -> Result<Vec<Child>, StoreError> {
+        self.database.children(id)
+    }
+
+    /// Session `id` as its own call sees it, while it is in use.
+    ///
+    /// # Errors
+    ///
+    /// When there is no such session, it has no entry, or it cannot be read.
+    pub fn caller(&self, id: i64) -> Result<Caller, StoreError> {
+        let (head, cwd) = self.database.caller(id)?;
+        Ok(Caller {
+            entry: head.ok_or(StoreError::NoSession(id))?,
+            cwd: PathBuf::from(cwd),
+        })
+    }
+
     /// The reports to add to session `id`: one for each of its children that ended and did
     /// something since its last report, oldest child first. Both the call and that last report are
     /// looked for between the first entry of the session and its head, so each branch gets its own.

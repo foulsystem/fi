@@ -97,6 +97,7 @@ async fn the_log_holds_no_thinking_and_no_message_that_waited() {
         trust: &Trust::default(),
         specs: &specs,
         effort: Effort::High,
+        call: None,
     };
     let extensions = Arc::new(Extensions::default());
     let (mut session, _) = fi_runtime::start(store, new, &extensions).await.unwrap();
@@ -134,6 +135,7 @@ async fn the_log_holds_no_thinking_and_no_message_that_waited() {
         .filter(|event| match *event {
             Event::Thinking(ref text) | Event::Sent(ref text) => text == MARKER,
             Event::Text(_)
+            | Event::Report(_)
             | Event::Call(_)
             | Event::Ran(_)
             | Event::Retry { .. }

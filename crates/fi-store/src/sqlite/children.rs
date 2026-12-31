@@ -5,13 +5,18 @@
 //! The sessions that calls of other sessions started.
 
 use diesel::{
-    ExpressionMethods as _, QueryDsl as _, QueryableByName, RunQueryDsl as _,
+    ExpressionMethods as _, OptionalExtension as _, QueryDsl as _, QueryableByName,
+    RunQueryDsl as _,
     dsl::{exists, select},
     sql_query,
     sql_types::BigInt,
 };
 
-use super::{Connection, Database, Journal, records::TURN, schema::request};
+use super::{
+    Connection, Database, Journal,
+    records::TURN,
+    schema::{request, session},
+};
 use crate::{Child, StoreError};
 
 /// The children whose call is on the path from the first entry of the session `?1` to its head. One
@@ -62,6 +67,17 @@ impl Database {
             .load(&mut *self.0.get())
             .map_err(|source| StoreError::List(source.into()))?;
         Ok(rows.into_iter().map(|row| row.id).collect())
+    }
+
+    /// The last entry of session `id`, and its directory.
+    pub(crate) fn caller(&self, id: i64) -> Result<(Option<i64>, String), StoreError> {
+        session::table
+            .find(id)
+            .select((session::head, session::cwd))
+            .first(&mut *self.0.get())
+            .optional()
+            .map_err(|source| StoreError::Context(source.into()))?
+            .ok_or(StoreError::NoSession(id))
     }
 
     /// Whether `entry` is a response after which its model had nothing left to do.
