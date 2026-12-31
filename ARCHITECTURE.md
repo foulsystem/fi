@@ -748,13 +748,13 @@ A search gives every match, and the [output limit](#tools) of the tools applies 
 
 A relative path starts at the session's directory, whatever `cd` did in `nu`. A failed `edit` returns the lines closest to `old`.
 
-The web tools need an Anthropic credential, whichever provider runs the session. The side model is asked to call the web tool, not forced to, because the newest models may not accept a forced choice; a reply without a web result is an error. The output limit below applies to pages too, so a long page costs the main model at most 16 KiB until it reads more from the saved file.
+The web tools need an Anthropic credential, whichever provider runs the session. The side model is asked to call the web tool, not forced to, because the newest models may not accept a forced choice; a reply without a web result is an error. The output limit below applies to pages too, so a long page costs the main model at most 8 KiB until it reads more from the saved file.
 
 PDFs need no `read_pdf` tool: Claude reads them directly. `read` refuses a file over the API's size limit. If the API still rejects one, every later request would fail too, so the way out is to branch from the entry before it.
 
 **`read`** returns two texts: a line such as `lines 1-310 of 900, continue at offset 311`, then whole lines, up to 16 KiB. The file itself is the full copy.
 
-**Output limit, the other tools:** up to 16 KiB is sent whole. Beyond that, send the first 4 KiB, a line naming the file that holds the full output, and the last 12 KiB. Tables keep their column names, and test runs keep their summary.
+**Output limit, the other tools:** up to 8 KiB is sent whole. Beyond that, send the first 2 KiB, a line naming the file that holds the full output, and the last 6 KiB. Tables keep their column names, and test runs keep their summary.
 
 ### Files the model has seen
 
@@ -831,6 +831,8 @@ Search
 - `^rg 'a|b'` searches the contents of files, and leaves out those git ignores. Without rg:
   `idx init . --wait --no-watch | ignore; idx search --regex 'a|b' --limit 1000`. Run both
   each time: the index does not follow changes.
+- For a part of a file, find its lines with `^rg -n`, then `read` that range, instead of
+  `open --raw` on all of it.
 
 From bash
 - `a && b`         a; b
