@@ -39,8 +39,8 @@ const MOST_OUTPUT: u64 = 1024 * 1024 * 1024;
 const LOOK: Duration = Duration::from_millis(250);
 /// What the description of `nu` adds to the guide of Nushell: `recall` is a command of fi.
 const RECALL: &str = "`recall 'regex'` searches earlier entries of this session, ignoring \
-                      case. `recall 1253` shows one in full. `recall --all 'words'` searches all \
-                      sessions, and `recall --all 1253` shows an entry of any of them.";
+                      case, and returns a table. `recall 1253` shows one in full. \
+                      `recall --all 'words'` searches all sessions, and `recall --all 1253` shows an entry of any of them.";
 /// The line that ends the output of a cancelled command.
 pub(crate) const CANCELLED: &str = "cancelled by user";
 /// How the line that says the shell is new starts.
