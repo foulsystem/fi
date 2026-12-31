@@ -661,7 +661,9 @@ async fn ask(target: Target) -> Result<ExitCode, FiError> {
     provider.set_model(kept.model);
     eprintln!("session {}, {credential}{apart}", session.id());
     loaded.iter().for_each(warn_left_out);
-    warn_clashes(&place.extensions)?;
+    for clash in tools(&place.extensions)?.clashes {
+        eprintln!("{clash}");
+    }
     let toolbox = place.toolbox(&session, workspace, resumed)?;
     let cache = cache(&config, ui);
     provider = provider.with_cache(cache);
@@ -697,9 +699,7 @@ async fn ask(target: Target) -> Result<ExitCode, FiError> {
             .await
             .map(report)
     };
-    if let Some(log) = log {
-        log.write_metrics();
-    }
+    log.iter().for_each(Log::write_metrics);
     ended
 }
 
@@ -734,14 +734,6 @@ fn enabled(user: &Path, name: &str, default: bool) -> Result<bool, FiError> {
     let path = user.join(format!("extensions/{name}.toml"));
     let read: config::Extension = config::read(&path)?;
     Ok(read.enabled.unwrap_or(default))
-}
-
-/// Says on stderr which tools of `extensions` replace another one, or are left out.
-fn warn_clashes(extensions: &Extensions) -> Result<(), FiError> {
-    for clash in tools(extensions)?.clashes {
-        eprintln!("{clash}");
-    }
-    Ok(())
 }
 
 /// The extensions of a session that works in `cwd`.

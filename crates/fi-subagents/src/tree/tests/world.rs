@@ -450,6 +450,26 @@ impl World {
         time::timeout(PATIENCE, stopped).await.unwrap();
     }
 
+    /// The answer to a call of `delegate` by `session` that comes right after the order to stop it.
+    pub(super) async fn delegates_as_it_stops(
+        &self,
+        session: i64,
+        input: Value,
+    ) -> Result<String, String> {
+        let call = ToolCall {
+            call: Call {
+                id: CallId::new("c"),
+                name: "delegate".to_owned(),
+                input: RawValue::from_string(input.to_string()).unwrap(),
+            },
+            cancel: self.cancel.subscribe(),
+            session,
+        };
+        let asked = self.seed.subagents.delegate(call);
+        let ((), answer) = tokio::join!(biased; self.stop(session), asked);
+        answer.map_err(|Refused(why)| why)
+    }
+
     /// The next request of `session`.
     pub(super) async fn next(&mut self, session: i64) -> Asked {
         if let Some(at) = self.early.iter().position(|one| one.session == session) {

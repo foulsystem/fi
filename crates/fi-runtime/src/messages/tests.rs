@@ -477,15 +477,19 @@ fn waiting_messages_are_listed_and_not_taken() {
     assert_eq!(queue.waiting(), []);
 }
 
-#[tokio::test]
-async fn a_queue_waits_for_each_child_and_the_user_does_not_take_its_report() {
-    let report = |session| Report {
+/// That of a child that is done.
+fn report(session: i64) -> Report {
+    Report {
         session,
         entry: 1,
         task: "look".to_owned(),
         ended: Ended::Done,
         text: "Found.".to_owned(),
-    };
+    }
+}
+
+#[tokio::test]
+async fn a_queue_waits_for_each_child_and_the_user_does_not_take_its_report() {
     let queue = Queue::default();
     let (cancel, cancelled) = watch::channel(false);
     assert_eq!(queue.wait(&cancelled).await, Some(Outcome::Done));
@@ -499,6 +503,15 @@ async fn a_queue_waits_for_each_child_and_the_user_does_not_take_its_report() {
     assert_eq!(waited, None);
     assert!(queue.interrupts());
     assert_eq!(texts(queue.take()), [""; 0]);
+    assert_eq!(queue.take_reports(), [report(2)]);
+
+    queue.child_works();
+    for when in [When::Now, When::End] {
+        queue.push(when, "more".to_owned().into());
+        assert_eq!(queue.wait(&cancelled).await, None);
+        assert_eq!(texts(queue.take()), ["more"]);
+    }
+    queue.report(report(2));
     assert_eq!(queue.take_reports(), [report(2)]);
     assert_eq!(queue.wait(&cancelled).await, Some(Outcome::Done));
 
@@ -571,4 +584,32 @@ async fn the_notes_of_changed_files_go_with_the_last_message_of_a_group_once() {
 
     // The note of one file: what says so, and its new text.
     assert_eq!(sizes(&ran.entries), [1, 1, 3, 1]);
+}
+
+#[tokio::test]
+async fn a_report_goes_before_the_message_or_after_the_results_of_the_call_that_ran() {
+    let queue = Arc::new(Queue::default());
+    queue.owe(vec![report(2)]);
+    queue.child_works();
+    let child = Arc::clone(&queue);
+    let extensions = Extensions(vec![Extension {
+        tool_call: hook(move |call| {
+            child.report(report(3));
+            future::ready(Ok(call))
+        }),
+        ..Extension::default()
+    }]);
+    let cancel = watch::Sender::new(false);
+    let steps = vec![calls(), answers()];
+    let ran = run("reports", steps, extensions, &queue, cancel, LIMITS).await;
+    assert_eq!(ran.outcome, Some(Outcome::Done));
+    let entries = [
+        "report",
+        "go",
+        "assistant",
+        "results",
+        "report",
+        "assistant",
+    ];
+    assert_eq!(shape(&ran.entries), entries);
 }

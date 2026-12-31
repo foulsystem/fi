@@ -141,17 +141,29 @@ fn a_child_is_done_once_it_answered_the_reports_of_its_own() {
 }
 
 #[test]
+fn a_caller_is_known_by_its_last_entry_and_its_directory() {
+    let scratch = Scratch::new("child-caller");
+    let parent = parent(&scratch);
+    let caller = scratch.store().caller(parent.id()).unwrap();
+    assert_eq!(Some(caller.entry), parent.head().unwrap());
+    assert_eq!(caller.cwd, parent.cwd());
+    let none = scratch.store().caller(99);
+    assert!(matches!(none, Err(StoreError::NoSession(99))), "{none:?}");
+}
+
+#[test]
 fn a_child_is_listed_by_its_parent_only() {
     let scratch = Scratch::new("child-listed");
     let parent = parent(&scratch);
     let asked = child(&scratch, &parent, "Look\nclosely");
-    let children: Vec<(i64, String)> = parent
-        .children()
-        .unwrap()
-        .into_iter()
-        .map(|child| (child.id, child.task))
+    let children = parent.children().unwrap();
+    let listed: Vec<(i64, &str)> = children
+        .iter()
+        .map(|child| (child.id, child.task.as_str()))
         .collect();
-    assert_eq!(children, [(asked.id(), "Look".to_owned())]);
+    assert_eq!(listed, [(asked.id(), "Look")]);
+    let stored = scratch.store().children(parent.id()).unwrap();
+    assert_eq!(stored[0].id, asked.id());
     assert_eq!(scratch.latest("/tmp"), Some(parent.id()));
     let listed = scratch.store().sessions().unwrap();
     assert_eq!(listed.len(), 1);
