@@ -4,6 +4,8 @@
 
 //! What holds for every agent runs with each. What only the tree does runs with the barest.
 
+use std::fs;
+
 use fi_core::Outcome;
 use serde_json::json;
 
@@ -299,11 +301,16 @@ async fn a_call_that_cannot_be_followed_leaves_no_session() {
     world.next(2).await.delegate(start("below a"));
     let below = world.next(3).await;
     let mut root = world.next(1).await;
+    fs::write(world.work("file"), "").unwrap();
     for (input, why) in [
         (send(3, "more"), "session 3 is none that this one started"),
         (send(9, "more"), "session 9 is none that this one started"),
         (send(1, "more"), "session 1 is none that this one started"),
         (json!({ "task": "a", "cwd": "none" }), "/work/none: "),
+        (
+            json!({ "task": "a", "cwd": "file" }),
+            "/work/file is not a directory",
+        ),
         (
             json!({ "task": "a", "model": "none" }),
             "it crashed as it was opened",
@@ -320,6 +327,20 @@ async fn a_call_that_cannot_be_followed_leaves_no_session() {
     drop((root, below));
     assert!(world.is_free(3));
     assert!(!world.is_free(4), "there is none");
+}
+
+#[tokio::test]
+async fn a_child_that_is_being_stopped_starts_no_other() {
+    let mut world = World::new("stopping", Kind::Bare).await;
+    let prompt = world.prompt("go");
+    world.next(1).await.delegate(start("a"));
+    let child = world.next(2).await;
+    let refused = world.delegates_as_it_stops(2, start("below a")).await;
+    assert_eq!(refused, Err("this session is being stopped".to_owned()));
+    drop(child);
+    assert!(!world.is_free(3), "there is none");
+    world.cancel();
+    assert_eq!(world.ended(prompt).await, Outcome::Cancelled);
 }
 
 #[tokio::test]
