@@ -26,6 +26,7 @@ Sequence and variables
   `with-env {A: b} { cmd }` for one block.
 - `$env.VAR`, or `$env.VAR?` if it may be missing, replaces `$VAR`. A command's value is
   `(cmd)`, not `$(cmd)`.
+- A path from a variable is `$"($dir)/src"`: `$dir/src` is an error.
 - Blocks, with no `then` or `done`: `if $x > 1 { a } else { b }`, `for f in [a b] { print $f }`.
   `let`, `mut` and `for` are statements: `let x = (a | b)`, or `each` for a pipeline.
 - A list is `[a b c]`, a range `1..3`, a heredoc `r#'text'# | save -f file`.

@@ -817,53 +817,7 @@ File sizes stay in exact bytes.
 
 #### Guide for the model
 
-The description of the `nu` tool. Each line answers a frequent error in real sessions or a silent trap, see [the measurements](docs/THINKING.md#does-claude-write-nushell-well). It moves to `crates/fi-nu/src/guide.md` in step 4; `fi-runtime` adds the `recall` line, since the command is its own.
-
-```text
-Runs a Nushell command. This is not bash. Variables, `def`, `$env` and `cd` persist
-between calls, but may be reset when the user sends a new message.
-
-Output
-- Only the last pipeline's value is shown. `print` the earlier ones.
-- A failing external command stops the rest. To go on, use `try { ^cmd }`, or
-  `^cmd | complete`, which returns stdout, stderr and exit_code. `rg` without a match does not fail.
-- Commands have no terminal and no stdin.
-
-Search
-- `^rg 'a|b'` searches the contents of files, and leaves out those git ignores. Without rg:
-  `idx init . --wait --no-watch | ignore; idx search --regex 'a|b' --limit 1000`. Run both
-  each time: the index does not follow changes.
-- For a part of a file, find its lines with `^rg -n`, then `read` that range, instead of
-  `open --raw` on all of it.
-
-From bash
-- `a && b`         a; b
-- `a || b`         try { a } catch { b }
-- `cmd 2>&1 | x`   ^cmd o+e>| x       (external commands only)
-- `cmd > f`        cmd o> f           (a bare `>` compares and writes nothing)
-- `$(cmd)`         (cmd)
-- `$VAR`           $env.VAR, or $env.VAR? if it may be missing
-- `export A=b`     $env.A = "b"
-- `mkdir -p d`     mkdir d
-- heredoc          r#'text'# | save -f file
-- `^name` runs the external command when Nushell has its own: ls, find, sort, ps, du,
-  date, which, open.
-
-Strings
-- '...' is literal. Use it for regexes, paths and anything with a backslash: "\." is an error.
-- $"n = ($n)" interpolates. A literal parenthesis is \(.
-- r#'...'# can hold any quote.
-
-Data
-- `open f.json` returns data, `open --raw f` returns text.
-- The output of an external command is text: add `| lines` or `| from json`.
-- A missing column is an error. Use `get name?`.
-- `ls x*` fails when nothing matches. `glob x*` returns an empty list.
-- Closures name their parameter: {|f| $f.name }
-- Case-insensitive match: =~ '(?i)text'
-
-recall 'regex' searches earlier entries of this session, ignoring case. recall 1253 shows one in full. recall --all 'words' searches all sessions, and recall --all 1253 shows an entry of any of them.
-```
+The description of the `nu` tool: [guide.md](crates/fi-nu/src/guide.md), to which `fi-runtime` adds a line about `recall`, since the command is its own. Each line answers a frequent error in real sessions or a silent trap, see [the measurements](docs/THINKING.md#does-claude-write-nushell-well).
 
 A guide for writing `.nu` scripts is a skill, not part of this text: it is needed rarely, and this text is in every request.
 
