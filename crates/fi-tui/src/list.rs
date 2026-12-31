@@ -325,8 +325,10 @@ pub(crate) trait Item {
     /// The title of the list, which shows `all` of them or not.
     fn title(all: bool) -> &'static str;
 
-    /// Whether `self` and `other` are the same one.
-    fn same(&self, other: &Self) -> bool;
+    /// Whether `self` and `other` are the same one: by default, when the filter sees no difference.
+    fn same(&self, other: &Self) -> bool {
+        self.words() == other.words()
+    }
 
     fn current(&self) -> bool;
 
@@ -391,10 +393,6 @@ impl Item for ModelRow {
         "Select a model"
     }
 
-    fn same(&self, other: &Self) -> bool {
-        self.id == other.id
-    }
-
     fn current(&self) -> bool {
         self.current
     }
@@ -429,10 +427,6 @@ impl Item for EffortRow {
         "Select the effort"
     }
 
-    fn same(&self, other: &Self) -> bool {
-        self.effort == other.effort
-    }
-
     fn current(&self) -> bool {
         self.current
     }
@@ -459,10 +453,6 @@ impl Item for Held {
 
     fn title(_: bool) -> &'static str {
         "Context"
-    }
-
-    fn same(&self, other: &Self) -> bool {
-        self.row.name == other.row.name
     }
 
     fn current(&self) -> bool {
