@@ -177,29 +177,30 @@ impl Link {
         }
     }
 
-    /// Stores what a refresh cost. After one that failed, the cache is left to expire.
+    /// Stores what a refresh cost. After one that did not keep the cache, it is left to expire.
     fn refreshed(&mut self, refreshed: Result<Refreshed, JoinError>) {
-        let Refreshed { by, before, tries } = match refreshed {
+        let refreshed = match refreshed {
             Ok(refreshed) => refreshed,
             Err(error) => {
                 self.refreshes.end();
                 return self.say(Update::Error(described(&error)));
             }
         };
-        let stored = self
-            .store
-            .side_tries(self.session, Aside::Refresh(by), &tries);
+        let stored =
+            self.store
+                .side_tries(self.session, Aside::Refresh(refreshed.by), &refreshed.tries);
         if let Err(error) = stored {
             self.say(Update::Error(described(&error)));
         }
-        match tries.last() {
-            Some(made) if made.ended.is_ok() => {
+        match refreshed.at() {
+            Some(at) => {
+                let before = refreshed.before;
                 // A compaction may have come meanwhile, or another response.
                 if let Some(sent) = self.sent.iter_mut().rfind(|sent| sent.at == before) {
-                    sent.at = made.started_at;
+                    sent.at = at;
                 }
             }
-            _ => self.refreshes.end(),
+            None => self.refreshes.end(),
         }
         self.footer();
     }
@@ -529,6 +530,17 @@ impl Link {
         self.waiting(queue, shell);
     }
 
+    /// Says why a prompt stopped, when the model was not done.
+    fn stopped(&mut self, outcome: Outcome) {
+        if outcome == Outcome::Refusal {
+            // The same request would only be declined again.
+            self.refreshes.end();
+        }
+        if let Some((_, why)) = crate::why(outcome) {
+            self.say(Update::Notice(why.to_owned()));
+        }
+    }
+
     fn event(&mut self, event: Event, queue: &Queue, shell: &Shell) {
         match event {
             // What a request is sent after.
@@ -855,11 +867,7 @@ impl App {
         }
         link.say(Update::Working(false));
         match ended {
-            Ok(outcome) => {
-                if let Some((_, why)) = crate::why(outcome) {
-                    link.say(Update::Notice(why.to_owned()));
-                }
-            }
+            Ok(outcome) => link.stopped(outcome),
             Err(error) => link.say(Update::Error(described(&error))),
         }
         // Once answered, what waits for a command is still sent after it.

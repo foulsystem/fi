@@ -11,7 +11,7 @@ use std::{
 };
 
 use fi_anthropic::{Anthropic, CacheLifetime};
-use fi_core::{Request, Tries, Try};
+use fi_core::{Request, Stop, Tries, Try};
 use fi_runtime::Answered;
 use fi_store::Snapshot;
 use tokio::{
@@ -43,6 +43,14 @@ pub(super) struct Refreshed {
     pub(super) before: SystemTime,
     /// The request, unless it could not be made.
     pub(super) tries: Vec<Try>,
+}
+
+impl Refreshed {
+    /// When it kept the cache for another lifetime. None when it failed or the model declined.
+    pub(super) fn at(&self) -> Option<SystemTime> {
+        let last = self.tries.last()?;
+        matches!(last.ended, Ok(stop) if stop != Stop::Refusal).then_some(last.started_at)
+    }
 }
 
 impl Refreshes {
@@ -132,8 +140,32 @@ mod tests {
     use std::time::{Duration, SystemTime};
 
     use fi_anthropic::CacheLifetime;
+    use fi_core::{Failure, ProviderId, Stop, Tries};
 
-    use super::{MOST, Refreshes};
+    use super::{MOST, Refreshed, Refreshes};
+
+    #[test]
+    fn a_refresh_that_failed_or_was_declined_kept_no_cache() {
+        let kept = |ends: &[Result<Stop, Failure>]| {
+            let tries = Tries::default();
+            for ended in ends {
+                let mut running = tries.start(ProviderId::new("p"), false, "m", None);
+                running.record.ended = ended.clone();
+            }
+            let refreshed = Refreshed {
+                by: 1,
+                before: SystemTime::UNIX_EPOCH,
+                tries: tries.into_vec(),
+            };
+            refreshed.at().is_some()
+        };
+        assert!(kept(&[Ok(Stop::Length)]));
+        // Another model went on.
+        assert!(kept(&[Ok(Stop::Refusal), Ok(Stop::Length)]));
+        assert!(!kept(&[Ok(Stop::Refusal)]));
+        assert!(!kept(&[Err(Failure::Timeout)]));
+        assert!(!kept(&[]));
+    }
 
     #[test]
     fn a_cache_is_refreshed_just_before_it_is_lost_and_only_after_a_response() {
