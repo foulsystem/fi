@@ -85,7 +85,7 @@ async fn the_log_holds_no_thinking_and_no_message_that_waited() {
     queue.push(When::Now, MARKER.to_owned().into());
     queue.push(When::End, MARKER.to_owned().into());
 
-    let specs = fi_runtime::specs().unwrap();
+    let specs = fi_runtime::tools(&Extensions::default()).unwrap().specs;
     let store = Store::open(&scratch.join("data")).unwrap();
     let user = scratch.join("config");
     let path = [("PATH".to_owned(), "/usr/bin:/bin".to_owned())];

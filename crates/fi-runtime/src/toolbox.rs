@@ -19,7 +19,7 @@ use std::{
 };
 
 use fi_core::{Call, Cancel, Content, Effect, Entry, Lines, Part, ToolOutput, ToolSpec, Tools};
-use fi_extension::Extensions;
+use fi_extension::{Extensions, ToolCall};
 use fi_nu::{Ended, Nu, NuError};
 use fi_store::{Checkout, Session};
 use fi_tools::{Changed, Contents, EditError, LineCount, Looks, ReadError, Shown, WriteError};
@@ -73,12 +73,49 @@ enum ToolError {
     Write(#[from] WriteError),
 }
 
-/// The tools fi has, as a new session stores them.
+/// The tools of the sessions that some extensions serve.
+#[derive(Debug)]
+pub struct ToolList {
+    /// The tools, as a new session stores them.
+    pub specs: Vec<ToolSpec>,
+    /// What the user has to know: each tool that is not the one its name says, one line each.
+    pub clashes: Vec<String>,
+}
+
+/// The tools of fi, then those of `extensions`. One named like a tool of fi takes its place, and
+/// of two extensions with the same name the first has it.
 ///
 /// # Errors
 ///
 /// When a schema cannot be written as JSON.
-pub fn specs() -> Result<Vec<ToolSpec>, serde_json::Error> {
+pub fn tools(extensions: &Extensions) -> Result<ToolList, serde_json::Error> {
+    let mut specs: Vec<ToolSpec> = own()?;
+    let mut clashes: Vec<String> = Vec::new();
+    // The extension of each tool, or `None` for one of fi.
+    let mut owners: Vec<Option<&str>> = vec![None; specs.len()];
+    for (extension, tool) in extensions.tools() {
+        let name = &tool.spec.name;
+        let mut listed = specs.iter_mut().zip(&mut owners);
+        match listed.find(|one| one.0.name == *name) {
+            Some((_, &mut Some(first))) => clashes.push(format!(
+                "tool not used: `{name}` of {extension}: {first} has one"
+            )),
+            Some((spec, owner)) => {
+                *spec = tool.spec.clone();
+                *owner = Some(extension);
+                clashes.push(format!("{extension} replaces the tool `{name}`"));
+            }
+            None => {
+                specs.push(tool.spec.clone());
+                owners.push(Some(extension));
+            }
+        }
+    }
+    Ok(ToolList { specs, clashes })
+}
+
+/// The tools of fi.
+fn own() -> Result<Vec<ToolSpec>, serde_json::Error> {
     let timeout = format!(
         "Stop the command after this many seconds. Default: {}.",
         TIMEOUT.as_secs()
@@ -176,13 +213,15 @@ struct Files {
 #[derive(Debug)]
 pub struct Toolbox {
     specs: Vec<ToolSpec>,
-    /// Held during each call, whatever its tool: one at a time, each starts from what the last
-    /// one left.
+    /// Held during each call of a tool of fi, whichever it is: one at a time, each starts from what
+    /// the last one left.
     shell: Mutex<Nu>,
     files: sync::Mutex<Files>,
     /// Whether `read` leaves out the lines the model has seen.
     skip_shown: bool,
     extensions: Arc<Extensions>,
+    /// The number of the session, which the tools of extensions get.
+    session: i64,
     /// Where the full output of each call is saved.
     directory: PathBuf,
     /// Its directory is where a relative path starts.
@@ -198,9 +237,10 @@ pub struct Toolbox {
 impl Toolbox {
     /// Starts a Nushell in the directory of `workspace`, with its variables and no other, and
     /// `recall`, which reads `session` through the binary at `fi`. The full output of each call is
-    /// saved in the directory of the session. The external commands go through `extensions`. In a
-    /// `resumed` session, the first command that runs says that what earlier ones left in the shell
-    /// is gone. `read` leaves out the lines the model has seen when `skip_shown`.
+    /// saved in the directory of the session. The external commands go through `extensions`, whose
+    /// tools come before those of fi. In a `resumed` session, the first command that runs says that
+    /// what earlier ones left in the shell is gone. `read` leaves out the lines the model has seen
+    /// when `skip_shown`.
     ///
     /// # Errors
     ///
@@ -216,11 +256,12 @@ impl Toolbox {
         let recall = recall(fi, session.id());
         let shell = Nu::new(workspace.directory(), workspace.env(), &recall)?;
         Ok(Self {
-            specs: specs().map_err(io::Error::from)?,
+            specs: tools(&extensions).map_err(io::Error::from)?.specs,
             shell: Mutex::new(shell),
             files: sync::Mutex::default(),
             skip_shown,
             extensions,
+            session: session.id(),
             directory: session.directory().to_owned(),
             snapshot: Arc::new(Mutex::new(session.directory().join("snapshot"))),
             workspace,
@@ -314,6 +355,10 @@ impl Toolbox {
 
     /// Takes what is stored for a call, live or from the entries.
     fn learn(&self, call: &Call, content: &[Content], failed: bool) {
+        // What it did to files shows when they are looked at.
+        if self.extensions.tool(&call.name).is_some() {
+            return;
+        }
         // A call that was refused for its input did nothing.
         let Ok(input) = Input::parse(&call.name, call.input.get()) else {
             return;
@@ -496,12 +541,20 @@ impl Tools for Toolbox {
     }
 
     async fn run(&self, call: &Call, cancel: &Cancel) -> ToolOutput {
-        let output = self
-            .call(call, cancel)
+        let output = if let Some(tool) = self.extensions.tool(&call.name) {
+            (tool.run)(ToolCall {
+                call: call.clone(),
+                cancel: cancel.clone(),
+                session: self.session,
+            })
             .await
-            .unwrap_or_else(|error| reply(explain(&error), true));
+        } else {
+            self.call(call, cancel)
+                .await
+                .unwrap_or_else(|error| reply(explain(&error), true))
+        };
         // `read` changes nothing.
-        if matches!(call.name.as_str(), NU | EDIT | WRITE) {
+        if call.name != READ {
             self.look().await;
         }
         output

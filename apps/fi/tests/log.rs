@@ -122,7 +122,7 @@ async fn answer_two_prompts(log: &Log, scratch: &Path, cwd: &Path) -> Vec<i64> {
     let mut sessions: Vec<i64> = Vec::new();
     for turns in prompts {
         let store = Store::open(&scratch.join("data")).unwrap();
-        let specs = fi_runtime::specs().unwrap();
+        let specs = fi_runtime::tools(&Extensions::default()).unwrap().specs;
         let user = scratch.join("config");
         let path = [("PATH".to_owned(), "/usr/bin:/bin".to_owned())];
         let workspace = Workspace::new(cwd, path);

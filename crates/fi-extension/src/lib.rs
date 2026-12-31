@@ -8,10 +8,52 @@ pub mod rtk;
 
 use std::{fmt, pin::Pin};
 
-use fi_core::{Call, Outcome, ToolOutput};
+use fi_core::{Call, Cancel, Outcome, ToolOutput, ToolSpec};
 
 /// A function of an extension.
 pub type Hook<I, O> = Box<dyn Fn(I) -> Pin<Box<dyn Future<Output = O> + Send>> + Send + Sync>;
+
+/// A tool that an extension provides.
+pub struct Tool {
+    /// What the model is told about it.
+    pub spec: ToolSpec,
+    /// Runs a call of it. The prompt waits for it even when the user cancels, so it then ends what
+    /// it started and returns at once.
+    pub run: Hook<ToolCall, ToolOutput>,
+}
+
+/// What a tool of an extension gets.
+#[derive(Debug, Clone)]
+pub struct ToolCall {
+    /// The call. Its input is as the model wrote it: nothing has checked it.
+    pub call: Call,
+    /// Turns true when the user cancels.
+    pub cancel: Cancel,
+    /// The number of the session that calls.
+    pub session: i64,
+}
+
+impl Tool {
+    /// The tool of `spec`, whose calls `run` answers.
+    pub fn new<F>(spec: ToolSpec, run: impl Fn(ToolCall) -> F + Send + Sync + 'static) -> Self
+    where
+        F: Future<Output = ToolOutput> + Send + 'static,
+    {
+        Self {
+            spec,
+            run: boxed(run),
+        }
+    }
+}
+
+impl fmt::Debug for Tool {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Tool")
+            .field("spec", &self.spec)
+            .finish_non_exhaustive()
+    }
+}
 
 /// The functions fi calls, each at one place. One that is `None` is not called.
 #[derive(Default)]
@@ -31,6 +73,8 @@ pub struct Extension {
     pub tool_result: Option<Hook<(Call, ToolOutput), ToolOutput>>,
     /// Learns how a prompt ended, or `None` when it failed.
     pub end: Option<Hook<Option<Outcome>, ()>>,
+    /// The tools it adds to those of fi, or puts in their place.
+    pub tools: Vec<Tool>,
 }
 
 impl fmt::Debug for Extension {
@@ -44,6 +88,7 @@ impl fmt::Debug for Extension {
             .field("command", &self.command.is_some())
             .field("tool_result", &self.tool_result.is_some())
             .field("end", &self.end.is_some())
+            .field("tools", &self.tools)
             .finish()
     }
 }
@@ -53,7 +98,14 @@ pub fn hook<I, O, F>(function: impl Fn(I) -> F + Send + Sync + 'static) -> Optio
 where
     F: Future<Output = O> + Send + 'static,
 {
-    Some(Box::new(move |input| Box::pin(function(input))))
+    Some(boxed(function))
+}
+
+fn boxed<I, O, F>(function: impl Fn(I) -> F + Send + Sync + 'static) -> Hook<I, O>
+where
+    F: Future<Output = O> + Send + 'static,
+{
+    Box::new(move |input| Box::pin(function(input)))
 }
 
 /// The extensions in use, in order. Each gets what the one before it returned.
@@ -107,6 +159,21 @@ impl Extensions {
         changed
     }
 
+    /// Every tool, with the name of its extension.
+    pub fn tools(&self) -> impl Iterator<Item = (&'static str, &Tool)> {
+        self.0
+            .iter()
+            .flat_map(|one| one.tools.iter().map(|tool| (one.name, tool)))
+    }
+
+    /// The tool that runs the calls of `name`: the first with that name.
+    #[must_use]
+    pub fn tool(&self, name: &str) -> Option<&Tool> {
+        self.tools()
+            .map(|(_, tool)| tool)
+            .find(|tool| tool.spec.name == name)
+    }
+
     /// Calls every `end`.
     pub async fn end(&self, outcome: Option<Outcome>) {
         for hook in self.0.iter().filter_map(|one| one.end.as_ref()) {
@@ -119,10 +186,10 @@ impl Extensions {
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use fi_core::{Call, CallId, Effect, Outcome, ToolOutput};
+    use fi_core::{Call, CallId, Effect, Outcome, ToolOutput, ToolSpec};
     use serde_json::value::RawValue;
 
-    use super::{Extension, Extensions, hook};
+    use super::{Extension, Extensions, Tool, hook};
 
     fn call(name: &str) -> Call {
         Call {
@@ -192,10 +259,47 @@ mod tests {
         assert_eq!(*ends.lock().unwrap(), [done, done, None, None]);
     }
 
+    /// The extension `name`, with a tool that says nothing.
+    fn provides(name: &'static str, tool: &str) -> Extension {
+        let spec = ToolSpec {
+            name: tool.to_owned(),
+            description: format!("of {name}"),
+            input: RawValue::from_string("{}".to_owned()).unwrap(),
+        };
+        let run = |_| async {
+            ToolOutput {
+                content: Vec::new(),
+                failed: false,
+                effect: Effect::Ran,
+            }
+        };
+        Extension {
+            name,
+            tools: vec![Tool::new(spec, run)],
+            ..Extension::default()
+        }
+    }
+
     #[test]
-    fn debug_says_which_hooks_there_are() {
+    fn debug_says_which_hooks_and_tools_there_are() {
         let shown = format!("{:?}", adds("1"));
         assert!(shown.contains("system: false, input: true"), "{shown}");
+        let shown = format!("{:?}", provides("a", "web"));
+        assert!(shown.contains(r#"name: "web""#), "{shown}");
+    }
+
+    #[test]
+    fn of_two_tools_with_the_same_name_the_first_runs() {
+        let list = vec![
+            provides("a", "x"),
+            provides("b", "web"),
+            provides("c", "web"),
+        ];
+        let extensions = Extensions(list);
+        let owners: Vec<&str> = extensions.tools().map(|(owner, _)| owner).collect();
+        assert_eq!(owners, ["a", "b", "c"]);
+        assert_eq!(extensions.tool("web").unwrap().spec.description, "of b");
+        assert!(extensions.tool("nu").is_none());
     }
 
     #[tokio::test]

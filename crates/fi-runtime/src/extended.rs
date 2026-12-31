@@ -105,7 +105,7 @@ mod tests {
 
     #[test]
     fn the_tools_are_those_it_wraps() {
-        let specs = crate::specs().unwrap();
+        let specs = crate::tools(&Extensions::default()).unwrap().specs;
         let tools = Extended {
             tools: &Echo(specs.clone()),
             extensions: &Extensions::default(),
