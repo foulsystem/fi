@@ -4,7 +4,7 @@
 
 //! The mouse.
 
-use crossterm::event::{KeyCode, MouseButton, MouseEventKind};
+use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEventKind};
 use fi_core::Event;
 use ratatui::style::Modifier;
 
@@ -35,6 +35,15 @@ fn a_selection_copies_the_text_and_not_its_rows() {
         text,
         "two three four five six seven\n\nabcdefghijklmnopqrstuvwxyz\n\n漢"
     );
+    // A terminal without a selection of its own passes its shortcut on.
+    let again = window.press(KeyCode::Char('c'), KeyModifiers::SUPER);
+    assert!(matches!(again.as_slice(), [Effect::Copy(same)] if same == text));
+    // Nothing right of the text: the clipboard keeps what it has.
+    let blank = window.place("漢").1;
+    window.mouse(MouseEventKind::Down(MouseButton::Left), 15, blank);
+    window.mouse(MouseEventKind::Drag(MouseButton::Left), 18, blank);
+    let effects = window.mouse(MouseEventKind::Up(MouseButton::Left), 18, blank);
+    assert!(effects.is_empty(), "{effects:?}");
     // A click selects nothing.
     window.mouse(MouseEventKind::Down(MouseButton::Left), start.0, start.1);
     assert!(
@@ -42,7 +51,14 @@ fn a_selection_copies_the_text_and_not_its_rows() {
             .mouse(MouseEventKind::Up(MouseButton::Left), start.0, start.1)
             .is_empty()
     );
+    window.mouse(MouseEventKind::Down(MouseButton::Left), start.0, start.1);
+    for c in ['c', 'v'] {
+        let effects = window.press(KeyCode::Char(c), KeyModifiers::SUPER);
+        assert!(effects.is_empty(), "{effects:?}");
+    }
+    assert!(window.app.prompt.is_empty());
 }
+
 #[test]
 fn only_a_press_on_the_conversation_starts_a_selection() {
     let mut window = Window::new(20, 15);

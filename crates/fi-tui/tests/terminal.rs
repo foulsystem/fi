@@ -12,14 +12,14 @@ mod pty;
 
 use std::{
     env, fs,
-    os::unix::fs::PermissionsExt as _,
+    os::unix::{fs::PermissionsExt as _, process::CommandExt as _},
     path::PathBuf,
     process::Command,
     time::{Duration, Instant},
 };
 
 use pty::{ENTERED, LEFT, Terminal, wait_for};
-use rustix::process::{Pid, Signal, kill_process};
+use rustix::process::{Pid, Signal, WaitOptions, kill_process, waitpid};
 use tempfile::TempDir;
 
 /// What each drawing writes, to hide the cursor.
@@ -275,4 +275,30 @@ fn the_last_answer_is_copied() {
         terminal.type_in("\u{4}");
         assert_eq!(terminal.end().0, Some(0_i32));
     }
+}
+
+#[test]
+fn a_suspended_ui_gives_the_terminal_back_until_it_is_continued() {
+    let sandbox = Sandbox::new();
+    let mut command = sandbox.scripted();
+    // As a shell starts it, so that the signal does not stop the test.
+    command.process_group(0);
+    let mut terminal = Terminal::start(command);
+    let pid = Pid::from_raw(i32::try_from(terminal.child.id()).unwrap()).unwrap();
+    for times in 1..=2_usize {
+        terminal.type_in("x\u{1a}");
+        let options = WaitOptions::UNTRACED | WaitOptions::NOHANG;
+        wait_for(|| {
+            let changed = waitpid(Some(pid), options).unwrap();
+            changed.is_some_and(|(_, status)| status.stopped())
+        });
+        assert_eq!(terminal.said().matches(LEFT).count(), times);
+        assert!(terminal.is_given_back());
+
+        kill_process(pid, Signal::CONT).unwrap();
+        wait_for(|| terminal.said().matches(ENTERED).count() == times + 1);
+        terminal.shows(&"x".repeat(times));
+    }
+    terminal.type_in("\u{3}\u{4}");
+    assert_eq!(terminal.end().0, Some(0_i32));
 }

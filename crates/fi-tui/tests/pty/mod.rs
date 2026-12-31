@@ -142,6 +142,11 @@ impl Terminal {
         }
     }
 
+    /// Whether the modes of the terminal are those from before the program had it.
+    pub(crate) fn is_given_back(&self) -> bool {
+        modes(&self.slave) == self.modes
+    }
+
     pub(crate) fn type_in(&mut self, keys: &str) {
         self.keys.write_all(keys.as_bytes()).unwrap();
     }
@@ -151,7 +156,7 @@ impl Terminal {
     pub(crate) fn end(mut self) -> (Option<i32>, String) {
         wait_for(|| self.child.try_wait().unwrap().is_some());
         let code = self.child.wait().unwrap().code();
-        assert_eq!(modes(&self.slave), self.modes);
+        assert!(self.is_given_back());
         self.slave.write_all(END.as_bytes()).unwrap();
         wait_for(|| self.said().ends_with(END));
         let said = self.said();

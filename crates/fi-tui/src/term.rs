@@ -28,8 +28,14 @@ use crossterm::{
 };
 use futures_core::Stream as _;
 use ratatui::{Terminal, backend::CrosstermBackend};
-use rustix::termios::{self, OptionalActions, Termios};
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use rustix::{
+    process::{Signal, kill_current_process_group},
+    termios::{self, OptionalActions, Termios},
+};
+use tokio::{
+    signal::unix::{SignalKind, signal},
+    sync::mpsc::{UnboundedReceiver, UnboundedSender},
+};
 
 use crate::{
     Command, Update,
@@ -42,6 +48,9 @@ use crate::{
 
 /// The least time between two drawings.
 const FRAME: Duration = Duration::from_millis(33);
+
+/// How long a signal that stops fi may take to do so.
+const STOPPING: Duration = Duration::from_millis(100);
 
 /// How the terminal was before the UI took it.
 static ORIGINAL: OnceLock<Termios> = OnceLock::new();
@@ -237,6 +246,35 @@ fn retake(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result<EventStre
     Ok(EventStream::new())
 }
 
+/// Shows what went wrong in the conversation.
+fn fail(app: &mut App, message: String) {
+    app.update(Update::Error(message), Instant::now(), SystemTime::now());
+}
+
+/// Gives the terminal back and stops fi until the shell continues it, then takes the terminal again.
+/// Nothing else may read the keys meanwhile.
+async fn suspend(
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    app: &mut App,
+) -> Result<EventStream, Error> {
+    restore();
+    if let Err(error) = stop().await {
+        fail(app, format!("cannot suspend: {error}"));
+    }
+    retake(terminal)
+}
+
+/// Stops the process group of fi until the shell that started it continues it. The commands fi runs
+/// have their own groups and go on. Without such a shell, the system ignores the signal and this
+/// returns soon.
+async fn stop() -> io::Result<()> {
+    let mut continued = signal(SignalKind::from_raw(Signal::CONT.as_raw()))?;
+    kill_current_process_group(Signal::TSTP)?;
+    // The signal may stop fi only a moment after it is sent. The terminal is not taken before that.
+    drop(tokio::time::timeout(STOPPING, continued.recv()).await);
+    Ok(())
+}
+
 async fn serve(
     app: &mut App,
     mut updates: UnboundedReceiver<Update>,
@@ -312,12 +350,12 @@ async fn serve(
                 }
                 Effect::Copy(text) => {
                     if let Err(error) = clipboard::copy(&text) {
-                        app.update(
-                            Update::Error(format!("cannot copy: {error}")),
-                            Instant::now(),
-                            SystemTime::now(),
-                        );
+                        fail(app, format!("cannot copy: {error}"));
                     }
+                }
+                Effect::Suspend => {
+                    drop(keys.take());
+                    keys = Some(suspend(&mut terminal, app).await?);
                 }
                 Effect::Edit(text) => {
                     let Some(ref editor) = editor else {

@@ -17,19 +17,18 @@ nucleo-matcher.workspace = true
 pulldown-cmark.workspace = true
 ratatui.workspace = true
 ratatui-textarea.workspace = true
-rustix = { workspace = true, features = ["stdio", "termios"] }
+rustix = { workspace = true, features = ["process", "stdio", "termios"] }
 serde.workspace = true
 serde_json.workspace = true
 similar = { workspace = true, features = ["text"] }
 tempfile.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["macros", "process", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "process", "rt", "signal", "sync", "time"] }
 unicode-segmentation.workspace = true
 unicode-width.workspace = true
 
 [dev-dependencies]
 rustix = { workspace = true, features = ["process", "pty", "termios"] }
-tokio = { workspace = true, features = ["signal"] }
 
 [lints]
 workspace = true
