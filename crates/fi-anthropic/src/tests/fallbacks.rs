@@ -296,6 +296,18 @@ async fn when_every_model_declines_the_turn_is_refused() {
 }
 
 #[tokio::test]
+async fn a_refusal_names_the_model_that_was_too_busy_to_go_on() {
+    let attempts = [attempt("message", DEFAULT_MODEL, 100, 0)];
+    let mut stop = declined(&json!("cyber"));
+    stop["stop_details"]["recommended_model"] = OTHER.into();
+    let (_, shown, _) = turn(stream(DEFAULT_MODEL, &[], &stop, &attempts)).await;
+    assert!(
+        matches!(shown[..], [Event::Refused { busy: Some(ref model), .. }] if model == OTHER),
+        "{shown:?}"
+    );
+}
+
+#[tokio::test]
 async fn a_refusal_without_a_fallback_is_free_unless_it_said_something() {
     for (category, output, billed) in [
         ("cyber", 0_i32, false),

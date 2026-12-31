@@ -48,13 +48,17 @@ pub(crate) fn turn(
     }
     let stop = stop(message.stop_reason.as_ref().map(BetaStopReason::as_str))?;
     if stop == Stop::Refusal {
-        let explanation = match message.stop_details {
-            Some(BetaStopDetails::Refusal(ref details)) => details.explanation.clone(),
-            _ => None,
+        let (explanation, busy) = match message.stop_details {
+            Some(BetaStopDetails::Refusal(ref details)) => (
+                details.explanation.clone(),
+                details.recommended_model.clone(),
+            ),
+            _ => (None, None),
         };
         drop(events.send(Event::Refused {
             category: category(message).map(|kind| kind.as_str().to_owned()),
             explanation,
+            busy,
         }));
     }
     let mut parts: Vec<Part> = Vec::new();

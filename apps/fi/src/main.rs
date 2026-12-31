@@ -1041,7 +1041,10 @@ fn why(outcome: Outcome) -> Option<(u8, &'static str)> {
         Outcome::Done | Outcome::Waiting => return None,
         Outcome::Cancelled => (CANCELLED, "cancelled"),
         Outcome::Length => (STOPPED, "stopped: the response reached the output limit"),
-        Outcome::Refusal => (STOPPED, "stopped: the model declined"),
+        Outcome::Refusal => (
+            STOPPED,
+            "stopped: the model declined, and may decline later prompts too: go back before this one with /tree or --from, or change the model with /model",
+        ),
         Outcome::ContextFull => (STOPPED, "stopped: the context is full"),
         Outcome::MaxTurns => (
             STOPPED,
