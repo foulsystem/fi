@@ -159,6 +159,10 @@ impl Link {
             Ok(cost) => self.footer.cost = cost,
             Err(error) => self.say(Update::Error(described(&error))),
         }
+        match self.store.quota(self.session) {
+            Ok(quota) => self.footer.quota = quota,
+            Err(error) => self.say(Update::Error(described(&error))),
+        }
         self.say(Update::Footer(self.footer.clone()));
     }
 
@@ -1101,8 +1105,9 @@ fn footer(cwd: &Path, model: String, effort: Effort, limits: Limits, subscriptio
         effort,
         limit: limits.limit,
         idle_limit: limits.idle_limit,
-        // These two are read each time it is shown.
+        // These three are read each time it is shown.
         cost: Cost::default(),
+        quota: None,
         cache: None,
         subscription,
     }

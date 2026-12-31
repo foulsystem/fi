@@ -6,7 +6,7 @@
 
 use std::time::{Duration, SystemTime};
 
-use fi_core::{Cost, Effort, Usage};
+use fi_core::{Cost, Effort, Quota, Usage};
 use ratatui::{
     style::Style,
     text::{Line, Span},
@@ -37,6 +37,8 @@ pub struct Footer {
     pub cost: Cost,
     /// Whether they are paid by a subscription.
     pub subscription: bool,
+    /// How much of the subscription is used, when it is known.
+    pub quota: Option<Quota>,
     /// Until when the cache of the model holds the conversation. `None` before its first response
     /// in it.
     pub cache: Option<SystemTime>,
@@ -66,6 +68,7 @@ impl Default for Footer {
             idle_limit: 0,
             cost: Cost::default(),
             subscription: false,
+            quota: None,
             cache: None,
         }
     }
@@ -181,7 +184,16 @@ pub(crate) fn lines(
         parts.push(format!("CH{}.{}%", hit / 10, hit % 10));
     }
     if let Some(cost) = footer.cost.shown() {
-        let paid = if footer.subscription { " (sub)" } else { "" };
+        let percent = |thousandths: u64| thousandths.saturating_add(5) / 10;
+        let paid = match footer.quota {
+            _ if !footer.subscription => String::new(),
+            None => " (sub)".to_owned(),
+            Some(quota) => format!(
+                " (sub 5h {}% 7d {}%)",
+                percent(quota.five_hours),
+                percent(quota.seven_days)
+            ),
+        };
         parts.push(format!("{cost}{paid}"));
     }
     let mut left = parts.join(" ");
@@ -233,7 +245,7 @@ pub(crate) fn lines(
 mod tests {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    use fi_core::{Cost, Money, Usage};
+    use fi_core::{Cost, Money, Quota, Usage};
     use ratatui::text::Line;
 
     use super::{Footer, Totals, cache_change, lines, short};
@@ -406,6 +418,32 @@ mod tests {
                 assert!(second.starts_with(left), "{second}");
                 assert!(second.ends_with("opus-5-6 • high"), "{second}");
             }
+        }
+    }
+
+    #[test]
+    fn the_quota_is_shown_with_a_subscription() {
+        let quota = Quota {
+            five_hours: 20,
+            seven_days: 915,
+        };
+        for (subscription, quota, expected) in [
+            (true, Some(quota), "$0.42 (sub 5h 2% 7d 92%) "),
+            (true, None, "$0.42 (sub) "),
+            (false, Some(quota), "$0.42 0.0%"),
+        ] {
+            let footer = Footer {
+                cost: Cost {
+                    spent: Money(420_000),
+                    priced: 1,
+                    unpriced: 0,
+                },
+                subscription,
+                quota,
+                ..footer()
+            };
+            let [_, second] = lines(&footer, &Totals::default(), 80, UNIX_EPOCH);
+            assert!(second.to_string().starts_with(expected), "{second}");
         }
     }
 

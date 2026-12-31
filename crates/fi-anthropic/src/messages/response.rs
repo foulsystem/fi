@@ -9,8 +9,8 @@ use anthropic::{
     types::beta::messages::{BetaContentBlock, BetaMessage, BetaStopDetails, BetaStopReason},
 };
 use fi_core::{
-    CacheMiss, Call, CallId, ErrorName, Event, Events, Failure, Part, Stop, Tokens, ToolSpec, Try,
-    Turn, Usage,
+    CacheMiss, Call, CallId, ErrorName, Event, Events, Failure, Part, Quota, Stop, Tokens,
+    ToolSpec, Try, Turn, Usage,
 };
 use serde_json::value::to_raw_value;
 
@@ -133,6 +133,23 @@ pub(crate) fn announced(record: &mut Try, message: &BetaMessage, lifetime: Cache
                 .cache_missed_input_tokens()
                 .map(|tokens| count(Some(tokens))),
         });
+}
+
+/// How much of the subscription is used, which the API says in the headers of each response to a
+/// login. No document of the API describes them: seen on 2026-12-31.
+pub(crate) fn quota<'a>(header: impl Fn(&'static str) -> Option<&'a str>) -> Option<Quota> {
+    Some(Quota {
+        five_hours: thousandths(header("anthropic-ratelimit-unified-5h-utilization")?)?,
+        seven_days: thousandths(header("anthropic-ratelimit-unified-7d-utilization")?)?,
+    })
+}
+
+/// A share such as `0.91`, in thousandths. More digits are cut off.
+fn thousandths(share: &str) -> Option<u64> {
+    let (whole, part) = share.split_once('.').unwrap_or((share, ""));
+    let whole: u64 = whole.parse().ok()?;
+    let part: u64 = format!("{part:0<3}").get(..3)?.parse().ok()?;
+    whole.checked_mul(1000)?.checked_add(part)
 }
 
 /// Why `error` left a request without a response. Nothing of its text is kept.

@@ -8,8 +8,8 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use diesel::{RunQueryDsl as _, dsl::sql, sql_types::Text};
 use fi_core::{
-    CacheMiss, CallId, Effort, Entry, ErrorName, Failure, Journal as _, Lines, ProviderId, Stop,
-    Tokens, ToolRun, Try,
+    CacheMiss, CallId, Effort, Entry, ErrorName, Failure, Journal as _, Lines, ProviderId, Quota,
+    Stop, Tokens, ToolRun, Try,
 };
 
 use super::{Scratch, create, json, text};
@@ -29,6 +29,7 @@ fn made(ended: Result<Stop, Failure>) -> Try {
         request_id: None,
         tokens: None,
         cache_miss: None,
+        quota: None,
     }
 }
 
@@ -63,6 +64,10 @@ fn each_try_is_a_row_and_the_reply_has_the_last_that_did_not_fail() {
             reason: "system_changed".to_owned(),
             tokens: Some(8),
         }),
+        quota: Some(Quota {
+            five_hours: 20,
+            seven_days: 910,
+        }),
         ..made(Ok(Stop::Pause))
     };
     let tries = [
@@ -92,15 +97,16 @@ fn each_try_is_a_row_and_the_reply_has_the_last_that_did_not_fail() {
     );
     let columns = "session, purpose, provider, subscription, model, answered_by, effort, \
                    started_at, first_token_ms, duration_ms, request_id, input, output, thinking, \
-                   cache_read, cache_write_5m, cache_write_1h, cache_miss, cache_miss_tokens";
+                   cache_read, cache_write_5m, cache_write_1h, cache_miss, cache_miss_tokens, \
+                   quota_5h, quota_7d";
     let all = rows(&scratch, "request", columns);
     assert_eq!(
         all[5],
-        r#"[1,"turn","p",1,"m","m-1","xhigh",1500,7,20,"req",1,2,3,4,5,6,"system_changed",8]"#
+        r#"[1,"turn","p",1,"m","m-1","xhigh",1500,7,20,"req",1,2,3,4,5,6,"system_changed",8,20,910]"#
     );
     assert_eq!(
         all[0],
-        r#"[1,"turn","p",0,"m",null,null,1500,null,20,null,null,null,null,null,null,null,null,null]"#
+        r#"[1,"turn","p",0,"m",null,null,1500,null,20,null,null,null,null,null,null,null,null,null,null,null]"#
     );
 }
 

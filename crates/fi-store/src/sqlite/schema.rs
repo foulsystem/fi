@@ -105,6 +105,8 @@ diesel::table! {
         reported_cost -> Nullable<BigInt>,
         fi_version -> Nullable<Text>,
         fi_commit -> Nullable<Text>,
+        quota_5h -> Nullable<BigInt>,
+        quota_7d -> Nullable<BigInt>,
     }
 }
 

@@ -11,10 +11,15 @@ use diesel::{
     RunQueryDsl as _, sql_query,
     sql_types::{BigInt, Bool, Nullable, Text},
 };
-use fi_core::{Cost, Model, Money, Price};
+use fi_core::{Cost, Model, Money, Price, Quota};
 use serde_json::value::RawValue;
 
-use super::{Database, millis, schema::model, time, unsigned};
+use super::{
+    Database, millis,
+    records::lasted,
+    schema::{model, request},
+    time, unsigned,
+};
 use crate::{ListedModel, StoreError, catalog::since_1970};
 
 /// Stores a price, unless it is the stored one.
@@ -172,6 +177,25 @@ impl Database {
             priced: unsigned(row.priced),
             unpriced: unsigned(row.unpriced),
         })
+    }
+
+    pub(crate) fn quota(&self, session: i64) -> Result<Option<Quota>, StoreError> {
+        let since = time().saturating_sub(lasted(Duration::from_hours(5)));
+        let row: Option<(Option<i64>, Option<i64>)> = request::table
+            .filter(request::session.eq(session))
+            .filter(request::quota_5h.is_not_null())
+            .filter(request::started_at.gt(since))
+            .order(request::id.desc())
+            .select((request::quota_5h, request::quota_7d))
+            .first(&mut *self.0.get())
+            .optional()
+            .map_err(|source| StoreError::Quota(session, source.into()))?;
+        Ok(row.and_then(|(five_hours, seven_days)| {
+            Some(Quota {
+                five_hours: unsigned(five_hours?),
+                seven_days: unsigned(seven_days?),
+            })
+        }))
     }
 
     pub(crate) fn cache_write(
