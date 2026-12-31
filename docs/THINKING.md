@@ -695,6 +695,17 @@ Checked on 2026-12-28 against Anthropic's documentation and SDK 0.5.0.
 | [Task budget](https://platform.claude.com/docs/en/build-with-claude/task-budgets) | not now. It tells Claude how many tokens are left, as a hint. `max_turns` is the limit that holds. After a compaction by fi, the remaining budget has to be sent again, which changes the prompt |
 | [Tool search](https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool) | already planned with `fi-mcp`. A deferred tool with `cache_control` is refused, which cannot happen here: fi's only breakpoint is at the top level |
 
+Checked on 2026-12-31. The numbers are of fi's own 637 requests, all with a login:
+
+| Feature | Verdict | Look again when |
+|---|---|---|
+| [Message threads](https://platform.claude.com/docs/en/build-with-claude/message-threads) | not now. They shorten the time to first token, but that time is mostly thinking: 2.4 s on average without thinking, 10.9 s with 200 thinking tokens or more, which 74 of the 75 waits over 10 s had. The price is a state on the server, and a second path to replay a lost thread | requests without thinking become slow |
+| [Thinking titles](https://platform.claude.com/docs/en/build-with-claude/thinking/titles) | no. fi shows the summarized thinking, which says more | the display of thinking changes |
+| [Fast mode](https://platform.claude.com/docs/en/build-with-claude/fast-mode) | no. Twice the price on Opus 5.6 | you ask for speed at that price |
+| Accepting an unknown stop reason | no. The docs of `schema_enforcement_failed`, which fi does not know, say to discard the response and not run its calls. An error is the safe answer | fi uses strict tools or structured outputs |
+| The other headers and `cc_*` keys of Claude Code 2.1.358, from `claude-telemetry-audit` | no. Requests are accepted without them. They report on the user (`x-claude-code-prompt-id`, `-prev-tool-durations`, `-sandy-plover`: the tools used) or vouch for the history (`-own-history`), and none changes the answer as far as the audit shows | a login is refused without them |
+| Random delays between retries | not now. No request failed with an error of the API | several agents run at once |
+
 ## Shell state and subagents
 
 **Calls in the same response cannot disturb each other**, because fi runs them in order. Running them in parallel would need a copy of the shell for each, and a rule for merging their changes.
