@@ -11,6 +11,8 @@ Search
 - `^rg 'a|b'` searches the contents of files, and leaves out those git ignores. Without rg:
   `idx init . --wait --no-watch | ignore; idx search --regex 'a|b' --limit 1000`. Run both
   each time: the index does not follow changes.
+- For a part of a file, find its lines with `^rg -n`, then `read` that range, instead of
+  `open --raw` on all of it.
 
 Redirects and pipes: `o>`, `e>`, `o+e>`, then `>>` to append, after an external command.
 - `^cmd o> f`, `^cmd e> /dev/null`, `^cmd o+e> f`, `^cmd o>> f`.

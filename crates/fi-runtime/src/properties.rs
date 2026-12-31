@@ -60,7 +60,7 @@ proptest! {
         let whole = String::from_utf8_lossy(&bytes);
         if bytes.is_empty() {
             prop_assert_eq!(sent, "(no output)");
-        } else if bytes.len() <= 16 * 1024 {
+        } else if bytes.len() <= 8 * 1024 {
             prop_assert_eq!(sent, whole);
         } else {
             let line = format!(" bytes left out, all of it is in {} …]\n", path.display());
@@ -68,7 +68,7 @@ proptest! {
             let (head, left_out) = before.rsplit_once("[… ").unwrap();
             let left_out: usize = left_out.parse().unwrap();
             // At most one character goes at each cut.
-            let least = bytes.len() - 16 * 1024;
+            let least = bytes.len() - 8 * 1024;
             prop_assert!((least..=least + 6).contains(&left_out), "{left_out}");
             prop_assert!(whole.ends_with(tail));
             // The line that names the file starts a line.
@@ -78,7 +78,7 @@ proptest! {
                 let kept = whole.get(..bytes.len() - left_out - tail.len()).unwrap();
                 let ended = if kept.ends_with('\n') { "" } else { "\n" };
                 prop_assert_eq!(head, format!("{kept}{ended}"));
-                prop_assert!(sent.len() < 17 * 1024);
+                prop_assert!(sent.len() < 9 * 1024);
             }
         }
     }

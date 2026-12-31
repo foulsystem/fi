@@ -11,15 +11,15 @@ use std::{
 };
 
 /// The size of the largest output that is sent whole.
-const WHOLE: u64 = 16 * 1024;
+const WHOLE: u64 = 8 * 1024;
 /// What is sent of the start of a larger one.
-const HEAD: u64 = 4 * 1024;
+const HEAD: u64 = 2 * 1024;
 /// What is sent of its end.
 const TAIL: u64 = WHOLE - HEAD;
 /// What the line between the ends of a cut output says before the name of its file.
 const LEFT_OUT: &str = " bytes left out, all of it is in ";
 
-/// What the model reads of the output saved at `path`: all of it up to 16 KiB, else both its ends
+/// What the model reads of the output saved at `path`: all of it up to 8 KiB, else both its ends
 /// around a line that names the file. Only what is sent is read.
 pub(crate) fn limited(path: &Path) -> io::Result<String> {
     let mut file = File::open(path)?;
@@ -109,21 +109,21 @@ mod tests {
     }
 
     #[test]
-    fn an_output_of_16_kib_is_whole() {
-        let written = "x".repeat(16 * 1024);
+    fn an_output_of_8_kib_is_whole() {
+        let written = "x".repeat(8 * 1024);
         let file = Scratch::new("whole", written.as_bytes());
         assert_eq!(limited(&file.0).unwrap(), written);
     }
 
     #[test]
     fn one_byte_more_is_left_out() {
-        let written = format!("{}y{}", "a".repeat(4 * 1024), "z".repeat(12 * 1024));
+        let written = format!("{}y{}", "a".repeat(2 * 1024), "z".repeat(6 * 1024));
         let file = Scratch::new("more", written.as_bytes());
         let sent = format!(
             "{}\n{}{}",
-            "a".repeat(4 * 1024),
+            "a".repeat(2 * 1024),
             file.marker(1),
-            "z".repeat(12 * 1024)
+            "z".repeat(6 * 1024)
         );
         assert_eq!(limited(&file.0).unwrap(), sent);
     }
@@ -131,7 +131,7 @@ mod tests {
     #[test]
     fn a_cut_leaves_no_half_character() {
         // Each `é` is two bytes, one on each side of a cut.
-        let (head, tail) = ("a".repeat(4 * 1024 - 1), "z".repeat(12 * 1024 - 1));
+        let (head, tail) = ("a".repeat(2 * 1024 - 1), "z".repeat(6 * 1024 - 1));
         let written = format!("{head}é{}é{tail}", "m".repeat(5000));
         let file = Scratch::new("cut", written.as_bytes());
         let sent = format!("{head}\n{}{tail}", file.marker(5004));
@@ -149,6 +149,6 @@ mod tests {
         let start = Instant::now();
         let sent = limited(&file.0).unwrap();
         assert!(start.elapsed() < Duration::from_millis(500));
-        assert!(sent.contains(&file.marker(1024 * 1024 * 1024 - 16 * 1024)));
+        assert!(sent.contains(&file.marker(1024 * 1024 * 1024 - 8 * 1024)));
     }
 }

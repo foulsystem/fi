@@ -354,7 +354,7 @@ From 117,000 Claude requests of your pi sessions: 40% of the cost is reading the
 | Lower effort | not measured; thinking is 35% of the output | compared at the pause |
 | Compact at 100k tokens instead of 200k | 21% of the input, without what must be read again | compared at the pause |
 | 5-minute cache, refreshed up to 6 times | 13% of the input if fi keeps running, about 1% with one prompt per process | done in the UI |
-| Output limit of 8 KiB | 9% of the tool output | no, unless the comparison shows a clear gain |
+| Output limit of 8 KiB instead of 16 | measured again on 2026-12-31: 26% of the tool output of fi and 13% of that of pi, simulated as 13% and 3% of the cost, without what must be read again. It cuts 3 in 10 outputs of fi | done, except for `read`, where the model chose the range |
 | Clear old tool results through the API | costs 11% to 30% more, since it rewrites the cache | no |
 | Keep the 1-hour cache warm during pauses | at most 1.7% | no |
 
@@ -638,7 +638,7 @@ Decided by you on 2026-12-27: the web tools use a cheaper, configurable model. f
 
 A search also costs $0.01, whatever the model.
 
-**Correction.** That earlier version said cloclo's cheap model reads the pages. It does for a search, which returns a summary. For a fetch, cloclo returns the page itself, and the main model pays for it. fi's output limit is what keeps that small: beyond 16 KiB, the page goes to a file.
+**Correction.** That earlier version said cloclo's cheap model reads the pages. It does for a search, which returns a summary. For a fetch, cloclo returns the page itself, and the main model pays for it. fi's output limit is what keeps that small: beyond 8 KiB, the page goes to a file.
 
 **Forced tool choice.** cloclo forces the side model to call the web tool. Anthropic's pricing table gives no token count for a forced choice on Opus 5.5 and 5.6 or Sonnet 5.5 and 5.6, which suggests they do not accept one. Since the model is configurable, fi asks instead of forcing. Not tested.
 
