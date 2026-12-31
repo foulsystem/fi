@@ -114,7 +114,7 @@ pub enum Failure {
     Cancelled,
 }
 
-/// The type of an error of an API, such as `overloaded_error`: a word, never a sentence.
+/// The code or type of an error of an API, such as `overloaded_error`: a word, never a sentence.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ErrorName(String);
 

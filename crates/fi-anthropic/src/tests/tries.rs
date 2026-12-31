@@ -380,6 +380,33 @@ async fn a_refused_request_is_not_sent_again() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_code_of_an_error_says_more_than_its_type() {
+    for (code, ended) in [
+        (
+            "enforced_spend_limit_reached",
+            "enforced_spend_limit_reached",
+        ),
+        ("a_new_code", "a_new_code"),
+        ("Not a word", "invalid_request_error"),
+    ] {
+        let body = json!({"type": "error", "error": {
+            "type": "invalid_request_error",
+            "message": MARKER,
+            "details": {"error_code": code},
+        }});
+        let refused = MockHttpClient::new();
+        refused.push_json(400_u16, body.clone());
+        let in_stream = MockHttpClient::new();
+        in_stream.push_events([("error", body)]);
+        for mock in [refused, in_stream] {
+            let tries = tried(&mock).await;
+            assert_eq!(ends(&tries), [Err(named(ended))]);
+            assert!(!format!("{tries:?}").contains(MARKER));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_stream_that_breaks_off_keeps_the_tokens_it_announced() {
     let usage = json!({"input_tokens": 11_i32, "output_tokens": 1_i32});
     let begun = started(&usage, &Value::Null);

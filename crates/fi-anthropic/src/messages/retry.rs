@@ -6,7 +6,7 @@
 
 use std::{error::Error, iter, time::Duration};
 
-use anthropic::{CallError, StreamError};
+use anthropic::{CallError, StreamError, error::ErrorCode};
 
 use crate::AnthropicError;
 
@@ -40,27 +40,32 @@ pub(super) fn next(
 }
 
 /// What the user is told and how long the API asks to wait, when sending the request again may
-/// help.
+/// help. It does not at a spend limit, which the SDK takes for a rate limit: access returns with
+/// the next month, or a higher limit.
 fn retryable(error: &AnthropicError) -> Option<(String, Option<Duration>)> {
-    let (retryable, asked): (bool, Option<Duration>) =
+    let (retryable, asked, code): (bool, Option<Duration>, Option<&ErrorCode>) =
         if let AnthropicError::Request(ref cause) = *error {
-            let asked = if let CallError::Api(ref api) = *cause {
-                api.retry_after()
+            let (asked, code) = if let CallError::Api(ref api) = *cause {
+                (api.retry_after(), api.error_code())
             } else {
-                None
+                (None, None)
             };
-            (cause.is_retryable(), asked)
+            (cause.is_retryable(), asked, code)
         } else if let AnthropicError::Stream(ref cause) = *error {
-            let asked = if let StreamError::Event(ref event) = *cause {
-                event.retry_after()
+            let (asked, code) = if let StreamError::Event(ref event) = *cause {
+                (event.retry_after(), event.error_code())
             } else {
-                None
+                (None, None)
             };
-            (cause.is_retryable(), asked)
+            (cause.is_retryable(), asked, code)
         } else {
             return None;
         };
-    if !retryable {
+    let spent = matches!(
+        code,
+        Some(ErrorCode::EnforcedSpendLimitReached | ErrorCode::ContractSpendLimitReached)
+    );
+    if spent || !retryable {
         return None;
     }
     let reason: Vec<String> =

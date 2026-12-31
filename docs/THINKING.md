@@ -314,7 +314,9 @@ Measured on your pi sessions: how long requests kept failing before one succeede
 
 The times include the answer that followed. Many of the runs that did not recover ended after one error, so they say little about waiting longer.
 
-8 tries with fi's delays last about 2 minutes, which covers these. The SDK's default, 2 tries within about 1.5 s, does not. A spend limit is retried for nothing, unless the API says not to; Ctrl-C stops it.
+8 tries with fi's delays last about 2 minutes, which covers these. The SDK's default, 2 tries within about 1.5 s, does not. A [spend limit](https://platform.claude.com/docs/en/api/rate-limits#reaching-your-spend-cap) is not retried: it lasts until the next month. The SDK takes it for a rate limit, so fi tells it by its error code.
+
+When a window of a subscription is used up, `retry-after` should give the time to its reset, and fi stops for that. Claude Code's own mock of the API does so; no real response was seen.
 
 ## Lines already shown
 
