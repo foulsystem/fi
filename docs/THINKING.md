@@ -720,7 +720,7 @@ Checked on 2026-12-31. The numbers are of fi's own 637 requests, all with a logi
 
 **Calls in the same response cannot disturb each other**, because fi runs them in order. Running them in parallel would need a copy of the shell for each, and a rule for merging their changes.
 
-**Subagents** are not planned yet. They would need no process: a subagent is a second session with its own `Nu` and journal, which `fi-acp` needs anyway to run several sessions at once. Nushell's engine is already cheap to clone. Decide at the pause, once real use shows what they would save.
+**[Subagents](../ARCHITECTURE.md#subagents)** need no process: each is a second session with its own `Nu` and journal, which `fi-acp` needs anyway to run several sessions at once. Nushell's engine is already cheap to clone.
 
 ### Ideas for after the pause
 

@@ -32,6 +32,7 @@ use crate::{Agent, BoxFuture, Child, Local, Made, Open, Opened, Refused, Subagen
 const PATIENCE: Duration = Duration::from_secs(20);
 
 /// What a model says.
+#[derive(Debug)]
 pub(super) enum Say {
     /// This text, and it is done.
     Done(&'static str),
@@ -44,6 +45,7 @@ pub(super) enum Say {
 }
 
 /// A request that waits for its answer.
+#[derive(Debug)]
 pub(super) struct Asked {
     session: i64,
     entries: Vec<Entry>,
@@ -82,7 +84,14 @@ fn lines(entries: &[Entry]) -> Vec<String> {
         .map(|entry| match *entry {
             Entry::User(ref content) => format!("user: {}", text(content)),
             Entry::Assistant { .. } => "assistant".to_owned(),
-            Entry::Results(ref results) => format!("result: {}", text(&results[0].content)),
+            Entry::Results(ref results) => {
+                let failed = if results[0].failed {
+                    "failed"
+                } else {
+                    "result"
+                };
+                format!("{failed}: {}", text(&results[0].content))
+            }
             Entry::Report(ref report) => format!(
                 "report of {}: {:?} {}",
                 report.session, report.ended, report.text
@@ -93,7 +102,7 @@ fn lines(entries: &[Entry]) -> Vec<String> {
 }
 
 /// The model of one session.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub(super) struct Script {
     session: i64,
     asks: mpsc::UnboundedSender<Asked>,
@@ -175,6 +184,7 @@ impl Seed {
         let places = Places::default();
         Ok(match open {
             Open::New(new) => {
+                assert!(new.model.is_none(), "there is only one model");
                 let store = self.store();
                 store.create_child(new.call, &new.cwd, "system", &[], &places)?
             }
@@ -214,6 +224,7 @@ impl Seed {
 /// and no more.
 struct Bare(Seed);
 
+#[derive(Debug)]
 struct Actor {
     session: Session,
     script: Script,
@@ -373,17 +384,23 @@ impl World {
         }
         let (work, places) = (seed.dir.join("work"), Places::default());
         let session = seed.store().create(&work, "system", &[], &places).unwrap();
-        let queue = Arc::new(Queue::default());
-        let told = Arc::clone(&queue);
-        seed.subagents.root(session.id(), told).await.unwrap();
-        Self {
+        let mut world = Self {
             root: Some(seed.made(session, turns)),
             seed,
             asked,
             early: Vec::new(),
-            queue,
+            queue: Arc::default(),
             cancel: watch::Sender::new(false),
-        }
+        };
+        world.register().await;
+        world
+    }
+
+    /// Gives the root a new queue.
+    pub(super) async fn register(&mut self) {
+        self.queue = Arc::default();
+        let told = Arc::clone(&self.queue);
+        self.seed.subagents.root(1, told).await.unwrap();
     }
 
     /// A directory of the root.

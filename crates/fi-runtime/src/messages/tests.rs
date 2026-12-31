@@ -15,8 +15,8 @@ use std::{
 };
 
 use fi_core::{
-    Call, CallId, Content, Entry, Event, Events, Journal as _, Outcome, Part, Provider, ProviderId,
-    Request, Stop, Turn, Usage,
+    Call, CallId, Content, Ended, Entry, Event, Events, Journal as _, Outcome, Part, Provider,
+    ProviderId, Report, Request, Stop, Turn, Usage,
 };
 use fi_extension::{Extension, Extensions, hook};
 use fi_store::{Places, Session, Store};
@@ -475,6 +475,37 @@ fn waiting_messages_are_listed_and_not_taken() {
     assert_eq!(queue.waiting(), waiting);
     assert_eq!(texts(queue.take()), ["first", "last"]);
     assert_eq!(queue.waiting(), []);
+}
+
+#[tokio::test]
+async fn a_queue_waits_for_each_child_and_the_user_does_not_take_its_report() {
+    let report = |session| Report {
+        session,
+        entry: 1,
+        task: "look".to_owned(),
+        ended: Ended::Done,
+        text: "Found.".to_owned(),
+    };
+    let queue = Queue::default();
+    let (cancel, cancelled) = watch::channel(false);
+    assert_eq!(queue.wait(&cancelled).await, Some(Outcome::Done));
+
+    queue.child_works();
+    let told = async {
+        assert!(!queue.interrupts());
+        queue.report(report(2));
+    };
+    let (waited, ()) = tokio::join!(biased; queue.wait(&cancelled), told);
+    assert_eq!(waited, None);
+    assert!(queue.interrupts());
+    assert_eq!(texts(queue.take()), [""; 0]);
+    assert_eq!(queue.take_reports(), [report(2)]);
+    assert_eq!(queue.wait(&cancelled).await, Some(Outcome::Done));
+
+    queue.owe(vec![report(3)]);
+    cancel.send_replace(true);
+    assert_eq!(queue.wait(&cancelled).await, Some(Outcome::Cancelled));
+    assert_eq!(queue.take_reports(), [report(3)]);
 }
 
 #[test]

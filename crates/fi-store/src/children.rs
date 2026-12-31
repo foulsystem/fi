@@ -99,6 +99,19 @@ impl Store {
             .collect())
     }
 
+    /// What session `parent` was not told yet of `child`, as one of [`Self::owed`], for a caller that
+    /// knows that it ended. Its lock is not asked: a program that starts at that moment has a copy of
+    /// it for a while.
+    ///
+    /// # Errors
+    ///
+    /// When the sessions cannot be read.
+    pub fn report(&self, parent: i64, child: i64) -> Result<Option<Report>, StoreError> {
+        let mut children = self.database.children(parent)?.into_iter();
+        let child = children.find(|one| one.id == child);
+        child.map_or(Ok(None), |child| self.report_of(child))
+    }
+
     /// What session `id` was not told yet of its children.
     fn news(&self, id: i64) -> Result<Vec<News>, StoreError> {
         let mut news = Vec::new();
@@ -114,6 +127,18 @@ impl Store {
         // Before its entries, which are then all of those of a child that is not in use.
         let path = self.directory(child.id).join(LOCK);
         let working = locked(&path).map_err(|source| StoreError::Lock { path, source })?;
+        let report = self.report_of(child)?;
+        Ok(report.map(|report| {
+            if working {
+                News::Working
+            } else {
+                News::Ended(report)
+            }
+        }))
+    }
+
+    /// The report of `child` if it ended now.
+    fn report_of(&self, child: Child) -> Result<Option<Report>, StoreError> {
         let mut past = records(self.database.history(child.id)?)?;
         past.retain(|record| child.reported.is_none_or(|reported| record.id > reported));
         // An effort or a compaction is nothing a parent waits for.
@@ -123,9 +148,6 @@ impl Store {
         let Some(last) = last else {
             return Ok(None);
         };
-        if working {
-            return Ok(Some(News::Working));
-        }
         // One that waits for its own children is not done, whatever its model said.
         let done = self.database.is_done(last.id)? && self.news(child.id)?.is_empty();
         let said = past.iter().rev().find_map(|record| match record.entry {
@@ -136,7 +158,7 @@ impl Store {
             | Entry::Compaction(_)
             | Entry::Report(_) => None,
         });
-        Ok(Some(News::Ended(Report {
+        Ok(Some(Report {
             session: child.id,
             entry: last.id,
             task: child.task,
@@ -146,6 +168,6 @@ impl Store {
                 Ended::Interrupted
             },
             text: said.unwrap_or_default(),
-        })))
+        }))
     }
 }

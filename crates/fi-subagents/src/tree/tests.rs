@@ -9,7 +9,7 @@ use serde_json::json;
 
 use world::{Kind, Say, World, send, start};
 
-use super::UNFINISHED;
+use super::{Subagents, UNFINISHED};
 
 mod world;
 
@@ -61,7 +61,10 @@ async fn a_child_that_ended_goes_on_with_all_it_knew() {
             world.next(2).await.say(said);
 
             let root = world.next(1).await;
-            assert!(root.last().starts_with(report), "{kind:?}: {}", root.last());
+            let last = root.last();
+            assert!(last.starts_with(report), "{kind:?}: {last}");
+            let why = last.contains("the script says so");
+            assert_eq!(why, last.contains("Failed"), "{kind:?}: {last}");
             root.delegate(send(2, "the first"));
             let root = world.next(1).await;
             assert_eq!(root.last(), "result: session 2 goes on", "{kind:?}");
@@ -151,7 +154,7 @@ async fn one_more_child_than_the_cap_is_refused_at_any_level() {
         world.next(parent).await.delegate(start("one more"));
         let refused = world.next(parent).await.last();
         assert!(
-            refused.starts_with("result: 16 sessions already work"),
+            refused.starts_with("failed: 16 sessions already work"),
             "{refused}"
         );
         world.cancel();
@@ -203,6 +206,36 @@ async fn after_a_cancel_a_report_waits_for_the_next_message() {
     root.say(Say::Done("Good."));
     assert_eq!(world.ended(prompt).await, Outcome::Done);
     world.remove();
+}
+
+#[tokio::test]
+async fn a_session_that_is_registered_again_waits_for_those_that_work() {
+    let mut world = World::new("again", Kind::Bare).await;
+    let prompt = world.prompt("go");
+    world.next(1).await.delegate(start("a"));
+    world.next(1).await.say(Say::Done("I wait."));
+    let child = world.next(2).await;
+    world.stores(1, 4).await;
+    world.cancel();
+    assert_eq!(world.ended(prompt).await, Outcome::Cancelled);
+
+    world.register().await;
+    let prompt = world.prompt("more");
+    world.next(1).await.say(Say::Done("I wait."));
+    world.stores(1, 6).await;
+    child.say(Say::Done("A."));
+    let root = world.next(1).await;
+    assert_eq!(root.last(), "report of 2: Done A.");
+    root.say(Say::Done("Good."));
+    assert_eq!(world.ended(prompt).await, Outcome::Done);
+    world.remove();
+}
+
+#[test]
+fn the_extension_has_a_name_and_one_tool() {
+    let extension = Subagents::new().0.extension().unwrap();
+    assert_eq!(extension.name, "subagents");
+    assert_eq!(extension.tools.len(), 1);
 }
 
 #[tokio::test]
@@ -271,10 +304,15 @@ async fn a_call_that_cannot_be_followed_leaves_no_session() {
         (send(9, "more"), "session 9 is none that this one started"),
         (send(1, "more"), "session 1 is none that this one started"),
         (json!({ "task": "a", "cwd": "none" }), "/work/none: "),
+        (
+            json!({ "task": "a", "model": "none" }),
+            "it crashed as it was opened",
+        ),
     ] {
         root.delegate(input);
         root = world.next(1).await;
-        assert!(root.last().contains(why), "{}", root.last());
+        let last = root.last();
+        assert!(last.starts_with("failed: ") && last.contains(why), "{last}");
     }
     world.cancel();
     assert_eq!(world.ended(prompt).await, Outcome::Cancelled);

@@ -7,7 +7,7 @@
 //! The tree is only the parent of each: to stop a session is to walk the others up to it. There is
 //! one owner, so there is no lock, and the tool asks it over a channel.
 
-use std::{collections::HashMap, fmt, iter, mem, sync::Arc};
+use std::{collections::HashMap, iter, mem, sync::Arc};
 
 use fi_core::{Content, Effect, Ended, Report, ToolOutput};
 use fi_extension::{Extension, Tool, ToolCall};
@@ -138,11 +138,11 @@ fn output(answer: Result<String, Refused>) -> ToolOutput {
 
 impl Runner {
     /// Runs the children of `agent`, whose sessions are in `store`, until every [`Subagents`] is gone.
-    pub async fn run(self, store: Store, agent: impl Agent) {
+    pub async fn run(self, store: Store, agent: impl Agent + 'static) {
         let Self(mut requests) = self;
         let mut tree = Tree {
             store,
-            agent,
+            agent: Arc::new(agent),
             roots: HashMap::new(),
             nodes: HashMap::new(),
             working: JoinSet::new(),
@@ -166,6 +166,7 @@ impl Runner {
 type Returned = (Box<dyn Child>, Ended);
 
 /// A child that is not finished.
+#[derive(Debug)]
 struct Node {
     parent: i64,
     queue: Arc<Queue>,
@@ -175,21 +176,9 @@ struct Node {
     ended: Option<(Option<Box<dyn Child>>, Ended)>,
 }
 
-impl fmt::Debug for Node {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let ended = self.ended.as_ref().map(|ended| &ended.1);
-        formatter
-            .debug_struct("Node")
-            .field("parent", &self.parent)
-            .field("cancelled", &*self.cancel.borrow())
-            .field("ended", &ended)
-            .finish_non_exhaustive()
-    }
-}
-
 struct Tree<A> {
     store: Store,
-    agent: A,
+    agent: Arc<A>,
     /// The queue of each session that no call started.
     roots: HashMap<i64, Arc<Queue>>,
     nodes: HashMap<i64, Node>,
@@ -200,7 +189,7 @@ struct Tree<A> {
     stops: Vec<(i64, oneshot::Sender<()>)>,
 }
 
-impl<A: Agent> Tree<A> {
+impl<A: Agent + 'static> Tree<A> {
     async fn serve(&mut self, request: Request) {
         // The one that asked may be gone.
         match request {
@@ -253,7 +242,7 @@ impl<A: Agent> Tree<A> {
             model: start.model,
             effort: start.effort,
         };
-        let Opened { child, notes } = self.agent.open(Open::New(new)).await?;
+        let Opened { child, notes } = self.open(Open::New(new)).await?;
         let id = child.session();
         let message = format!("{}\n\n{}", start.task, tool::REPORT);
         self.add(id, parent, &queue, Queue::default());
@@ -274,6 +263,11 @@ impl<A: Agent> Tree<A> {
             if *node.cancel.borrow() {
                 return Err(Refused(format!("session {id} is being stopped")));
             }
+            if let Some((None, _)) = node.ended {
+                return Err(Refused(format!(
+                    "session {id} crashed: wait for its report"
+                )));
+            }
             node.queue.push(When::Now, task.into());
             return Ok(format!("sent to session {id}, which still works"));
         }
@@ -282,13 +276,23 @@ impl<A: Agent> Tree<A> {
             return Err(not_its_own());
         }
         let queue = self.place(parent)?;
-        let Opened { child, notes } = self.agent.open(Open::Stored(id)).await?;
+        let Opened { child, notes } = self.open(Open::Stored(id)).await?;
         let own = Queue::default();
         own.owe(self.store.owed(id)?);
         self.add(id, parent, &queue, own);
         self.work(id, child, task.into());
         let sent = format!("session {id} goes on");
         Ok(iter::once(sent).chain(notes).collect::<Vec<_>>().join("\n"))
+    }
+
+    /// Opens a child in a task of its own, so that a panic there refuses one call and no more.
+    fn open(&self, open: Open) -> impl Future<Output = Result<Opened, Refused>> + use<A> {
+        let agent = Arc::clone(&self.agent);
+        let opened = task::spawn(async move { agent.open(open).await });
+        async {
+            let crashed = |_| Err(Refused("it crashed as it was opened".to_owned()));
+            opened.await.unwrap_or_else(crashed)
+        }
     }
 
     /// The queue of `parent`, when it may have one more child.
@@ -404,22 +408,25 @@ impl<A: Agent> Tree<A> {
 
     /// What `parent` is told of `id`, which `ended`.
     fn report(&self, parent: i64, id: i64, ended: Ended) -> Report {
-        let owed = self.store.owed(parent).unwrap_or_else(|error| {
-            tracing::error!(session = id, %error, "cannot read a report");
-            Vec::new()
-        });
-        let stored = owed.into_iter().find(|report| report.session == id);
-        match stored {
-            Some(report) => Report { ended, ..report },
-            // It stored nothing new, but the parent waits for a word. Without its last entry, the
-            // parent is told again later: better twice than never.
-            None => Report {
-                session: id,
-                entry: self.store.caller(id).map_or(0, |child| child.entry),
-                task: String::new(),
-                ended,
-                text: String::new(),
-            },
+        let (entry, text) = match self.store.report(parent, id) {
+            Ok(Some(report)) => return Report { ended, ..report },
+            // It stored nothing new, but the parent waits for a word.
+            Ok(None) => {
+                let last = self.store.caller(id).map_or(0, |child| child.entry);
+                (last, String::new())
+            }
+            // Without its last entry, the parent is told again later: better twice than never.
+            Err(error) => {
+                tracing::error!(session = id, %error, "cannot read a report");
+                (0, format!("What it said cannot be read: {error}"))
+            }
+        };
+        Report {
+            session: id,
+            entry,
+            task: String::new(),
+            ended,
+            text,
         }
     }
 

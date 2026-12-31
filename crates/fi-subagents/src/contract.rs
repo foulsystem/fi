@@ -15,14 +15,14 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// A way to run children.
 pub trait Agent: Send + Sync {
-    /// Opens a child. A refusal leaves no session.
+    /// Opens a child. A refusal leaves no session that a list shows.
     fn open(&self, open: Open) -> BoxFuture<'_, Result<Opened, Refused>>;
 }
 
 /// An open child. Dropping it ends its shell, program or connection, and frees its session.
 ///
 /// What it does is known only by what it stores: each step in its session, before the next one.
-pub trait Child: Send {
+pub trait Child: fmt::Debug + Send {
     /// Its session in the store of fi.
     fn session(&self) -> i64;
 
@@ -61,21 +61,12 @@ pub struct New {
 }
 
 /// A child that was opened.
+#[derive(Debug)]
 pub struct Opened {
     /// The child.
     pub child: Box<dyn Child>,
     /// What its parent has to know of how it was opened, one line each.
     pub notes: Vec<String>,
-}
-
-impl fmt::Debug for Opened {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("Opened")
-            .field("session", &self.child.session())
-            .field("notes", &self.notes)
-            .finish()
-    }
 }
 
 /// Why a child was not opened, or not asked: the model of the parent reads it.

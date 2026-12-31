@@ -10,10 +10,16 @@ use std::{
     process::{Child, Command, Stdio},
 };
 
-use serde_json::{Value, json};
+use fi_core::Model;
+use fi_store::Store;
+use serde_json::{Value, json, value::RawValue};
 
 use super::{
-    super::{Sandbox, called, done, finish, nu, pty::wait_for, result},
+    super::{
+        Sandbox, called, done, failed, finish, model, nu,
+        pty::{Terminal, wait_for},
+        result,
+    },
     set,
 };
 
@@ -87,17 +93,17 @@ fn kill(signal: &str, file: &PathBuf) -> bool {
     sent.unwrap().success()
 }
 
-/// Goes on with the last session twice, and returns what is new in the first of the two requests:
+/// Goes on with the last session, first with `args`, and returns what is new in the first request:
 /// all there is to tell is told once.
-fn told_once(sandbox: &Sandbox) -> Vec<String> {
-    let go_on = |text| {
-        let (code, said, requests) = sandbox.answered(&mut sandbox.fi(&["-c", text]), &[done()]);
+fn told_once(sandbox: &Sandbox, args: &[&str]) -> Vec<String> {
+    let go_on = |args: &[&str]| {
+        let (code, said, requests) = sandbox.answered(&mut sandbox.fi(args), &[done()]);
         assert_eq!(code, Some(0_i32), "{said}");
         assert!(said.contains("session 1,"), "{said}");
         news(&requests[0])
     };
-    let told = go_on("more");
-    assert_eq!(go_on("again"), ["again"]);
+    let told = go_on(args);
+    assert_eq!(go_on(&["-c", "again"]), ["again"]);
     told
 }
 
@@ -131,6 +137,80 @@ fn a_child_works_in_its_directory_and_wakes_its_parent() {
 }
 
 #[test]
+fn a_child_keeps_the_model_it_was_given_though_its_request_failed() {
+    let sandbox = Sandbox::new("child-model");
+    set(&sandbox, true);
+    let listed = Model {
+        id: "m".to_owned(),
+        name: "M".to_owned(),
+        context_window: None,
+        max_output: None,
+        released_at: None,
+        retires_at: None,
+        details: RawValue::from_string("{}".to_owned()).unwrap(),
+    };
+    let store = Store::open(&sandbox.root.join("data/fi")).unwrap();
+    store.set_models("anthropic", &[listed]).unwrap();
+    let start = |call, model| {
+        let input = json!({ "task": "look", "model": model });
+        called(call, "delegate", &input)
+    };
+    let send = json!({ "task": "again", "session": 2_u8 });
+    let fi = sandbox.fi(&["go"]).spawn().unwrap();
+    let [root, child] = answer(
+        &sandbox,
+        &[
+            start("a", "x"),
+            start("b", "m"),
+            done(),
+            called("c", "delegate", &send),
+            done(),
+            done(),
+        ],
+        &[failed(), done()],
+    );
+    let (code, _, said) = finish(fi);
+    assert_eq!(code, Some(0_i32), "{said}");
+    let refused = "no model x: there are m".to_owned();
+    assert_eq!(result(&root[1], "a"), (refused, true));
+    assert!(news(&root[3]).concat().contains("boom"), "{}", root[3]);
+    let again = "session 2 goes on".to_owned();
+    assert_eq!(result(&root[4], "c"), (again, false));
+    assert_ne!(model(&root[0]), "m");
+    assert!(child.iter().all(|asked| model(asked) == "m"));
+    sandbox.remove();
+}
+
+#[test]
+fn a_child_is_trusted_as_its_parent_is() {
+    let sandbox = Sandbox::new("children-trust");
+    set(&sandbox, true);
+    fs::write(sandbox.work.join("AGENTS.md"), "the instructions").unwrap();
+    // What the call answers, and whether the child has the instructions.
+    let delegated = || {
+        let start = called("d", "delegate", &json!({ "task": "look" }));
+        let [root, child] = answer(&sandbox, &[start, done(), done()], &[done()]);
+        let instructed = child[0].contains("the instructions");
+        assert_eq!(root[0].contains("the instructions"), instructed);
+        (result(&root[1], "d").0, instructed)
+    };
+    let started = |id: u8| format!("session {id} started in {}", sandbox.work.display());
+
+    let fi = sandbox.fi(&["go"]).spawn().unwrap();
+    let (said, instructed) = delegated();
+    assert_eq!(finish(fi).0, Some(0_i32));
+    let note = said.strip_prefix(&started(2)).unwrap();
+    assert!(note.contains("AGENTS.md") && !instructed, "{said}");
+
+    let mut terminal = Terminal::spawn(sandbox.fi(&["go"]));
+    wait_for(|| terminal.said().contains("yes, this time"));
+    terminal.type_in("o\r");
+    assert_eq!(delegated(), (started(4), true));
+    assert_eq!(terminal.child.wait().unwrap().code(), Some(0_i32));
+    sandbox.remove();
+}
+
+#[test]
 fn a_signal_stops_the_children_and_their_commands() {
     let sandbox = Sandbox::new("children-stop");
     let (mut fi, files) = working(&sandbox);
@@ -141,7 +221,7 @@ fn a_signal_stops_the_children_and_their_commands() {
     assert_eq!(fi.wait().unwrap().code(), Some(130_i32));
     assert!(files.iter().all(|file| !kill("-0", file)), "one still runs");
 
-    let told = told_once(&sandbox);
+    let told = told_once(&sandbox, &["-c", "more"]);
     assert_eq!(told.len(), 3, "{told:?}");
     assert_eq!(told[2], "more");
     sandbox.remove();
@@ -155,13 +235,12 @@ fn a_parent_that_was_killed_hears_once_of_each_child() {
     fi.wait().unwrap();
     assert!(files.iter().all(|file| kill("-9", file)), "one has ended");
 
-    let told = told_once(&sandbox);
-    assert_eq!(told.len(), 3, "{told:?}");
-    let ends = told[..2].iter();
-    assert!(
-        ends.clone().all(|end| end.contains("interrupted")),
-        "{told:?}"
-    );
-    assert_eq!(told[2], "more");
+    // What they did is enough to go on with.
+    let told = told_once(&sandbox, &["-c"]);
+    assert_eq!(told.len(), 2, "{told:?}");
+    let mut ends = told.iter();
+    assert!(ends.all(|end| end.contains("interrupted")), "{told:?}");
+    let (code, _, said) = sandbox.ended(&["-c"]);
+    assert_ne!(code, Some(0_i32), "nothing is left to go on with: {said}");
     sandbox.remove();
 }

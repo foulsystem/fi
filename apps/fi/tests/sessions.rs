@@ -141,6 +141,13 @@ fn done() -> String {
     )
 }
 
+/// A response that fails.
+fn failed() -> String {
+    "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\
+     \"message\":\"boom\"}}\n\n"
+        .to_owned()
+}
+
 /// A response that calls `tool` with `input`.
 fn called(call: &str, tool: &str, input: &Value) -> String {
     response(
