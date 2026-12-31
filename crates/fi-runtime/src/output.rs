@@ -11,7 +11,7 @@ use std::{
 };
 
 /// The size of the largest output that is sent whole.
-const WHOLE: u64 = 8 * 1024;
+pub(crate) const WHOLE: u64 = 8 * 1024;
 /// What is sent of the start of a larger one.
 const HEAD: u64 = 2 * 1024;
 /// What is sent of its end.

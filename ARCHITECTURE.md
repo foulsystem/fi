@@ -918,11 +918,11 @@ An extension is a struct of optional functions. fi skips those that are `None`:
 **Tools.** An extension can also provide tools: a list of definitions, each with the function that runs it, which gets the call, the cancel and the number of the session. The web tools, MCP servers and pi extensions are all extensions, so nothing else lists the sources. None that fi ships provides one yet.
 
 - A tool with a new name is added after fi's own.
-- A tool named like one of fi's own replaces it, at the same place in the list. fi says so on stderr, because a replaced `edit` or `nu` changes what every session can do.
+- A tool named like one of fi's own, in any case, replaces it, at the same place in the list. fi says so on stderr, because a replaced `edit` or `nu` changes what every session can do.
 - When two extensions provide the same name, the first wins, and fi says which one was left out.
-- The hooks apply to these tools too.
+- The hooks and the [output limit](#output-limits) apply to these tools too.
 - A cancel waits for the tool to return, so that it leaves nothing running. The shell is free meanwhile, so the user can run a command.
-- The list is stored when a session starts, like the rest of what is [sent first](#append-only). What runs is what the extensions provide now: a tool that has gone away answers that it is unknown. From step 11 on, a tool that appears or goes away later is a `Tools` entry; until then, the model of a stored session does not learn of it.
+- The list is stored when a session starts, like the rest of what is [sent first](#append-only). What runs is what the extensions provide now: a tool that has gone away answers that it is unknown, or gives its place back to that of fi. From step 11 on, a tool that appears or goes away later is a `Tools` entry; until then, the model of a stored session does not learn of it.
 
 ## pi extensions
 

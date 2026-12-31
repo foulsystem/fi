@@ -25,7 +25,7 @@ pub struct Tool {
 /// What a tool of an extension gets.
 #[derive(Debug, Clone)]
 pub struct ToolCall {
-    /// The call. Its input is as the model wrote it: nothing has checked it.
+    /// The call. Its input is a JSON object, and nothing has checked its fields.
     pub call: Call,
     /// Turns true when the user cancels.
     pub cancel: Cancel,
