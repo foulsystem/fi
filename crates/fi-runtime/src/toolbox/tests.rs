@@ -563,7 +563,7 @@ async fn the_file_tools_take_paths_from_the_directory_of_the_session() {
         assert_eq!(read, [text("lines 2-2 of 2"), text("2\n")]);
         assert_eq!(fs::read_to_string(cwd.join(file)).unwrap(), "one\n2\n");
     }
-    fs::write(cwd.join("image"), "GIF89a").unwrap();
+    fs::write(cwd.join("image"), "GIF89a\x01\0\x01\0\0\0\0").unwrap();
     let image = tools
         .run(&call("c", "read", r#"{"path":"image"}"#), &cancel)
         .await;
@@ -571,7 +571,7 @@ async fn the_file_tools_take_paths_from_the_directory_of_the_session() {
         image.content,
         [Content::Media {
             mime: "image/gif".to_owned(),
-            data: "R0lGODlh".to_owned()
+            data: "R0lGODlhAQABAAAAAA==".to_owned()
         }]
     );
     let (failed, said) = answer(&tools, &call("c", "read", r#"{"path":"none"}"#), &cancel).await;

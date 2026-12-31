@@ -154,7 +154,7 @@ async fn a_known_file_that_became_an_image_is_written_once_read() {
     let tools = scratch.tools();
     let write = json!({"path": "a", "content": "mine\n"});
     run(&tools, "write", write.clone()).await;
-    fs::write(scratch.0.join("cwd/a"), b"\x89PNG\r\n\x1a\n\0").unwrap();
+    fs::write(scratch.0.join("cwd/a"), b"GIF89a\x01\0\x01\0\0\0\0").unwrap();
     assert!(run(&tools, "write", write.clone()).await.failed);
     assert!(!run(&tools, "read", json!({"path": "a"})).await.failed);
     assert!(!run(&tools, "write", write).await.failed);

@@ -14,6 +14,7 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use imagesize::{ImageError, ImageSize};
 use similar::{Algorithm, DiffOp, capture_diff_slices};
 
 use crate::{
@@ -29,6 +30,12 @@ const LEAST_SKIPPED: usize = 5;
 pub(crate) const MOST_TEXT: u64 = 64 * 1024 * 1024;
 /// The largest image: 10 MB in base64, the most the API takes.
 const MOST_IMAGE: u64 = 7_500_000;
+/// The most pixels of a side of an image. The API takes 8000, but not when a request has more than
+/// 20 images, those of earlier turns included. An entry is never changed, so an image over the
+/// lower limit would block the session once there are that many.
+const MOST_PIXELS: usize = 3000;
+/// The side to which Claude scales down a larger image.
+const SCALED_TO: usize = 2576;
 /// The largest PDF.
 const MOST_PDF: u64 = 20_000_000;
 /// The number of bytes that tell the type of a file.
@@ -91,6 +98,29 @@ pub enum ReadError {
     ImageSize {
         /// The file.
         path: PathBuf,
+    },
+    /// An image with too many pixels for the API.
+    #[error(
+        "{} is {width} x {height} px, and the limit is {MOST_PIXELS} px a side: read a crop, or a \
+         copy of at most {SCALED_TO} px a side",
+        path.display()
+    )]
+    ImagePixels {
+        /// The file.
+        path: PathBuf,
+        /// Its width.
+        width: usize,
+        /// Its height.
+        height: usize,
+    },
+    /// An image that does not say its size, which the API would refuse.
+    #[error("{} is a broken image: its size cannot be read", path.display())]
+    ImageHeader {
+        /// The file.
+        path: PathBuf,
+        /// Why.
+        #[source]
+        source: ImageError,
     },
     /// A PDF too large for the API.
     #[error("{} is a PDF over the limit of 20 MB", path.display())]
@@ -201,6 +231,19 @@ pub(crate) fn of(
                 path: path.to_owned(),
             });
         }
+        if mime != PDF {
+            let size = dimensions(&bytes).map_err(|source| ReadError::ImageHeader {
+                path: path.to_owned(),
+                source,
+            })?;
+            if size.width.max(size.height) > MOST_PIXELS {
+                return Err(ReadError::ImagePixels {
+                    path: path.to_owned(),
+                    width: size.width,
+                    height: size.height,
+                });
+            }
+        }
         return Ok(Contents::Media {
             mime,
             data: STANDARD.encode(bytes),
@@ -216,6 +259,15 @@ pub(crate) fn of(
         limit.map_or(usize::MAX, NonZeroUsize::get),
         known,
     )
+}
+
+/// The size of an image, of which no side is 0.
+fn dimensions(bytes: &[u8]) -> Result<ImageSize, ImageError> {
+    let size = imagesize::blob_size(bytes)?;
+    if size.width == 0 || size.height == 0 {
+        return Err(ImageError::CorruptedImage);
+    }
+    Ok(size)
 }
 
 /// The type of an image or a PDF that starts with `head`.

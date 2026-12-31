@@ -14,7 +14,7 @@ One binary, no required runtime dependency, built from a workspace of small crat
 | `fi-anthropic` | the Messages API, `fi login`, everything specific to Claude | `fi-core` | `anthropic` |
 | `fi-store` | projects, sessions, entries, and what they cost, in SQLite | `fi-core` | `diesel` |
 | `fi-nu` | the embedded Nushell engine: run, cancel, NUON | nothing | `nu-*` |
-| `fi-tools` | `read`, `edit`, `write`, and which lines of a file the model has seen | nothing | `similar`, `tempfile`, `base64` |
+| `fi-tools` | `read`, `edit`, `write`, and which lines of a file the model has seen | nothing | `similar`, `tempfile`, `base64`, `imagesize` |
 | `fi-extension` | the [hooks](#extensions) of an extension, and fi's own extensions, one module each; the first is `rtk` | `fi-core` | `tokio` (`process`) |
 | `fi-compaction` | the compacted view, one module per algorithm | nothing | none |
 | `fi-runtime` | a working session: system prompt, built-in tools, `recall`, when to compact | all above except `fi-anthropic` | `git2`, `globset`, `ignore`, `serde-saphyr` |
@@ -750,7 +750,7 @@ A relative path starts at the session's directory, whatever `cd` did in `nu`. A 
 
 The web tools need an Anthropic credential, whichever provider runs the session. The side model is asked to call the web tool, not forced to, because the newest models may not accept a forced choice; a reply without a web result is an error. The output limit below applies to pages too, so a long page costs the main model at most 8 KiB until it reads more from the saved file.
 
-PDFs need no `read_pdf` tool: Claude reads them directly. `read` refuses a file over the API's size limit. If the API still rejects one, every later request would fail too, so the way out is to branch from the entry before it.
+PDFs need no `read_pdf` tool: Claude reads them directly. `read` refuses a file over the API's size limit, an image over [3,000 px](docs/THINKING.md#the-size-of-images) a side, and one whose size cannot be read. If the API still rejects one, every later request would fail too, so the way out is to branch from the entry before it.
 
 **`read`** returns two texts: a line such as `lines 1-310 of 900, continue at offset 311`, then whole lines, up to 16 KiB. The file itself is the full copy.
 
