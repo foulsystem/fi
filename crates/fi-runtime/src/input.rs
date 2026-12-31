@@ -76,15 +76,21 @@ impl Input {
             WRITE => write,
             _ => return Err(InputError::Unknown(tool.to_owned())),
         };
-        let mut fields: Fields = serde_json::from_str(input).map_err(InputError::Object)?;
-        // What the SDK gives for a streamed input that is not JSON.
-        if fields.len() == 1 && fields.contains_key("INVALID_JSON") {
-            return Err(InputError::Json);
-        }
+        let mut fields = fields(input)?;
         let input = take(&mut fields)?;
         nothing_left(&fields)?;
         Ok(input)
     }
+}
+
+/// The fields of `input`, that of any tool.
+pub(crate) fn fields(input: &str) -> Result<Fields, InputError> {
+    let fields: Fields = serde_json::from_str(input).map_err(InputError::Object)?;
+    // What the SDK gives for a streamed input that is not JSON.
+    if fields.len() == 1 && fields.contains_key("INVALID_JSON") {
+        return Err(InputError::Json);
+    }
+    Ok(fields)
 }
 
 fn nu(fields: &mut Fields) -> Result<Input, InputError> {

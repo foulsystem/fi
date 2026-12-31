@@ -7,7 +7,9 @@
 use std::{
     error::Error,
     fs::File,
-    future, io, iter,
+    future,
+    io::{self, Write as _},
+    iter, mem,
     ops::Range,
     os::unix::fs::OpenOptionsExt as _,
     path::{Path, PathBuf},
@@ -19,7 +21,7 @@ use std::{
 };
 
 use fi_core::{Call, Cancel, Content, Effect, Entry, Lines, Part, ToolOutput, ToolSpec, Tools};
-use fi_extension::{Extensions, ToolCall};
+use fi_extension::{Extensions, Tool, ToolCall};
 use fi_nu::{Ended, Nu, NuError};
 use fi_store::{Checkout, Session};
 use fi_tools::{Changed, Contents, EditError, LineCount, Looks, ReadError, Shown, WriteError};
@@ -28,9 +30,9 @@ use tokio::{sync::Mutex, time};
 
 use crate::{
     git::{Review, ReviewError, Workspace},
-    input::{EDIT, Input, InputError, NU, READ, TIMEOUT, WRITE},
+    input::{self, EDIT, Input, InputError, NU, READ, TIMEOUT, WRITE},
     messages::{TOLD, UserCommand},
-    output::limited,
+    output::{WHOLE, limited},
 };
 
 /// The size of the output above which a command is stopped, so that it cannot fill the disk.
@@ -83,7 +85,8 @@ pub struct ToolList {
 }
 
 /// The tools of fi, then those of `extensions`. One named like a tool of fi takes its place, and
-/// of two extensions with the same name the first has it.
+/// of two extensions with the same name the first has it. The case of a name does not count, as
+/// with a login the names are matched without it.
 ///
 /// # Errors
 ///
@@ -96,7 +99,7 @@ pub fn tools(extensions: &Extensions) -> Result<ToolList, serde_json::Error> {
     for (extension, tool) in extensions.tools() {
         let name = &tool.spec.name;
         let mut listed = specs.iter_mut().zip(&mut owners);
-        match listed.find(|one| one.0.name == *name) {
+        match listed.find(|one| one.0.name.eq_ignore_ascii_case(name)) {
             Some((_, &mut Some(first))) => clashes.push(format!(
                 "tool not used: `{name}` of {extension}: {first} has one"
             )),
@@ -268,6 +271,43 @@ impl Toolbox {
             checkout: session.checkout(),
             new_shell: AtomicBool::new(resumed),
         })
+    }
+
+    /// Runs `tool`, that of an extension. Its texts are cut as an output of `nu` is.
+    async fn provided(
+        &self,
+        tool: &Tool,
+        call: &Call,
+        cancel: &Cancel,
+    ) -> Result<ToolOutput, ToolError> {
+        input::fields(call.input.get())?;
+        let mut output = (tool.run)(ToolCall {
+            call: call.clone(),
+            cancel: cancel.clone(),
+            session: self.session,
+        })
+        .await;
+        for content in &mut output.content {
+            if let Content::Text(ref mut text) = *content {
+                *text = self.cut(mem::take(text));
+            }
+        }
+        Ok(output)
+    }
+
+    /// `text` as an output of `nu` is sent: a long one is saved, and only its ends are kept.
+    pub(crate) fn cut(&self, text: String) -> String {
+        if u64::try_from(text.len()).is_ok_and(|length| length <= WHOLE) {
+            return text;
+        }
+        let cut = || -> Result<String, ToolError> {
+            let (path, mut file) = create_output(&self.directory)?;
+            file.write_all(text.as_bytes())
+                .and_then(|()| limited(&path))
+                .map_err(|source| ToolError::Output { path, source })
+        };
+        // Better long than lost.
+        cut().unwrap_or(text)
     }
 
     /// Asks git what is checked out, which the entries stored from now on say.
@@ -541,23 +581,16 @@ impl Tools for Toolbox {
     }
 
     async fn run(&self, call: &Call, cancel: &Cancel) -> ToolOutput {
-        let output = if let Some(tool) = self.extensions.tool(&call.name) {
-            (tool.run)(ToolCall {
-                call: call.clone(),
-                cancel: cancel.clone(),
-                session: self.session,
-            })
-            .await
-        } else {
-            self.call(call, cancel)
-                .await
-                .unwrap_or_else(|error| reply(explain(&error), true))
+        let provided = self.extensions.tool(&call.name);
+        let output = match provided {
+            Some(tool) => self.provided(tool, call, cancel).await,
+            None => self.call(call, cancel).await,
         };
-        // `read` changes nothing.
-        if call.name != READ {
+        // The `read` of fi changes nothing.
+        if provided.is_some() || call.name != READ {
             self.look().await;
         }
-        output
+        output.unwrap_or_else(|error| reply(explain(&error), true))
     }
 
     fn seen(&self, call: &Call, output: &ToolOutput) {

@@ -4,7 +4,7 @@
 
 //! Tools that extensions provide.
 
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{fs, path::Path, sync::Arc, time::Duration};
 
 use fi_core::{Call, Content, Effect, Effort, ToolOutput, ToolSpec, Tools as _};
 use fi_extension::{Extension, Extensions, Tool, ToolCall, hook};
@@ -16,6 +16,7 @@ use super::{Scratch, call, nu, shown::shown};
 use crate::{
     Extended, NewSession, Trust, Workspace,
     git::tests::Repositories,
+    output::saved_at,
     toolbox::{Toolbox, cancelled, reply, tools},
 };
 
@@ -73,15 +74,22 @@ fn provided_tools_come_after_those_of_fi_or_in_their_place() {
         provides("b", "web"),
         provides("c", "web"),
         provides("d", "edit"),
+        provides("e", "Read"),
+        provides("f", "Web"),
     ]);
     let list = tools(&extensions).unwrap();
-    assert_eq!(names(&list.specs), ["nu", "read", "edit*", "write", "web*"]);
+    assert_eq!(
+        names(&list.specs),
+        ["nu", "Read*", "edit*", "write", "web*"]
+    );
     assert_eq!(
         list.clashes,
         [
             "a replaces the tool `edit`",
             "tool not used: `web` of c: b has one",
             "tool not used: `edit` of d: a has one",
+            "e replaces the tool `Read`",
+            "tool not used: `Web` of f: b has one",
         ]
     );
 }
@@ -156,6 +164,48 @@ async fn a_provided_tool_learns_of_a_cancel_and_leaves_the_shell_free() {
 }
 
 #[tokio::test]
+async fn a_long_text_of_a_provided_tool_is_cut_and_saved() {
+    let scratch = Scratch::new("provided-long");
+    let says = |asked: ToolCall| async move {
+        let length = asked
+            .call
+            .input
+            .get()
+            .trim_matches(['{', '}', '"', ':', '1']);
+        reply("x".repeat(length.parse().unwrap()), false)
+    };
+    let tools = scratch.extended(Extension {
+        tools: vec![Tool::new(spec("long"), says)],
+        ..Extension::default()
+    });
+    let (_sender, cancel) = watch::channel(false);
+    let whole = tools
+        .run(&call("c", "long", r#"{"8192":1}"#), &cancel)
+        .await;
+    assert_eq!(text(&whole), "x".repeat(8192));
+    let long = tools
+        .run(&call("c", "long", r#"{"8193":1}"#), &cancel)
+        .await;
+    let path = saved_at(text(&long)).unwrap();
+    assert_eq!(fs::read_to_string(path).unwrap(), "x".repeat(8193));
+}
+
+#[tokio::test]
+async fn a_provided_tool_does_not_run_without_a_json_object() {
+    let scratch = Scratch::new("provided-json");
+    let tools = scratch.extended(provides("a", "web"));
+    let (_sender, cancel) = watch::channel(false);
+    for (input, why) in [
+        (r#"{"INVALID_JSON":"{"}"#, "not valid JSON"),
+        ("1", "not a JSON object"),
+    ] {
+        let output = tools.run(&call("c", "web", input), &cancel).await;
+        assert!(output.failed);
+        assert!(text(&output).contains(why), "{output:?}");
+    }
+}
+
+#[tokio::test]
 async fn nothing_is_learned_from_a_tool_that_replaces_one_of_fi() {
     let scratch = Scratch::new("provided-learn");
     let input = json!({"path": "a", "content": "one\n"}).to_string();
@@ -183,11 +233,12 @@ async fn git_is_asked_after_a_provided_tool() {
     let session = store
         .create(&app, "system", &[], &Places::default())
         .unwrap();
-    let extensions = Arc::new(Extensions(vec![provides("a", "web")]));
+    // Also after one that takes the place of the `read` of fi, which changes nothing.
+    let extensions = Arc::new(Extensions(vec![provides("a", "read")]));
     let (fi, workspace) = (Path::new("fi"), scratch.workspace("app"));
     let tools = Toolbox::new(&session, fi, workspace, extensions, false, true).unwrap();
     let (_sender, cancel) = watch::channel(false);
-    tools.run(&call("c", "web", "{}"), &cancel).await;
+    tools.run(&call("c", "read", "{}"), &cancel).await;
     assert_eq!(
         session.checkout().current().unwrap().subject,
         "first commit"
