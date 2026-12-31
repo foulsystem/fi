@@ -14,7 +14,7 @@ rapx_nightly := "nightly-2026-10-26"
 rapx_rev := "8d9d0a2f0389f48891b9e8bd3321a70a932e2e90"
 
 # The digest of `rust:<toolchain>-slim-trixie`, which `just gungraun` and `just tui` run in.
-trixie_digest := "sha256:bdf548b9314415469f081d13981d641e7720fb716ca288af2006993cdf8fd819"
+trixie_digest := "sha256:80ef3a39857119e38e07dec5b547e64e0834a0454a94786fd3b4addf82d18f97"
 
 # List the recipes.
 default:
