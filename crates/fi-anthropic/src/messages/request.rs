@@ -15,12 +15,13 @@ use anthropic::{
             BetaBase64ImageSource, BetaBase64ImageSourceMediaType, BetaBase64PdfSource,
             BetaCacheControl, BetaCacheControlEphemeral, BetaCacheControlEphemeralTtl,
             BetaContentBlock, BetaContentBlockParam, BetaDiagnosticsParam, BetaEffortLevel,
-            BetaImageBlockParam, BetaMessage, BetaMessageParam, BetaOutputConfig,
-            BetaRequestDocumentBlock, BetaStopReason, BetaSystemMessageOutputConfig,
-            BetaSystemMessageParam, BetaSystemMessageParamContentBlock, BetaTextBlockParam,
-            BetaThinkingConfigAdaptive, BetaThinkingConfigParam, BetaThinkingDisplayMode, BetaTool,
-            BetaToolInputSchema, BetaToolResultBlockParam, BetaToolResultBlockParamContentItem,
-            BetaToolUseBlockParam, MessageCreateParams, MessageCreateSystem,
+            BetaFallbacksParam, BetaImageBlockParam, BetaMessage, BetaMessageParam,
+            BetaOutputConfig, BetaRequestDocumentBlock, BetaStopReason,
+            BetaSystemMessageOutputConfig, BetaSystemMessageParam,
+            BetaSystemMessageParamContentBlock, BetaTextBlockParam, BetaThinkingConfigAdaptive,
+            BetaThinkingConfigParam, BetaThinkingDisplayMode, BetaTool, BetaToolInputSchema,
+            BetaToolResultBlockParam, BetaToolResultBlockParamContentItem, BetaToolUseBlockParam,
+            MessageCreateParams, MessageCreateSystem,
         },
     },
 };
@@ -28,6 +29,7 @@ use std::mem;
 
 use fi_core::{Compaction, Content, Effort, Entry, Part, Request, ToolResult, ToolSpec};
 
+use super::response;
 use crate::{AnthropicError, CacheLifetime, Credential, claude_code, models};
 
 /// The longest response asked for.
@@ -69,9 +71,7 @@ pub(crate) fn params(
                         continue;
                     }
                     previous = Nullable::Some(message.id.clone());
-                    message.content.retain(|block| {
-                        !matches!(*block, BetaContentBlock::Text(ref text) if text.text.is_empty())
-                    });
+                    message.content = sent_back(message.content);
                     if !message.content.is_empty() {
                         messages.push(message.into());
                     }
@@ -119,6 +119,7 @@ pub(crate) fn params(
         Credential::Key => Vec::new(),
         Credential::Login => claude_code::betas(),
     };
+    betas.push(AnthropicBeta::ServerSideFallback2026_07_01);
     if !one_effort {
         betas.push(AnthropicBeta::MidConversationOutputConfig2026_07_01);
     }
@@ -126,6 +127,8 @@ pub(crate) fn params(
         .system(system(credential, request, shared))
         .tools(tools)
         .betas(betas)
+        // After a refusal, Anthropic picks another model by the kind of refusal.
+        .fallbacks(BetaFallbacksParam::Default)
         // Readable, so that the user can follow it.
         .thinking(BetaThinkingConfigParam::Adaptive(
             BetaThinkingConfigAdaptive::new().display(BetaThinkingDisplayMode::Summarized),
@@ -137,6 +140,23 @@ pub(crate) fn params(
         params = params.output_config(BetaOutputConfig::new().effort(effort_level(level)));
     }
     Ok(params)
+}
+
+/// What the API takes back of a response. Of a model that declined, that is only the texts. The
+/// `fallback` blocks keep their places, which tell the API whose the thinking is.
+fn sent_back(mut content: Vec<BetaContentBlock>) -> Vec<BetaContentBlock> {
+    let answer = content.split_off(response::handover(&content));
+    content.retain(|block| {
+        !matches!(
+            block.kind(),
+            "thinking" | "redacted_thinking" | "connector_text" | "tool_use"
+        )
+    });
+    content.extend(answer);
+    content.retain(
+        |block| !matches!(*block, BetaContentBlock::Text(ref text) if text.text.is_empty()),
+    );
+    content
 }
 
 /// The effort of the next response of `model`: the last one of `entries`, as it is sent.

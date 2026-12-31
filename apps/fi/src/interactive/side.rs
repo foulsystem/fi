@@ -109,6 +109,7 @@ fn news(event: Event) -> Option<SideNews> {
         | Event::Usage(_)
         | Event::Compacted { .. }
         | Event::CacheMiss { .. }
+        | Event::Fallback { .. }
         | Event::Refused { .. } => None,
     }
 }

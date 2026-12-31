@@ -53,6 +53,11 @@ impl Screen {
                 self.end_line()?;
                 eprintln!("cache lost: {reason}, about {tokens} tokens");
             }
+            Event::Fallback { from, to, category } => {
+                self.end_line()?;
+                let category = category.as_deref().unwrap_or("no category");
+                eprintln!("{from} declined ({category}), {to} goes on");
+            }
             Event::Refused {
                 category,
                 explanation,

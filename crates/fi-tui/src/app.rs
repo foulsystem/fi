@@ -433,6 +433,10 @@ impl App {
             Event::CacheMiss { reason, tokens } => {
                 self.notice(format!("cache lost: {reason}, about {tokens} tokens"));
             }
+            Event::Fallback { from, to, category } => {
+                let category = category.as_deref().unwrap_or("no category");
+                self.notice(format!("{from} declined ({category}), {to} goes on"));
+            }
             Event::Refused {
                 category,
                 explanation,

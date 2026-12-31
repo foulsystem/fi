@@ -92,6 +92,7 @@ fn told(mut shown: UnboundedReceiver<Event>) -> (Vec<String>, Vec<u64>) {
             | Event::Ran(_)
             | Event::Usage(_)
             | Event::CacheMiss { .. }
+            | Event::Fallback { .. }
             | Event::Refused { .. }
             | Event::Compacted { .. } => {}
         }

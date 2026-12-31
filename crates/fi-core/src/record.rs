@@ -16,7 +16,8 @@ use crate::{
     entry::{CallId, Effort, Entry, ProviderId},
 };
 
-/// One request to a provider, whether it gave a response or not.
+/// One request to a provider, whether it gave a response or not. A model that declined before
+/// another one went on has a try of its own, with the times of their one request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Try {
     /// Who was asked.
@@ -39,7 +40,7 @@ pub struct Try {
     pub answered_by: Option<String>,
     /// What the provider calls the request.
     pub request_id: Option<String>,
-    /// What it used, as far as the provider announced it.
+    /// What it used, as far as the provider announced it. None too when it is not billed.
     pub tokens: Option<Tokens>,
     /// Why the provider's cache was not read in full.
     pub cache_miss: Option<CacheMiss>,
@@ -223,12 +224,30 @@ pub struct Running<'a> {
     pub record: Try,
 }
 
-impl Drop for Running<'_> {
-    fn drop(&mut self) {
-        self.record.duration = self.started.elapsed();
-        let record = self.record.clone();
+impl Running<'_> {
+    /// Keeps a try for `model`, which declined within this request and used `tokens`. It comes
+    /// before the try of the model that answered.
+    pub fn declined(&self, model: String, tokens: Option<Tokens>) {
+        self.keep(Try {
+            ended: Ok(Stop::Refusal),
+            answered_by: Some(model),
+            tokens,
+            first_token: None,
+            cache_miss: None,
+            ..self.record.clone()
+        });
+    }
+
+    fn keep(&self, mut record: Try) {
+        record.duration = self.started.elapsed();
         let mut tries = self.tries.0.lock().unwrap_or_else(PoisonError::into_inner);
         tries.push(record);
+    }
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        self.keep(self.record.clone());
     }
 }
 

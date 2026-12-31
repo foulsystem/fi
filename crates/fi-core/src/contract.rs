@@ -213,6 +213,15 @@ pub enum Event {
         /// About how many tokens were sent again.
         tokens: u64,
     },
+    /// A model declined, and another one goes on with the response. What was shown stays.
+    Fallback {
+        /// The model that declined.
+        from: String,
+        /// The one that goes on.
+        to: String,
+        /// The kind of request it declined, in the provider's words.
+        category: Option<String>,
+    },
     /// The provider declined to answer, and may say why.
     Refused {
         /// The kind of request it declined, in the provider's words.
