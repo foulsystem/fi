@@ -39,7 +39,11 @@ def _recall_entry [entry: record, skipped: list] {
         {role: "effort", text: $entry.effort}
     } else if $entry.report? != null {
         let report = $entry.report
-        {role: "report", text: $"session ($report.session): ($report.task)\n($report.text)"}
+        let ended = match $report.ended {
+            {failed: $why} => $"failed \(($why)\)"
+            $ended => $ended
+        }
+        {role: "report", text: $"session ($report.session), ($ended): ($report.task)\n($report.text)"}
     } else {
         {role: "compaction", text: ($entry.compaction.view? | default "[native]")}
     }
@@ -99,7 +103,7 @@ def recall [query: any, --all] {
     } | flatten
     let matches = $entries
         | each {|entry| _recall_entry $entry $searches }
-        | where role in ["user" "assistant" "output"]
+        | where role in ["user" "assistant" "output" "report"]
         | where text =~ ('(?im)' + $query)
     if ($matches | is-empty) {
         return $"no entry matches ($query)"

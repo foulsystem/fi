@@ -15,7 +15,7 @@ use std::{
 
 use fi_core::{CallId, Compaction, Content, Entry, Part, Preamble, ToolResult};
 use fi_nu::{TABLE_BYTES, Table, TableError};
-use fi_store::{Record, estimated_tokens};
+use fi_store::{Child, Record, estimated_tokens};
 
 use crate::{compact, input::Input, output, toolbox};
 
@@ -86,13 +86,18 @@ fn calls(context: &[Record]) -> HashMap<&CallId, (&str, &str)> {
         .collect()
 }
 
-/// What fills the context at the end of `history`, a whole session whose requests start with
-/// `preamble`, and what a compaction under `limit` would leave of it.
+/// What fills the context at the end of `history`, a whole session with these `children` whose
+/// requests start with `preamble`, and what a compaction under `limit` would leave of it.
 ///
 /// Each piece is estimated from its bytes, and all are scaled so that those up to the last
 /// response are what the provider counted for it.
 #[must_use]
-pub fn filled(preamble: Preamble<'_>, history: &[Record], limit: u64) -> Filled {
+pub fn filled(
+    preamble: Preamble<'_>,
+    history: &[Record],
+    children: &[Child],
+    limit: u64,
+) -> Filled {
     let sent = context(history);
     let tools: usize = preamble
         .tools
@@ -157,7 +162,8 @@ pub fn filled(preamble: Preamble<'_>, history: &[Record], limit: u64) -> Filled 
     let answered = response.is_some();
     Filled {
         rows: rows(pieces),
-        compaction: answered.then(|| estimated_tokens(compact::stored(history, &[], limit).len())),
+        compaction: answered
+            .then(|| estimated_tokens(compact::stored(history, children, limit).len())),
     }
 }
 

@@ -347,8 +347,8 @@ impl Link {
         let sent = self.last_sent(model);
         let compacted = if limits.passed(context, sent, SystemTime::now()) {
             let snapshot = self.store.snapshot(self.session)?;
-            let history = &snapshot.history;
-            fi_runtime::filled(snapshot.preamble(), history, limits.limit).compaction
+            let (history, children) = (&snapshot.history, &snapshot.children);
+            fi_runtime::filled(snapshot.preamble(), history, children, limits.limit).compaction
         } else {
             None
         };
@@ -522,7 +522,8 @@ impl Link {
     fn context(&self) {
         let limit = self.limits(&self.footer.model).limit;
         let update = self.store.snapshot(self.session).map(|snapshot| {
-            let filled = fi_runtime::filled(snapshot.preamble(), &snapshot.history, limit);
+            let (history, children) = (&snapshot.history, &snapshot.children);
+            let filled = fi_runtime::filled(snapshot.preamble(), history, children, limit);
             let rows = filled.rows.into_iter().map(|share| ContextRow {
                 name: share.name,
                 tokens: share.tokens,

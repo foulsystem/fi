@@ -233,7 +233,7 @@ The `XDG_*` variables move them. fi creates its data and state directories with 
 
 **One process per session.** A prompt holds an exclusive lock on `lock` (`std::fs::File::try_lock`) from before it reads the context until its last append. A second process fails at once with `session 42 is in use`. The system releases the lock when a process dies, so `kill -9` leaves nothing to clean up. Reading with `fi entries` takes no lock, so that `recall` can run inside a prompt.
 
-**Deletion.** `fi rm <id>` takes the lock, and those of its children, then deletes the session from the [store](#storage), and its directory last, so that an interrupted one can be run again. Nothing else deletes outputs, since stored entries name those files.
+**Deletion.** `fi rm <id>` takes the lock, and those of its children, then deletes each child, directory first, so that its row is there to find it again, and the session itself, directory last. An interrupted deletion can therefore be run again. Nothing else deletes outputs, since stored entries name those files.
 
 **API keys stay out of commands.** `fi` removes `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` from the environment it gives to Nushell, MCP servers and extensions. This prevents accidents, such as a command that prints its environment. It does not stop a hostile command, which runs as the user and can read `auth.json`.
 
@@ -970,7 +970,7 @@ fi rm 42                       delete a session
 fi acp                         serve an editor
 ```
 
-fi prints the session's number when it starts. Without a prompt, a session continues only if its last entry waits for the model, a `User` or a `Results`. Otherwise fi says that there is nothing to resume and changes nothing.
+fi prints the session's number when it starts. Without a prompt, a session continues only if its last entry waits for the model, a `User`, a `Results` or a `Report`. Otherwise fi says that there is nothing to resume and changes nothing.
 
 A continued session keeps its stored system prompt, tools, directory, effort and model: that of its last response. `config.toml` gives the model and the effort of new sessions. An imported session keeps its effort, but has the model of `config.toml` until fi first answers in it, since its last model may be gone or of another provider.
 
