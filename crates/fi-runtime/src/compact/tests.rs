@@ -13,8 +13,8 @@ use std::{
 };
 
 use fi_core::{
-    Call, CallId, Compaction, Content, Effort, Entry, Events, Journal as _, Origin, Outcome, Part,
-    Provider, ProviderId, Request, Stop, ToolResult, Turn, Usage,
+    Call, CallId, Compaction, Content, Effort, Ended, Entry, Events, Journal as _, Origin, Outcome,
+    Part, Provider, ProviderId, Report, Request, Stop, ToolResult, Turn, Usage,
 };
 use fi_extension::Extensions;
 use fi_store::{Places, Record, Session, Store};
@@ -145,6 +145,64 @@ fn between_calls_the_view_has_the_latest_results_and_no_older_one() {
     let answered = view(&records(entries), 4096);
     assert!(!answered.contains("output"), "{answered}");
     assert!(answered.ends_with("\nDone.\n"), "{answered}");
+}
+
+#[test]
+fn a_report_that_was_answered_leaves_its_heading() {
+    let report = |session, said: &str| {
+        Entry::Report(Report {
+            session,
+            entry: 9,
+            task: "Look".to_owned(),
+            ended: Ended::Done,
+            text: said.to_owned(),
+        })
+    };
+    let mut entries = calls();
+    entries.extend([report(7, "Found."), report(8, "Nothing.")]);
+    // Neither the last results nor the reports were answered.
+    let unread = view(&records(entries.clone()), 4096);
+    for said in [
+        "status",
+        "session 7, done: Look\n\nFound.",
+        "session 8, done: Look\n\nNothing.",
+    ] {
+        assert!(unread.contains(said), "{said}: {unread}");
+    }
+    entries.push(assistant(Vec::new(), 9));
+    entries.push(report(7, "More."));
+    let answered = view(&records(entries), 4096);
+    for (said, kept) in [
+        ("status", false),
+        ("Found.", false),
+        ("Nothing.", false),
+        ("session 8, done: Look\n", true),
+        ("session 7, done: Look\n\nMore.", true),
+    ] {
+        assert_eq!(answered.contains(said), kept, "{said}: {answered}");
+    }
+}
+
+#[test]
+fn a_compaction_says_which_sessions_were_started() {
+    let (mut session, tools, dir) = scratch("children");
+    session.append(&Entry::User(vec![text("go")])).unwrap();
+    session.append(&assistant(vec![call("a")], 9)).unwrap();
+    let store = Store::open(&dir).unwrap();
+    let call = session.head().unwrap().unwrap();
+    let mut child = store
+        .create_child(call, &dir, "system", &[], &Places::default())
+        .unwrap();
+    child
+        .append(&Entry::User(vec![text("Look\nclosely")]))
+        .unwrap();
+    let (events, _shown) = mpsc::unbounded_channel();
+    super::now(&mut session, &tools, 200_000, &events).unwrap();
+    let context = session.context().unwrap();
+    let view = view_of(&context[0]);
+    let listed = format!("\n- session {}: Look\n\n#1 user\n", child.id());
+    assert!(view.contains(&listed), "{view}");
+    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]

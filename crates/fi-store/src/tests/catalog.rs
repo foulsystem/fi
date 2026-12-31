@@ -4,7 +4,10 @@
 
 //! The models, their prices and what a session costs.
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{
+    path::Path,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use fi_core::{
     Compaction, Cost, Entry, Journal as _, Model, Money, Price, ProviderId, Quota, Stop, Tokens,
@@ -13,7 +16,7 @@ use fi_core::{
 use serde_json::value::RawValue;
 
 use super::{Scratch, create, text};
-use crate::{ListedModel, Store};
+use crate::{ListedModel, Places, Store};
 
 /// A price of the model `m` from `valid_from` for a prompt above `above`, with `input`
 /// millionths of a dollar for a million tokens of it and nothing for the rest.
@@ -191,6 +194,32 @@ fn both_credentials_of_a_session_count_and_removing_it_removes_them() {
     assert_eq!(store.cost(id).unwrap(), priced(11, 2, 0));
     scratch.store().remove(id).unwrap();
     assert_eq!(store.cost(id).unwrap(), Cost::default());
+}
+
+#[test]
+fn a_session_costs_what_those_below_it_cost_too() {
+    let scratch = Scratch::new("cost-below");
+    let store = scratch.store();
+    store.set_prices("p", &[price(0, 0, 1_000_000)]).unwrap();
+    let mut ids = Vec::new();
+    let mut session = scratch.session();
+    for spent in [1, 10, 100] {
+        session.append(&text("go")).unwrap();
+        session
+            .tries(&[request("m", 1, tokens(spent))], false)
+            .unwrap();
+        ids.push(session.id());
+        let call = session.head().unwrap().unwrap();
+        // Back to before the call: a branch that was left was paid for as well.
+        session.branch(None).unwrap();
+        session = scratch
+            .store()
+            .create_child(call, Path::new("/tmp"), "system", &[], &Places::default())
+            .unwrap();
+    }
+    for (id, spent) in ids.into_iter().zip([111, 110, 100]) {
+        assert_eq!(store.cost(id).unwrap().spent, Money(spent), "{id}");
+    }
 }
 
 #[test]

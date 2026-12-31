@@ -101,6 +101,9 @@ pub(crate) fn params(
                 push_user(&mut messages, blocks(&[Content::Text(view.clone())])?);
             }
             Entry::Compaction(Compaction::Native { .. }) => return Err(AnthropicError::Compaction),
+            Entry::Report(ref report) => {
+                push_user(&mut messages, blocks(&[Content::Text(report.to_string())])?);
+            }
         }
     }
     // Other sessions read these, long after this one: the hour is worth its price for so little.
@@ -219,7 +222,11 @@ fn first_user_text(entries: &[Entry]) -> &str {
             }
             Entry::Results(_) => Some(""),
             Entry::Compaction(Compaction::View(ref view)) if !view.is_empty() => Some(view),
-            Entry::Compaction(_) | Entry::Assistant { .. } | Entry::Effort(_) => None,
+            // A report follows the call that started its child, so it is never the first.
+            Entry::Compaction(_)
+            | Entry::Assistant { .. }
+            | Entry::Effort(_)
+            | Entry::Report(_) => None,
         })
         .unwrap_or_default()
 }

@@ -18,7 +18,8 @@ pub use contract::{
 };
 
 pub use entry::{
-    Call, CallId, Compaction, Content, Effort, Entry, Origin, Part, ProviderId, ToolResult, Usage,
+    Call, CallId, Compaction, Content, Effort, Ended, Entry, Origin, Part, ProviderId, Report,
+    ToolResult, Usage,
 };
 pub use record::{
     CacheMiss, ErrorName, Failure, Foreign, Lines, Quota, Reported, Running, Tokens, ToolRun,

@@ -299,8 +299,9 @@ async fn run(args: Args) -> Result<ExitCode, FiError> {
             }
         }
         Some(Command::Rm { id }) => {
-            open_store(&data_dir()?)?.remove(id)?;
-            eprintln!("deleted session {id}");
+            for removed in open_store(&data_dir()?)?.remove(id)? {
+                eprintln!("deleted session {removed}");
+            }
         }
         Some(Command::Project { change }) => project(change)?,
         Some(Command::Models) => {

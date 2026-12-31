@@ -281,7 +281,7 @@ impl Toolbox {
                 }
                 // The text is no longer in the context.
                 Entry::Compaction(_) => *self.files() = Files::default(),
-                Entry::Effort(_) => {}
+                Entry::Effort(_) | Entry::Report(_) => {}
             }
         }
     }

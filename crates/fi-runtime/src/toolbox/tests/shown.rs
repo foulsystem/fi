@@ -321,7 +321,8 @@ async fn a_prompt_carries_the_notes_after_the_text_which_alone_goes_to_the_hook(
             Entry::Assistant { .. }
             | Entry::Results(_)
             | Entry::Effort(_)
-            | Entry::Compaction(_) => None,
+            | Entry::Compaction(_)
+            | Entry::Report(_) => None,
         })
         .collect();
     assert_eq!(

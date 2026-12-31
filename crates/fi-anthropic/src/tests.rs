@@ -16,9 +16,9 @@ use anthropic::{
     types::beta::messages::BetaMessage,
 };
 use fi_core::{
-    Call, CallId, Cancel, Compaction, Content, Effect, Effort, Entry, Event, Journal, Limits,
-    Origin, Outcome, Part, Preamble, Provider, ProviderId, Request, Stop, ToolOutput, ToolResult,
-    ToolSpec, Tools, Tries, Turn, Usage, UserSide,
+    Call, CallId, Cancel, Compaction, Content, Effect, Effort, Ended, Entry, Event, Journal,
+    Limits, Origin, Outcome, Part, Preamble, Provider, ProviderId, Report, Request, Stop,
+    ToolOutput, ToolResult, ToolSpec, Tools, Tries, Turn, Usage, UserSide,
 };
 use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 use serde_json::{Value, json, value::RawValue};
@@ -307,6 +307,14 @@ async fn every_request_starts_with_the_one_before() {
     let mut journal = session();
     two_calls(&mock, &mut journal).await;
     journal.append(&Entry::Effort(Effort::Low)).unwrap();
+    let report = Report {
+        session: 7,
+        entry: 9,
+        task: "Look".to_owned(),
+        ended: Ended::Done,
+        text: "Found.".to_owned(),
+    };
+    journal.append(&Entry::Report(report)).unwrap();
     mock.push_message_stream(text("msg_3"));
     say(&mock, &echo(), &mut journal, "again").await;
 
@@ -345,6 +353,11 @@ async fn every_request_starts_with_the_one_before() {
     assert_eq!(
         body["messages"][4],
         json!({"role": "system", "content": [], "output_config": {"effort": "low"}})
+    );
+    let read = "report of session 7, done: Look\n\nFound.";
+    assert_eq!(
+        body["messages"][5],
+        json!({"role": "user", "content": [{"type": "text", "text": read}]})
     );
 }
 

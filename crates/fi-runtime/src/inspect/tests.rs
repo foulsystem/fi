@@ -171,7 +171,7 @@ fn each_thing_in_the_context_has_a_row_and_the_largest_comes_first() {
     );
     assert_eq!(
         filled.compaction,
-        Some(estimated_tokens(stored(&history, LIMIT).len()))
+        Some(estimated_tokens(stored(&history, &[], LIMIT).len()))
     );
 }
 

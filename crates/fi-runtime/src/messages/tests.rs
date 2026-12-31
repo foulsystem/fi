@@ -247,6 +247,7 @@ fn shape(entries: &[Entry]) -> Vec<&str> {
             Entry::Results(_) => "results",
             Entry::Effort(_) => "effort",
             Entry::Compaction(_) => "compaction",
+            Entry::Report(_) => "report",
         })
         .collect()
 }
@@ -260,7 +261,8 @@ fn sizes(entries: &[Entry]) -> Vec<usize> {
             Entry::Assistant { .. }
             | Entry::Results(_)
             | Entry::Effort(_)
-            | Entry::Compaction(_) => None,
+            | Entry::Compaction(_)
+            | Entry::Report(_) => None,
         })
         .collect()
 }

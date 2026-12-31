@@ -177,7 +177,11 @@ pub fn resume(
     } else {
         Vec::new()
     };
-    let waits = !unanswered.is_empty() || matches!(last, Some(Entry::User(_) | Entry::Results(_)));
+    let waits = !unanswered.is_empty()
+        || matches!(
+            last,
+            Some(Entry::User(_) | Entry::Results(_) | Entry::Report(_))
+        );
     if effort.is_none() && !waits {
         return Err(ResumeError::Nothing);
     }

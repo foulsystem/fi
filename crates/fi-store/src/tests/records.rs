@@ -19,7 +19,7 @@ use super::{Scratch, create, json, text};
 use crate::Aside;
 
 /// A try that says nothing but how it ended.
-fn made(ended: Result<Stop, Failure>) -> Try {
+pub(super) fn made(ended: Result<Stop, Failure>) -> Try {
     Try {
         provider: ProviderId::new("p"),
         subscription: false,

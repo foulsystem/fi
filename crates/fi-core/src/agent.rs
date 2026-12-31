@@ -416,7 +416,9 @@ mod tests {
             )
             .replace("[Text(\"", "")
             .replace("\")]", ""),
-            Entry::User(_) | Entry::Effort(_) | Entry::Compaction(_) => "other".to_owned(),
+            Entry::User(_) | Entry::Effort(_) | Entry::Compaction(_) | Entry::Report(_) => {
+                "other".to_owned()
+            }
         };
         journal.0.iter().map(line).collect()
     }

@@ -147,6 +147,9 @@ pub fn filled(preamble: Preamble<'_>, history: &[Record], limit: u64) -> Filled 
                 };
                 pieces.push(piece("compacted", bytes, Some(at)));
             }
+            Entry::Report(ref report) => {
+                pieces.push(piece("reports", report.to_string().len(), Some(at)));
+            }
             Entry::Effort(_) => {}
         }
     }
@@ -154,7 +157,7 @@ pub fn filled(preamble: Preamble<'_>, history: &[Record], limit: u64) -> Filled 
     let answered = response.is_some();
     Filled {
         rows: rows(pieces),
-        compaction: answered.then(|| estimated_tokens(compact::stored(history, limit).len())),
+        compaction: answered.then(|| estimated_tokens(compact::stored(history, &[], limit).len())),
     }
 }
 

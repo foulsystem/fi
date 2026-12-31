@@ -367,6 +367,7 @@ impl App {
                     }
                 }
                 Entry::Effort(_) => {}
+                Entry::Report(ref report) => self.notice(report.heading()),
                 Entry::Compaction(_) => {
                     self.settle(now);
                     self.totals.compacted();

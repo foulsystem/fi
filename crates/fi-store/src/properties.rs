@@ -5,8 +5,8 @@
 //! Every entry comes back as it was stored.
 
 use fi_core::{
-    CallId, Compaction, Content, Effort, Entry, Journal as _, Origin, Part, ProviderId, ToolResult,
-    Usage,
+    CallId, Compaction, Content, Effort, Ended, Entry, Journal as _, Origin, Part, ProviderId,
+    Report, ToolResult, Usage,
 };
 use proptest::prelude::*;
 use serde_json::value::RawValue;
@@ -67,6 +67,15 @@ fn entry() -> impl Strategy<Value = Entry> {
         }),
         any::<String>().prop_map(|view| Entry::Compaction(Compaction::View(view))),
         Just(Entry::Effort(Effort::Low)),
+        any::<(i64, i64, String, String)>().prop_map(|(session, entry, task, text)| {
+            Entry::Report(Report {
+                session,
+                entry,
+                task,
+                ended: Ended::Failed(text.clone()),
+                text,
+            })
+        }),
     ]
 }
 

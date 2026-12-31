@@ -5,6 +5,7 @@
 //! Sessions and their entries, in `SQLite`, and the directory of each session.
 
 mod catalog;
+mod children;
 mod derived;
 mod entries;
 mod import;
@@ -29,6 +30,7 @@ use tracing::info;
 use uuid::Uuid;
 
 pub use catalog::ListedModel;
+pub use children::Child;
 pub use derived::estimated_tokens;
 pub use import::{Emit, Ending, Imported, Source};
 pub use project::{Checkout, Commit, Places, Project, TagKind, UnknownTagKind};
@@ -361,6 +363,35 @@ impl Store {
         tools: &[ToolSpec],
         places: &Places,
     ) -> Result<Session, StoreError> {
+        self.start(None, cwd, system, tools, places)
+    }
+
+    /// As [`Self::create`], for a session that a call of another one starts: its child. `call` is
+    /// the number of the entry with that call. A child is left out of the lists of sessions, and
+    /// its parent is told how it ended by [`Self::owed`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::create`], and when there is no entry `call`.
+    pub fn create_child(
+        self,
+        call: i64,
+        cwd: &Path,
+        system: &str,
+        tools: &[ToolSpec],
+        places: &Places,
+    ) -> Result<Session, StoreError> {
+        self.start(Some(call), cwd, system, tools, places)
+    }
+
+    fn start(
+        self,
+        called_by: Option<i64>,
+        cwd: &Path,
+        system: &str,
+        tools: &[ToolSpec],
+        places: &Places,
+    ) -> Result<Session, StoreError> {
         let cwd: &str = cwd
             .to_str()
             .ok_or_else(|| StoreError::Cwd(cwd.to_owned()))?;
@@ -375,7 +406,7 @@ impl Store {
             system,
             tools: &specs,
         };
-        let journal = self.database.create(&new, places)?;
+        let journal = self.database.create(&new, called_by, places)?;
         Ok(Session {
             journal,
             id,
@@ -449,7 +480,7 @@ impl Store {
         self.database.side_tries(id, aside, tries)
     }
 
-    /// The number of the session of the directory `cwd` used last.
+    /// The number of the session of the directory `cwd` used last, children left out.
     ///
     /// # Errors
     ///
@@ -462,7 +493,7 @@ impl Store {
         self.database.latest(cwd)
     }
 
-    /// Every session in which something was asked, the one used last first.
+    /// Every session in which something was asked, the one used last first, children left out.
     ///
     /// # Errors
     ///
@@ -471,14 +502,25 @@ impl Store {
         self.database.sessions()
     }
 
-    /// Deletes session `id`: from the database, then its directory. It also finishes a deletion
-    /// that was interrupted.
+    /// Deletes session `id`, after its children and theirs: from the database, then its directory.
+    /// It also finishes a deletion that was interrupted. Returns the numbers of those deleted.
     ///
     /// # Errors
     ///
-    /// When there is no such session, another process uses it, or it cannot be deleted.
-    pub fn remove(self, id: i64) -> Result<(), StoreError> {
+    /// When there is no such session, or another process uses one of them: nothing is deleted then.
+    /// When one cannot be deleted, which the error names.
+    pub fn remove(self, id: i64) -> Result<Vec<i64>, StoreError> {
         let (_lock, stored) = self.claim(id)?;
+        let mut removed: Vec<i64> = self.database.below(id)?;
+        let mut locks: Vec<File> = Vec::with_capacity(removed.len());
+        for &child in &removed {
+            locks.push(self.claim(child)?.0);
+        }
+        // Each keeps its row until the end, so that running this again finds those left below `id`.
+        for &child in &removed {
+            self.remove_directory(child)?;
+            self.database.remove(child)?;
+        }
         if stored {
             self.database.remove(id)?;
         }
@@ -487,11 +529,17 @@ impl Store {
             .map_err(Box::from)
             .and_then(|()| self.database.clean());
         // Last, since running this again finishes a deletion as long as the directory is there.
+        self.remove_directory(id)?;
+        cleaned.map_err(|source| StoreError::Traces { id, source })?;
+        removed.push(id);
+        Ok(removed)
+    }
+
+    fn remove_directory(&self, id: i64) -> Result<(), StoreError> {
         fs::remove_dir_all(self.directory(id)).map_err(|source| StoreError::Remove {
             id,
             source: source.into(),
-        })?;
-        cleaned.map_err(|source| StoreError::Traces { id, source })
+        })
     }
 
     /// Writes every entry of session `id` to `out`, as JSON lines. It does not take the session.
@@ -569,6 +617,20 @@ pub struct Session {
     checkout: Checkout,
     /// Held while the session lives. Last, so the journal is closed first.
     _lock: File,
+}
+
+/// Whether a process holds the lock at `path`. It creates no file and keeps no lock.
+fn locked(path: &Path) -> io::Result<bool> {
+    let lock = match File::open(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        opened => opened?,
+    };
+    // Dropping the file releases the lock.
+    match lock.try_lock() {
+        Ok(()) => Ok(false),
+        Err(TryLockError::WouldBlock) => Ok(true),
+        Err(TryLockError::Error(source)) => Err(source),
+    }
 }
 
 /// Takes the session for this process, until the file is closed.
@@ -781,6 +843,7 @@ mod properties;
 #[cfg(test)]
 mod tests {
     mod catalog;
+    mod children;
     mod derived;
     mod import;
     mod projects;
@@ -801,8 +864,8 @@ mod tests {
         connection::SimpleConnection as _, dsl::sql, sql_types::BigInt,
     };
     use fi_core::{
-        Call, CallId, Compaction, Content, Effort, Entry, Journal, Origin, Part, ProviderId,
-        ToolResult, ToolSpec, Usage,
+        Call, CallId, Compaction, Content, Effort, Ended, Entry, Journal, Origin, Part, ProviderId,
+        Report, ToolResult, ToolSpec, Usage,
     };
     use serde_json::value::RawValue;
     use uuid::Uuid;
@@ -970,6 +1033,13 @@ mod tests {
                 native: raw(native),
             }),
             Entry::Compaction(Compaction::View("view".to_owned())),
+            Entry::Report(Report {
+                session: 2,
+                entry: 3,
+                task: "t".to_owned(),
+                ended: Ended::Failed("why".to_owned()),
+                text: "a\nb".to_owned(),
+            }),
         ]
     }
 
@@ -1053,7 +1123,7 @@ mod tests {
             );
         };
         refused(scratch.resume(id).map(drop));
-        refused(scratch.store().remove(id));
+        refused(scratch.store().remove(id).map(drop));
         assert_eq!(scratch.latest("/tmp"), Some(id));
         assert_eq!((used(), scratch.exported(id)), before);
 
@@ -1074,7 +1144,7 @@ mod tests {
             );
         };
         refused(scratch.resume(7).map(drop));
-        refused(scratch.store().remove(7));
+        refused(scratch.store().remove(7).map(drop));
         refused(scratch.store().export(7, &mut Vec::new()));
         assert!(!scratch.path.join("sessions/7").exists());
     }
@@ -1484,7 +1554,8 @@ mod tests {
                 "assistant",
                 "results",
                 "compaction",
-                "compaction"
+                "compaction",
+                "report"
             ]
         );
     }
@@ -1659,9 +1730,9 @@ mod tests {
         fs::create_dir_all(&scratch.path).unwrap();
         scratch
             .database()
-            .batch_execute("pragma user_version = 7")
+            .batch_execute("pragma user_version = 8")
             .unwrap();
-        let (error, newer) = (Store::open(&scratch.path).unwrap_err(), 7);
+        let (error, newer) = (Store::open(&scratch.path).unwrap_err(), 8);
         assert!(
             matches!(error, StoreError::Version { found, .. } if found == newer),
             "{error:?}"

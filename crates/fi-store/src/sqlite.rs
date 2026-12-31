@@ -7,6 +7,7 @@
 //! or old.
 
 mod catalog;
+mod children;
 mod import;
 mod project;
 mod records;
@@ -18,12 +19,13 @@ mod v3;
 mod v4;
 mod v5;
 mod v6;
+mod v7;
 
 use std::{
     cell::{RefCell, RefMut},
     error::Error,
     fmt,
-    fs::{self, File, TryLockError},
+    fs::{self, File},
     io::{self, Write},
     os::unix::fs::OpenOptionsExt as _,
     path::{Path, PathBuf},
@@ -52,11 +54,11 @@ use self::{
 };
 use crate::{
     Commit, LOCK, ListedSession, NewSession, Places, Row, SESSIONS, StoreError, Stored,
-    catalog::since_1970, derived, entries, machine::Machine,
+    catalog::since_1970, derived, entries, locked, machine::Machine,
 };
 
 /// The version this fi reads, kept in `user_version`.
-const VERSION: i64 = 6;
+const VERSION: i64 = 7;
 
 /// What `session.fi_version` says of this fi.
 const FI: &str = env!("CARGO_PKG_VERSION");
@@ -254,10 +256,11 @@ impl Database {
     }
 
     /// The number of the session of the directory `cwd` used last, among those that fi made or
-    /// continued, or could have.
+    /// continued, or could have, and that no call started.
     pub(crate) fn latest(&self, cwd: &str) -> Result<Option<i64>, StoreError> {
         session::table
             .filter(session::cwd.eq(cwd))
+            .filter(session::called_by.is_null())
             .filter(
                 session::fi_version
                     .is_not_null()
@@ -270,11 +273,12 @@ impl Database {
             .map_err(|source| StoreError::List(source.into()))
     }
 
-    /// The sessions that have a title, the one used last first.
+    /// The sessions that have a title and that no call started, the one used last first.
     pub(crate) fn sessions(&self) -> Result<Vec<ListedSession>, StoreError> {
         let rows: Vec<(i64, Option<String>, i64, String, String, i64)> = session::table
             .inner_join(projects::table.on(projects::id.eq(session::project)))
             .filter(session::title.is_not_null())
+            .filter(session::called_by.is_null())
             .order((session::last_active_at.desc(), session::id.desc()))
             .select((
                 session::id,
@@ -429,10 +433,12 @@ impl Database {
         Ok(())
     }
 
-    /// Stores a new session, in the project of its places.
+    /// Stores a new session, in the project of its places. `called_by` is the entry with the call
+    /// that started it, if one did.
     pub(crate) fn create(
         self,
         new: &NewSession<'_>,
+        called_by: Option<i64>,
         places: &Places,
     ) -> Result<Journal, StoreError> {
         let NewSession {
@@ -461,6 +467,7 @@ impl Database {
                         session::system.eq(system),
                         session::tools.eq(tools),
                         session::machine.eq(machine),
+                        session::called_by.eq(called_by),
                     ))
                     .execute(connection)
             })
@@ -780,7 +787,7 @@ fn unless_gone(removed: io::Result<()>) -> io::Result<()> {
 }
 
 /// Fails when a session of the database at `database` is locked: the older fi that holds it would
-/// go on writing in its own way. It creates no lock file and keeps no lock.
+/// go on writing in its own way.
 fn refuse_older(database: &Path) -> Result<(), StoreError> {
     let sessions = database.with_file_name(SESSIONS);
     let failed = |path: &Path, source| StoreError::Lock {
@@ -798,20 +805,11 @@ fn refuse_older(database: &Path) -> Result<(), StoreError> {
             continue;
         };
         let path = directory.path().join(LOCK);
-        let lock = match File::open(&path) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            opened => opened.map_err(|source| failed(&path, source))?,
-        };
-        // Dropping the file releases the lock.
-        match lock.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => {
-                return Err(StoreError::Older {
-                    session,
-                    path: database.to_owned(),
-                });
-            }
-            Err(TryLockError::Error(source)) => return Err(failed(&path, source)),
+        if locked(&path).map_err(|source| failed(&path, source))? {
+            return Err(StoreError::Older {
+                session,
+                path: database.to_owned(),
+            });
         }
     }
     Ok(())
@@ -838,6 +836,7 @@ fn upgrade(connection: &mut SqliteConnection, path: &Path) -> Result<i64, Upgrad
                 3 => v4::upgrade(connection, Machine::this().as_ref())?,
                 4 => v5::upgrade(connection)?,
                 5 => v6::upgrade(connection)?,
+                6 => v7::upgrade(connection)?,
                 _ => break,
             }
             version += 1;

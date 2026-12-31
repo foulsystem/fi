@@ -37,6 +37,9 @@ def _recall_entry [entry: record, skipped: list] {
         {role: "output", text: ($results | each {|result| _recall_content $result.content } | str join "\n")}
     } else if $entry.effort? != null {
         {role: "effort", text: $entry.effort}
+    } else if $entry.report? != null {
+        let report = $entry.report
+        {role: "report", text: $"session ($report.session): ($report.task)\n($report.text)"}
     } else {
         {role: "compaction", text: ($entry.compaction.view? | default "[native]")}
     }
