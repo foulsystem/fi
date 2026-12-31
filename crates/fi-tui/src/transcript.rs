@@ -127,24 +127,25 @@ impl Transcript {
         }
     }
 
-    /// Opens or closes the turn whose line is the block `line`.
+    /// Opens or closes the report in the block `line`, or the turn whose line it is.
     fn open(&mut self, line: usize, open: bool) {
         if let Some(block) = self.blocks.get_mut(line)
-            && let Body::Fold { ref mut opened, .. } = block.body
+            && let Some(opened) = block.body.opened()
         {
             *opened = Some(open);
+            block.stale();
         }
         self.refold();
     }
 
-    /// Opens the turn whose line is at `at` if it is closed, or closes it. The window of `height`
-    /// keeps its top row. Whether a line is there.
+    /// Opens the report at `at`, or the turn whose line is there, if it is closed, or closes it. The
+    /// window of `height` keeps its top row. Whether one is there.
     pub(crate) fn toggle(&mut self, at: Position, height: usize, now: Instant) -> bool {
-        let Some(&Body::Fold { opened, .. }) = self.blocks.get(at.block).map(|block| &block.body)
-        else {
+        let block = self.blocks.get_mut(at.block);
+        let Some(&mut opened) = block.and_then(|block| block.body.opened()) else {
             return false;
         };
-        // The empty row above the line is not it.
+        // The empty row above is not it.
         if at.row == 0 {
             return false;
         }
@@ -153,11 +154,12 @@ impl Transcript {
         true
     }
 
-    /// Leaves every turn as [`Look::detail`] says.
+    /// Leaves every turn and report as [`Look::detail`] says.
     pub(crate) fn forget_clicks(&mut self) {
         for block in &mut self.blocks {
-            if let Body::Fold { ref mut opened, .. } = block.body {
+            if let Some(opened) = block.body.opened() {
                 *opened = None;
+                block.stale();
             }
         }
     }
@@ -188,6 +190,7 @@ impl Transcript {
                 Body::User(_)
                 | Body::Thinking(_)
                 | Body::Answer(_)
+                | Body::Report { .. }
                 | Body::Fold { .. }
                 | Body::Notice(_)
                 | Body::Error(_) => continue,

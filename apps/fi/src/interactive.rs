@@ -11,7 +11,7 @@ mod shell;
 mod side;
 
 use std::{
-    fs,
+    fs, future,
     io::{self, Write as _},
     path::{Path, PathBuf},
     process::ExitCode,
@@ -45,7 +45,7 @@ use self::{
 };
 use crate::{
     CANCELLED, FiError, Kept, Place, Stored, capped, carry_on, config, described, interrupt, kept,
-    models, open_store, stops, trust,
+    models, open_store, stops, subagents::Subagents, trust,
 };
 
 /// Said when the UI asks for what has to wait, before it knows that fi works.
@@ -273,6 +273,24 @@ impl Link {
             Err(error) => self.say(Update::Error(described(&error))),
         }
         self.say(Update::Footer(self.footer.clone()));
+    }
+
+    /// Shows how many of the `children` work for this session.
+    fn children(&mut self, children: Option<&Subagents>) {
+        self.footer.children = children.map(|children| children.unfinished(self.session));
+        self.footer();
+    }
+
+    /// Asks the `children` of this session to stop, and does not wait for it.
+    fn stop_children(&self, children: Option<&Subagents>) {
+        let Some(children) = children.cloned() else {
+            return;
+        };
+        let session = self.session;
+        if children.unfinished(session) == 0 {
+            return self.say(Update::Notice("no agent works".to_owned()));
+        }
+        tokio::spawn(async move { children.stop(session).await });
     }
 
     /// Takes the effort the UI chose. The footer is said again: one said meanwhile had the old one.
@@ -673,7 +691,12 @@ struct App {
     model: String,
     session: Session,
     toolbox: Arc<Toolbox>,
-    queue: Queue,
+    /// That of `session`, on its current branch.
+    queue: Arc<Queue>,
+    children: Option<Subagents>,
+    /// Whether the report of a child starts a prompt: the last one was done. Else it goes with the
+    /// next message, so that what was stopped stays so, and a look at a session costs nothing.
+    wakes: bool,
     shell: Shell,
     link: Link,
     commands: UnboundedReceiver<Command>,
@@ -703,12 +726,14 @@ pub(crate) async fn run(start: Interactive) -> Result<ExitCode, FiError> {
             start.limits,
             start.effort,
         ),
+        children: start.place.subagents.clone(),
+        wakes: false,
         place: start.place,
         provider: start.provider,
         model: start.model,
         session: start.session,
         toolbox: Arc::new(start.toolbox),
-        queue: Queue::default(),
+        queue: Arc::default(),
         shell: Shell::default(),
         commands,
         signalled: signalled.clone(),
@@ -719,6 +744,9 @@ pub(crate) async fn run(start: Interactive) -> Result<ExitCode, FiError> {
     app.link.updates = None;
     app.link.stop_asking().await;
     app.shell.close().await;
+    if let Some(ref children) = app.children {
+        children.close().await;
+    }
     ui.await.map_err(FiError::Crashed)??;
     served?;
     // The terminal may be gone.
@@ -729,6 +757,14 @@ pub(crate) async fn run(start: Interactive) -> Result<ExitCode, FiError> {
         ExitCode::SUCCESS
     };
     Ok(code)
+}
+
+/// Waits until one more, or one less, of the `children` works.
+async fn changed(children: &mut Option<Subagents>) {
+    match *children {
+        Some(ref mut children) => children.changed().await,
+        None => future::pending().await,
+    }
 }
 
 /// Waits for a signal that asks fi to stop.
@@ -744,7 +780,7 @@ impl App {
         if let Some(said) = said {
             self.link.say(Update::Notice(said));
         }
-        self.link.footer();
+        self.adopt_children().await?;
         if go_on && self.work(None).await == Flow::End {
             return Ok(());
         }
@@ -788,6 +824,16 @@ impl App {
                     self.link.refresh();
                     continue;
                 }
+                () = changed(&mut self.children) => {
+                    self.link.children(self.children.as_ref());
+                    continue;
+                }
+                () = self.queue.woken(), if self.wakes => {
+                    if self.work(None).await == Flow::End {
+                        return Ok(());
+                    }
+                    continue;
+                }
                 command = self.commands.recv() => command,
             };
             match command {
@@ -816,16 +862,32 @@ impl App {
                     self.link.ask(id, question, Some(effort));
                 }
                 Some(Command::StopSide) => self.link.aside = None,
+                Some(Command::StopChildren) => {
+                    self.link.stop_children(self.children.as_ref());
+                }
                 Some(Command::Context) => self.link.context(),
                 Some(Command::Tables) => self.link.tables(),
                 Some(Command::Branch(to)) => {
-                    if let Err(error) = self.branch(to) {
+                    if let Err(error) = self.branch(to).await {
                         self.link.say(Update::Error(described(&error)));
                     }
                 }
                 Some(Command::Quit) | None => return Ok(()),
             }
         }
+    }
+
+    /// Gives the session a queue of its own, which gets what its children did and will do, as far as
+    /// its current branch knows of them, and shows how many work.
+    async fn adopt_children(&mut self) -> Result<(), StoreError> {
+        self.wakes = false;
+        self.queue = Arc::new(Queue::returning());
+        if let Some(ref children) = self.children {
+            let queue = Arc::clone(&self.queue);
+            children.root(self.session.id(), queue).await?;
+        }
+        self.link.children(self.children.as_ref());
+        Ok(())
     }
 
     /// Keeps a message until it is sent, which is at once unless a command runs.
@@ -846,13 +908,16 @@ impl App {
             ref mut session,
             ref toolbox,
             ref queue,
+            ref mut children,
+            ref mut wakes,
             ref mut shell,
             ref mut link,
             ref mut commands,
             ref mut signalled,
         } = *self;
-        // As `-c` does: the effort, and results for calls that a failed prompt left without one.
-        if message.is_some()
+        // As `-c` does: the effort, and results for calls that a failed prompt left without one. A
+        // session that is interrupted had this already.
+        if (message.is_some() || std::mem::take(wakes))
             && let Err(error) = fi_runtime::resume(session, None, Some(link.footer.effort))
         {
             link.say(Update::Error(described(&error)));
@@ -908,8 +973,10 @@ impl App {
                     Some(asked) = link.asking.join_next() => link.answered(asked),
                     Some(refreshed) = link.refreshes.next() => link.refreshed(refreshed),
                     () = due(wait), if flow == Flow::Continue => link.refresh(),
+                    () = changed(children) => link.children(children.as_ref()),
                     command = commands.recv(), if flow == Flow::Continue => {
-                        flow = asked_while_working(command, link, toolbox, shell, queue, &cancel);
+                        let work = Work { toolbox, queue, children: children.as_ref(), cancel: &cancel };
+                        flow = asked_while_working(command, link, shell, &work);
                     }
                     ended = &mut answer => break ended,
                 }
@@ -921,8 +988,8 @@ impl App {
             }
             link.event(event, queue, shell);
         }
-        let done = matches!(ended, Ok(Outcome::Done));
-        if done {
+        *wakes = matches!(ended, Ok(Outcome::Done));
+        if *wakes {
             link.say(Update::Finished);
         }
         link.say(Update::Working(false));
@@ -931,7 +998,7 @@ impl App {
             Err(error) => link.say(Update::Error(described(&error))),
         }
         // Once answered, what waits for a command is still sent after it.
-        link.take_back(queue, shell, !done);
+        link.take_back(queue, shell, !*wakes);
         shell.give_back(unstored);
         link.footer();
         flow
@@ -1008,9 +1075,11 @@ impl App {
                 for notice in std::iter::once(number).chain(said) {
                     self.link.say(Update::Notice(notice));
                 }
-                self.link.footer();
             }
             Err(error) => self.link.say(Update::Error(described(&error))),
+        }
+        if let Err(error) = self.adopt_children().await {
+            self.link.say(Update::Error(described(&error)));
         }
     }
 
@@ -1101,14 +1170,13 @@ impl App {
     }
 
     /// Goes back to after entry `to`, or to before the first one. The files and the shell stay.
-    fn branch(&mut self, to: Option<i64>) -> Result<(), StoreError> {
+    async fn branch(&mut self, to: Option<i64>) -> Result<(), StoreError> {
         self.session.branch(to)?;
         self.toolbox.restore(&self.session.context()?);
         self.link.show(&self.session)?;
         let notice = "files and shell are as they were".to_owned();
         self.link.say(Update::Notice(notice));
-        self.link.footer();
-        Ok(())
+        self.adopt_children().await
     }
 }
 
@@ -1177,15 +1245,27 @@ fn load_trust(place: &Place, said: &mut Vec<String>) -> Result<Trust, FiError> {
     Ok(trust)
 }
 
+/// What a prompt that runs works with.
+struct Work<'a> {
+    toolbox: &'a Toolbox,
+    queue: &'a Queue,
+    children: Option<&'a Subagents>,
+    cancel: &'a watch::Sender<bool>,
+}
+
 /// Does what the UI asks for while fi works.
 fn asked_while_working(
     command: Option<Command>,
     link: &mut Link,
-    toolbox: &Toolbox,
     shell: &mut Shell,
-    queue: &Queue,
-    cancel: &watch::Sender<bool>,
+    work: &Work<'_>,
 ) -> Flow {
+    let Work {
+        toolbox,
+        queue,
+        children,
+        cancel,
+    } = *work;
     match command {
         Some(Command::Send(text)) => {
             shell.say(When::Now, text);
@@ -1209,6 +1289,7 @@ fn asked_while_working(
         Some(Command::Review) => link.review(toolbox),
         Some(Command::Side { id, question }) => link.ask(id, question, None),
         Some(Command::StopSide) => link.aside = None,
+        Some(Command::StopChildren) => link.stop_children(children),
         Some(Command::Context) => link.context(),
         Some(Command::Tables) => link.tables(),
         Some(
@@ -1280,6 +1361,7 @@ fn footer(cwd: &Path, model: String, effort: Effort, limits: Limits, subscriptio
         quota: None,
         cache: None,
         subscription,
+        children: None,
     }
 }
 

@@ -7,6 +7,7 @@
 use std::fs;
 
 use fi_core::Outcome;
+use fi_runtime::Queue;
 use serde_json::json;
 
 use world::{Kind, Say, World, send, start};
@@ -221,13 +222,69 @@ async fn a_session_that_is_registered_again_waits_for_those_that_work() {
     world.cancel();
     assert_eq!(world.ended(prompt).await, Outcome::Cancelled);
 
-    world.register().await;
+    world.register(Queue::default()).await;
     let prompt = world.prompt("more");
     world.next(1).await.say(Say::Done("I wait."));
     world.stores(1, 6).await;
     child.say(Say::Done("A."));
     let root = world.next(1).await;
     assert_eq!(root.last(), "report of 2: Done A.");
+    root.say(Say::Done("Good."));
+    assert_eq!(world.ended(prompt).await, Outcome::Done);
+    world.remove();
+}
+
+#[tokio::test]
+async fn a_root_that_does_not_wait_goes_on_with_each_report_in_the_turns_that_are_left() {
+    let mut world = World::with_turns("returns", Kind::Bare, 3).await;
+    world.register(Queue::returning()).await;
+    let prompt = world.prompt("go");
+    world.next(1).await.delegate(start("a"));
+    world.next(1).await.say(Say::Done("I am free."));
+    assert_eq!(world.ended(prompt).await, Outcome::Done);
+    let child = world.next(2).await;
+    child.delegate(start("b"));
+    let child = world.next(2).await;
+    let lowest = world.next(3).await;
+    // Those at every level count.
+    world.unfinished(2).await;
+
+    child.say(Say::Done("I wait."));
+    lowest.say(Say::Done("B."));
+    world.next(2).await.say(Say::Done("A."));
+    world.unfinished(0).await;
+    let prompt = world.woken().await;
+    let root = world.next(1).await;
+    assert_eq!(root.last(), "report of 2: Done A.");
+    // Two of the three were used before it.
+    root.delegate(send(2, "again"));
+    assert_eq!(world.ended(prompt).await, Outcome::MaxTurns);
+    let child = world.next(2).await;
+    world.unfinished(1).await;
+    world.close().await;
+    world.unfinished(0).await;
+    drop(child);
+    assert!(world.is_free(2));
+    world.remove();
+}
+
+#[tokio::test]
+async fn a_root_that_went_back_before_a_call_hears_nothing_of_its_child() {
+    let mut world = World::new("apart", Kind::Bare).await;
+    world.register(Queue::returning()).await;
+    let prompt = world.prompt("go");
+    world.next(1).await.delegate(start("a"));
+    world.next(1).await.say(Say::Done("I am free."));
+    assert_eq!(world.ended(prompt).await, Outcome::Done);
+    let child = world.next(2).await;
+    world.go_back(1);
+    world.register(Queue::returning()).await;
+    child.say(Say::Done("A."));
+    world.unfinished(0).await;
+
+    let prompt = world.prompt("more");
+    let root = world.next(1).await;
+    assert_eq!(root.lines(), ["user: go", "user: more"]);
     root.say(Say::Done("Good."));
     assert_eq!(world.ended(prompt).await, Outcome::Done);
     world.remove();

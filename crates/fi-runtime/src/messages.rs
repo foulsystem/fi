@@ -10,7 +10,9 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
-use fi_core::{Cancel, Content, Entry, Event, Events, Journal as _, Outcome, Provider, Report};
+use fi_core::{
+    Cancel, Content, Ended, Entry, Event, Events, Journal as _, Outcome, Provider, Report,
+};
 use fi_extension::Extensions;
 use fi_store::{Session, StoreError};
 use tokio::sync::Notify;
@@ -87,9 +89,11 @@ pub enum When {
 
 /// The messages of the user and the reports of children that wait to be sent.
 /// [`prompt`](crate::prompt) sends them, while another task may add some or take messages back. It
-/// does not return with an answer while a child works.
+/// does not return with an answer while a child works, unless the queue is [`Self::returning`].
 #[derive(Debug, Default)]
 pub struct Queue {
+    /// Whether a prompt returns while a child works.
+    returns: bool,
     lists: Mutex<Lists>,
     /// Tells the prompt that waits that there is something new.
     changed: Notify,
@@ -103,6 +107,8 @@ struct Lists {
     reports: Vec<Report>,
     /// How many children work, each of which is to report.
     working: usize,
+    /// What the last prompt that was done left of its turns.
+    turns: Option<u32>,
 }
 
 impl Lists {
@@ -115,6 +121,34 @@ impl Lists {
 }
 
 impl Queue {
+    /// A queue whose prompts return while children work. Who made it waits for the reports, with
+    /// [`Self::woken`].
+    #[must_use]
+    pub fn returning() -> Self {
+        Self {
+            returns: true,
+            ..Self::default()
+        }
+    }
+
+    /// Waits between two prompts for a report that a session goes on with by itself. That of a child
+    /// that was stopped is none: it is sent with what comes next.
+    pub async fn woken(&self) {
+        let wakes = |report: &Report| report.ended != Ended::Stopped;
+        while !self.lists().reports.iter().any(wakes) {
+            self.changed.notified().await;
+        }
+    }
+
+    /// The turns of a prompt without a message: what the one before left of them, else `all`.
+    pub(crate) fn turns(&self, all: u32) -> u32 {
+        self.lists().turns.unwrap_or(all)
+    }
+
+    pub(crate) fn keep_turns(&self, left: u32) {
+        self.lists().turns = Some(left);
+    }
+
     /// Adds a message.
     pub fn push(&self, when: When, message: Message) {
         self.lists().list(when).push_back(Arc::new(message));
@@ -187,7 +221,8 @@ impl Queue {
         loop {
             {
                 let lists = self.lists();
-                let told = lists.working == 0 && lists.reports.is_empty();
+                let left = lists.working > 0 && !self.returns;
+                let told = !left && lists.reports.is_empty();
                 if *cancel.borrow() {
                     return Some(if told {
                         Outcome::Done

@@ -521,6 +521,35 @@ async fn a_queue_waits_for_each_child_and_the_user_does_not_take_its_report() {
     assert_eq!(queue.take_reports(), [report(3)]);
 }
 
+#[tokio::test]
+async fn a_returning_queue_does_not_wait_and_is_woken_by_a_child_that_was_not_stopped() {
+    let report = |session, ended| Report {
+        session,
+        entry: 1,
+        task: "look".to_owned(),
+        ended,
+        text: String::new(),
+    };
+    let queue = Queue::returning();
+    assert_eq!(queue.turns(9), 9);
+    queue.keep_turns(2);
+    assert_eq!(queue.turns(9), 2);
+    let (_cancel, cancelled) = watch::channel(false);
+    queue.child_works();
+    queue.child_works();
+    assert_eq!(queue.wait(&cancelled).await, Some(Outcome::Done));
+
+    queue.report(report(2, Ended::Stopped));
+    let woken = tokio::time::timeout(Duration::from_millis(20), queue.woken()).await;
+    assert!(woken.is_err());
+    let told = async { queue.report(report(3, Ended::Interrupted)) };
+    tokio::join!(biased; queue.woken(), told);
+    // A prompt has both to send.
+    assert_eq!(queue.wait(&cancelled).await, None);
+    let sessions: Vec<i64> = queue.take_reports().iter().map(|one| one.session).collect();
+    assert_eq!(sessions, [2, 3]);
+}
+
 #[test]
 fn a_message_that_cannot_be_stored_keeps_its_place() {
     let queue = Queue::default();

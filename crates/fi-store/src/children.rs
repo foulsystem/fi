@@ -112,6 +112,15 @@ impl Store {
         child.map_or(Ok(None), |child| self.report_of(child))
     }
 
+    /// Whether the call that started `child` is on another branch of `parent` than the current one.
+    ///
+    /// # Errors
+    ///
+    /// When it cannot be read.
+    pub fn is_apart(&self, parent: i64, child: i64) -> Result<bool, StoreError> {
+        self.database.is_apart(parent, child)
+    }
+
     /// What session `id` was not told yet of its children.
     fn news(&self, id: i64) -> Result<Vec<News>, StoreError> {
         let mut news = Vec::new();

@@ -27,6 +27,13 @@ pub(crate) struct Named {
     pub(crate) waits: bool,
 }
 
+impl Named {
+    /// Whether there is such a command in a fi that can run `children`, or not.
+    fn is_offered(&self, children: bool) -> bool {
+        children || !matches!(self.action, Action::Ask(Command::StopChildren))
+    }
+}
+
 /// What a command does.
 pub(crate) enum Action {
     /// Asks this of fi. The command has no argument, unlike the others.
@@ -41,7 +48,7 @@ pub(crate) enum Action {
 pub(crate) const SIDE: &str = "/btw";
 
 /// The commands, in the order the list shows them.
-pub(crate) const COMMANDS: [Named; 12] = [
+pub(crate) const COMMANDS: [Named; 13] = [
     Named {
         name: "/new",
         does: "start a new session",
@@ -109,6 +116,12 @@ pub(crate) const COMMANDS: [Named; 12] = [
         waits: false,
     },
     Named {
+        name: "/stop",
+        does: "stop the agents",
+        action: Action::Ask(Command::StopChildren),
+        waits: false,
+    },
+    Named {
         name: "/quit",
         does: "quit fi",
         action: Action::Ask(Command::Quit),
@@ -117,9 +130,12 @@ pub(crate) const COMMANDS: [Named; 12] = [
 ];
 
 /// The command that `text` names, and its argument, which may be empty. None when it is a message.
-pub(crate) fn named(text: &str) -> Option<(&'static Named, &str)> {
+/// Some are there only if fi can run `children`.
+pub(crate) fn named(text: &str, children: bool) -> Option<(&'static Named, &str)> {
     let (name, argument) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
-    let named = COMMANDS.iter().find(|named| named.name == name)?;
+    let named = COMMANDS
+        .iter()
+        .find(|named| named.name == name && named.is_offered(children))?;
     let argument = argument.trim();
     let fits = argument.is_empty() || !matches!(named.action, Action::Ask(_));
     fits.then_some((named, argument))
@@ -151,14 +167,15 @@ pub(crate) struct Menu {
 }
 
 impl Menu {
-    /// The commands that fit `prompt`, if it is one word that starts with `/`.
-    pub(crate) fn commands(prompt: &str) -> Option<Self> {
+    /// The commands that fit `prompt`, if it is one word that starts with `/`. Some are there only if
+    /// fi can run `children`.
+    pub(crate) fn commands(prompt: &str, children: bool) -> Option<Self> {
         if !prompt.starts_with('/') || prompt.contains(char::is_whitespace) {
             return None;
         }
         let choices = COMMANDS
             .iter()
-            .filter(|named| named.name.starts_with(prompt))
+            .filter(|named| named.name.starts_with(prompt) && named.is_offered(children))
             .map(|named| Choice {
                 text: named.name.to_owned(),
                 label: format!("{:<9}  {}", named.name, named.does),

@@ -36,6 +36,17 @@ from path p join session s on s.called_by = p.id left join report r on r.child =
 where s.title is not null order by s.id
 ";
 
+/// The session `?2` when its call is not on the path from the first entry of the session `?1` to its
+/// head.
+const APART: &str = "
+with recursive path(id, parent) as (
+  select e.id, e.parent from session s join entry e on e.id = s.head where s.id = ?1
+  union all
+  select e.id, e.parent from path p join entry e on e.id = p.parent
+)
+select id from session where id = ?2 and called_by not in (select id from path)
+";
+
 /// Starts a query: `below` holds the session `?1` at depth 0, then all that its calls started, and
 /// theirs, on every branch.
 pub(super) const BELOW: &str = "
@@ -47,9 +58,9 @@ with recursive below(id, depth) as (
 )
 ";
 
-/// A session of [`BELOW`].
+/// A session of [`BELOW`] or [`APART`].
 #[derive(QueryableByName)]
-struct Below {
+struct Found {
     #[diesel(sql_type = BigInt)]
     id: i64,
 }
@@ -59,10 +70,19 @@ impl Database {
         children(&self.0, id)
     }
 
+    pub(crate) fn is_apart(&self, parent: i64, child: i64) -> Result<bool, StoreError> {
+        let rows: Vec<Found> = sql_query(APART)
+            .bind::<BigInt, _>(parent)
+            .bind::<BigInt, _>(child)
+            .load(&mut *self.0.get())
+            .map_err(|source| StoreError::List(source.into()))?;
+        Ok(!rows.is_empty())
+    }
+
     /// Every session that descends from `id` through calls, the lowest first.
     pub(crate) fn below(&self, id: i64) -> Result<Vec<i64>, StoreError> {
         let query = format!("{BELOW} select id from below where depth > 0 order by depth desc, id");
-        let rows: Vec<Below> = sql_query(query)
+        let rows: Vec<Found> = sql_query(query)
             .bind::<BigInt, _>(id)
             .load(&mut *self.0.get())
             .map_err(|source| StoreError::List(source.into()))?;

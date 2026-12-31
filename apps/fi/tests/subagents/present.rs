@@ -227,6 +227,65 @@ fn a_signal_stops_the_children_and_their_commands() {
     sandbox.remove();
 }
 
+/// Types `text` in a UI that waits, which starts a child whose command would last a minute, and
+/// returns the file with the process of that.
+fn start_child(sandbox: &Sandbox, terminal: &mut Terminal, text: &str) -> PathBuf {
+    let file = sandbox.work.join(text);
+    let _none = fs::remove_file(&file);
+    terminal.type_in(&format!("{text}\r"));
+    let start = called(text, "delegate", &json!({ "task": "look" }));
+    let sleep = format!("^sh -c 'echo $$ > {text}; exec sleep 60'");
+    answer(sandbox, &[start, done()], &[nu("n", &sleep)]);
+    wait_for(|| fs::read_to_string(&file).is_ok_and(|pid| pid.ends_with('\n')));
+    terminal.shows("1 agent ");
+    file
+}
+
+#[test]
+fn the_ui_goes_on_with_a_report_by_itself() {
+    let sandbox = Sandbox::new("children-ui");
+    set(&sandbox, true);
+    let mut terminal = Terminal::start(sandbox.fi(&[]));
+    let file = start_child(&sandbox, &mut terminal, "go");
+    assert!(kill("-9", &file), "it has ended");
+    let [root, _] = answer(&sandbox, &[done()], &[done()]);
+    let told = news(&root[0]);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].starts_with("report of session 2, done: look"));
+    terminal.shows("report of session 2, done: look (1 line");
+    wait_for(|| !terminal.screen().contains("1 agent"));
+    terminal.type_in("\u{4}");
+    assert_eq!(terminal.end().0, Some(0_i32));
+    sandbox.remove();
+}
+
+#[test]
+fn the_ui_stops_the_children_when_it_is_asked_and_when_it_ends() {
+    let sandbox = Sandbox::new("children-ui-stop");
+    set(&sandbox, true);
+    let mut terminal = Terminal::start(sandbox.fi(&[]));
+    let file = start_child(&sandbox, &mut terminal, "go");
+    terminal.type_in("/stop\r");
+    wait_for(|| !terminal.screen().contains("1 agent"));
+    assert!(!kill("-0", &file), "it still runs");
+    terminal.type_in("/stop\r");
+    terminal.shows("no agent works");
+
+    // The report of what was stopped came with a message, not by itself.
+    terminal.type_in("more\r");
+    let [root, _] = answer(&sandbox, &[done()], &[]);
+    let told = news(&root[0]);
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert!(told[0].starts_with("report of session 2, stopped: look"));
+    assert_eq!(told[1], "more");
+
+    let file = start_child(&sandbox, &mut terminal, "last");
+    terminal.type_in("\u{4}");
+    assert_eq!(terminal.end().0, Some(0_i32));
+    assert!(!kill("-0", &file), "it still runs");
+    sandbox.remove();
+}
+
 #[test]
 fn a_parent_that_was_killed_hears_once_of_each_child() {
     let sandbox = Sandbox::new("children-killed");

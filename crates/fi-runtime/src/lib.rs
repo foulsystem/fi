@@ -227,9 +227,10 @@ fn interrupted(part: &Part) -> Option<ToolResult> {
 /// Appends the user's message, if there is one, with the notes of the files that changed since the
 /// model saw them, and runs the loop. The messages of `user.queue` are sent while it runs, at the
 /// [`When`] of each: one entry each, and the turns of `limits` start again. While a child works, it
-/// waits for its report once the model is done, and the model goes on with it in the turns that are
-/// left. The session is compacted before a message or a report if its context passed a limit of
-/// `limits`, and each time the loop finds it full.
+/// waits for its report once the model is done, unless the queue is [`Queue::returning`]. The model
+/// goes on with a report in the turns that are left. Without a message, these are what the last
+/// prompt of `user.queue` left. The session is compacted before a message or a report if its context
+/// passed a limit of `limits`, and each time the loop finds it full.
 ///
 /// # Errors
 ///
@@ -255,6 +256,10 @@ pub async fn prompt<P: Provider>(
             .map_err(LoopError::Journal)?;
         // Before the message, which the model answers last.
         messages::tell(session, tools.tools, user).map_err(LoopError::Journal)?;
+        let turns = match message {
+            Some(_) => limits.turns,
+            None => user.queue.turns(limits.turns),
+        };
         if let Some(mut message) = message {
             message.text = messages::input(tools.extensions, &message.text, user.cancel).await;
             messages::store(session, tools.tools, user.events, message, true)
@@ -269,7 +274,7 @@ pub async fn prompt<P: Provider>(
             tools: &specs,
         };
         let mut left = fi_core::Limits {
-            turns: limits.turns,
+            turns,
             context: limits.limit,
         };
         let side = UserSide {
@@ -298,6 +303,7 @@ pub async fn prompt<P: Provider>(
                         && !send(session, When::End, &mut left.turns).await?
                     {
                         if let Some(ended) = user.queue.wait(user.cancel).await {
+                            user.queue.keep_turns(left.turns);
                             return Ok(ended);
                         }
                     }

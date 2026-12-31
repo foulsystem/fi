@@ -7,7 +7,7 @@
 //! The tree is only the parent of each: to stop a session is to walk the others up to it. There is
 //! one owner, so there is no lock, and the tool asks it over a channel.
 
-use std::{collections::HashMap, iter, mem, sync::Arc};
+use std::{collections::HashMap, future, iter, mem, sync::Arc};
 
 use fi_core::{Content, Effect, Ended, Report, ToolOutput};
 use fi_extension::{Extension, Tool, ToolCall};
@@ -30,9 +30,15 @@ mod tests;
 /// for its own counts too, so this also ends a chain of sessions that only delegate.
 const UNFINISHED: usize = 16;
 
+/// How many children are unfinished below each session that no call started, at all levels together.
+type Counts = HashMap<i64, usize>;
+
 /// The children of the sessions of this process. A clone is the same.
 #[derive(Debug, Clone)]
-pub struct Subagents(mpsc::UnboundedSender<Request>);
+pub struct Subagents {
+    asks: mpsc::UnboundedSender<Request>,
+    unfinished: watch::Receiver<Counts>,
+}
 
 /// What [`Subagents`] asks.
 #[derive(Debug)]
@@ -48,7 +54,8 @@ enum Request {
         reply: oneshot::Sender<Result<String, Refused>>,
     },
     Stop {
-        session: i64,
+        /// All when it is none.
+        session: Option<i64>,
         reply: oneshot::Sender<()>,
     },
 }
@@ -56,14 +63,22 @@ enum Request {
 /// Runs the children once [`Runner::run`] is called. It is made before the [`Agent`], whose sessions
 /// have the tool too.
 #[derive(Debug)]
-pub struct Runner(mpsc::UnboundedReceiver<Request>);
+pub struct Runner {
+    asked: mpsc::UnboundedReceiver<Request>,
+    unfinished: watch::Sender<Counts>,
+}
 
 impl Subagents {
     /// No child yet, and what runs them.
     #[must_use]
     pub fn new() -> (Self, Runner) {
         let (asks, asked) = mpsc::unbounded_channel();
-        (Self(asks), Runner(asked))
+        let (counts, unfinished) = watch::channel(Counts::new());
+        let runner = Runner {
+            asked,
+            unfinished: counts,
+        };
+        (Self { asks, unfinished }, runner)
     }
 
     /// The extension that gives a session the tool `delegate`.
@@ -92,7 +107,7 @@ impl Subagents {
     /// When these cannot be read.
     pub async fn root(&self, session: i64, queue: Arc<Queue>) -> Result<(), StoreError> {
         let (reply, answer) = oneshot::channel();
-        drop(self.0.send(Request::Root {
+        drop(self.asks.send(Request::Root {
             session,
             queue,
             reply,
@@ -102,10 +117,33 @@ impl Subagents {
 
     /// Stops `session` if it is a child, and all those below it. Returns once none works.
     pub async fn stop(&self, session: i64) {
+        self.stopped(Some(session)).await;
+    }
+
+    /// Stops every child, of whichever session. Returns once none works.
+    pub async fn close(&self) {
+        self.stopped(None).await;
+    }
+
+    async fn stopped(&self, session: Option<i64>) {
         let (reply, stopped) = oneshot::channel();
-        drop(self.0.send(Request::Stop { session, reply }));
+        drop(self.asks.send(Request::Stop { session, reply }));
         // An error is that of a runner that is gone, and its children with it.
         drop(stopped.await);
+    }
+
+    /// How many sessions work below `root`, which no call started, or wait for others that do.
+    #[must_use]
+    pub fn unfinished(&self, root: i64) -> usize {
+        self.unfinished.borrow().get(&root).copied().unwrap_or(0)
+    }
+
+    /// Waits until one more, or one less, is unfinished than at the last call.
+    pub async fn changed(&mut self) {
+        if self.unfinished.changed().await.is_err() {
+            // The runner is gone.
+            future::pending::<()>().await;
+        }
     }
 
     /// The prompt that calls waits for this, so it does not heed the cancel: the answer comes at
@@ -113,7 +151,7 @@ impl Subagents {
     async fn delegate(&self, call: ToolCall) -> Result<String, Refused> {
         let asked = tool::parse(&call.call)?;
         let (reply, answer) = oneshot::channel();
-        drop(self.0.send(Request::Delegate {
+        drop(self.asks.send(Request::Delegate {
             session: call.session,
             asked,
             reply,
@@ -139,7 +177,10 @@ fn output(answer: Result<String, Refused>) -> ToolOutput {
 impl Runner {
     /// Runs the children of `agent`, whose sessions are in `store`, until every [`Subagents`] is gone.
     pub async fn run(self, store: Store, agent: impl Agent + 'static) {
-        let Self(mut requests) = self;
+        let Self {
+            asked: mut requests,
+            unfinished,
+        } = self;
         let mut tree = Tree {
             store,
             agent: Arc::new(agent),
@@ -158,6 +199,12 @@ impl Runner {
                 Some(joined) = tree.working.join_next_with_id() => tree.returned(joined),
             }
             tree.tell_stopped();
+            unfinished.send_if_modified(|counts| {
+                let now = tree.counts();
+                let changed = *counts != now;
+                *counts = now;
+                changed
+            });
         }
     }
 }
@@ -186,7 +233,7 @@ struct Tree<A> {
     /// The session of each task of `working`.
     tasks: HashMap<task::Id, i64>,
     /// Who waits until nothing works at or below a session.
-    stops: Vec<(i64, oneshot::Sender<()>)>,
+    stops: Vec<(Option<i64>, oneshot::Sender<()>)>,
 }
 
 impl<A: Agent + 'static> Tree<A> {
@@ -365,9 +412,9 @@ impl<A: Agent + 'static> Tree<A> {
             node.ended = Some(ended);
         }
         // One that is done has none. Else nobody would read what they find.
-        for below in self.below(id) {
+        for below in self.below(Some(id)) {
             if below != id {
-                self.cancel(below);
+                self.cancel(Some(below));
             }
         }
         let mut next = Some(id);
@@ -400,10 +447,19 @@ impl<A: Agent + 'static> Tree<A> {
             Some(node) => Some(&node.queue),
             None => self.roots.get(&parent),
         };
-        if let Some(queue) = queue {
+        if let Some(queue) = queue
+            && !self.is_apart(parent, id)
+        {
             queue.report(self.report(parent, id, ended));
         }
         Some(parent)
+    }
+
+    /// Whether the user went back to before the call that started `id`: `parent` does not know of it
+    /// then. It is owed the report on the branch that has the call.
+    fn is_apart(&self, parent: i64, id: i64) -> bool {
+        // What cannot be read now is said by the report.
+        self.store.is_apart(parent, id).unwrap_or(false)
     }
 
     /// What `parent` is told of `id`, which `ended`.
@@ -430,14 +486,25 @@ impl<A: Agent + 'static> Tree<A> {
         }
     }
 
-    /// `session` if it is a child, and all those below it.
-    fn below(&self, session: i64) -> Vec<i64> {
+    /// `session` if it is a child, and all those below it. Every child when it is none.
+    fn below(&self, session: Option<i64>) -> Vec<i64> {
         let ids = self.nodes.keys().copied();
-        ids.filter(|id| self.up(*id).any(|one| one == session))
+        ids.filter(|id| session.is_none_or(|session| self.up(*id).any(|one| one == session)))
             .collect()
     }
 
-    fn cancel(&self, session: i64) {
+    fn counts(&self) -> Counts {
+        let mut counts = Counts::new();
+        for id in self.nodes.keys() {
+            if let Some(root) = self.up(*id).last() {
+                let count = counts.entry(root).or_default();
+                *count = count.saturating_add(1);
+            }
+        }
+        counts
+    }
+
+    fn cancel(&self, session: Option<i64>) {
         for id in self.below(session) {
             if let Some(node) = self.nodes.get(&id) {
                 node.cancel.send_replace(true);
