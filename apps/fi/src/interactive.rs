@@ -5,6 +5,7 @@
 //! `fi` without a prompt, in a terminal: what the UI asks for is done on one provider, and on one
 //! toolbox and session until `/new` or `/resume`.
 
+mod agents;
 mod refresh;
 mod review;
 mod shell;
@@ -40,6 +41,7 @@ use tokio::{
 };
 
 use self::{
+    agents::Watched,
     refresh::{Refreshed, Refreshes, due},
     shell::Shell,
 };
@@ -112,6 +114,8 @@ struct Link {
     /// Dropping it stops the last side question.
     aside: Option<oneshot::Sender<()>>,
     refreshes: Refreshes,
+    /// What is open of the agents.
+    watched: Option<Watched>,
 }
 
 impl Link {
@@ -148,6 +152,7 @@ impl Link {
             asking: JoinSet::new(),
             aside: None,
             refreshes: Refreshes::new(provider.cache()),
+            watched: None,
         }
     }
 
@@ -279,6 +284,41 @@ impl Link {
     fn children(&mut self, children: Option<&Subagents>) {
         self.footer.children = children.map(|children| children.unfinished(self.session));
         self.footer();
+    }
+
+    /// Waits until something that runs beside the session is ready, and shows it.
+    async fn heard(&mut self) {
+        tokio::select! {
+            biased;
+            Some(listed) = self.listing.join_next() => self.listed(listed),
+            Some(found) = self.reviewing.join_next() => self.say(review::update(found)),
+            Some(read) = self.reading.join_next() => self.read(read),
+            Some(asked) = self.asking.join_next() => self.answered(asked),
+            Some(refreshed) = self.refreshes.next() => self.refreshed(refreshed),
+            () = due(self.watched.as_ref().map(Watched::wait)) => self.look(),
+        }
+    }
+
+    /// Shows `watched` of the agents, and nothing else of them from now on.
+    fn watch(&mut self, watched: Option<Watched>) {
+        self.watched = watched;
+        self.look();
+    }
+
+    /// Reads again what is open of the agents.
+    fn look(&mut self) {
+        let Some(ref mut watched) = self.watched else {
+            return;
+        };
+        match watched.read(&self.store, self.session) {
+            Ok(Some(update)) => self.say(update),
+            Ok(None) => {}
+            Err(error) => {
+                // It would fail again and again.
+                self.watched = None;
+                self.say(Update::Error(described(&error)));
+            }
+        }
     }
 
     /// Asks the `children` of this session to stop, and does not wait for it.
@@ -800,26 +840,7 @@ impl App {
                     self.link.ran(ran);
                     continue;
                 }
-                Some(listed) = self.link.listing.join_next() => {
-                    self.link.listed(listed);
-                    continue;
-                }
-                Some(found) = self.link.reviewing.join_next() => {
-                    self.link.say(review::update(found));
-                    continue;
-                }
-                Some(read) = self.link.reading.join_next() => {
-                    self.link.read(read);
-                    continue;
-                }
-                Some(asked) = self.link.asking.join_next() => {
-                    self.link.answered(asked);
-                    continue;
-                }
-                Some(refreshed) = self.link.refreshes.next() => {
-                    self.link.refreshed(refreshed);
-                    continue;
-                }
+                () = self.link.heard() => continue,
                 () = due(wait) => {
                     self.link.refresh();
                     continue;
@@ -865,6 +886,9 @@ impl App {
                 Some(Command::StopChildren) => {
                     self.link.stop_children(self.children.as_ref());
                 }
+                Some(Command::Agents) => self.link.watch(Some(Watched::list())),
+                Some(Command::Log(id)) => self.link.watch(Some(Watched::log(id))),
+                Some(Command::LeaveAgents) => self.link.watch(None),
                 Some(Command::Context) => self.link.context(),
                 Some(Command::Tables) => self.link.tables(),
                 Some(Command::Branch(to)) => {
@@ -967,11 +991,7 @@ impl App {
                         link.event(event, queue, shell);
                     }
                     ran = shell.ended() => link.ran(ran),
-                    Some(listed) = link.listing.join_next() => link.listed(listed),
-                    Some(found) = link.reviewing.join_next() => link.say(review::update(found)),
-                    Some(read) = link.reading.join_next() => link.read(read),
-                    Some(asked) = link.asking.join_next() => link.answered(asked),
-                    Some(refreshed) = link.refreshes.next() => link.refreshed(refreshed),
+                    () = link.heard() => {}
                     () = due(wait), if flow == Flow::Continue => link.refresh(),
                     () = changed(children) => link.children(children.as_ref()),
                     command = commands.recv(), if flow == Flow::Continue => {
@@ -1290,6 +1310,9 @@ fn asked_while_working(
         Some(Command::Side { id, question }) => link.ask(id, question, None),
         Some(Command::StopSide) => link.aside = None,
         Some(Command::StopChildren) => link.stop_children(children),
+        Some(Command::Agents) => link.watch(Some(Watched::list())),
+        Some(Command::Log(id)) => link.watch(Some(Watched::log(id))),
+        Some(Command::LeaveAgents) => link.watch(None),
         Some(Command::Context) => link.context(),
         Some(Command::Tables) => link.tables(),
         Some(
@@ -1423,7 +1446,7 @@ mod tests {
     use tempfile::TempDir;
     use tokio::sync::mpsc::{self, UnboundedReceiver};
 
-    use super::{Link, Refreshed, branch, files, told};
+    use super::{Link, Refreshed, Watched, branch, files, told};
 
     /// A session with one answered prompt, whose cache is about to be lost.
     struct Idle {
@@ -1487,6 +1510,17 @@ mod tests {
                 shown,
             }
         }
+    }
+
+    #[test]
+    fn the_agents_are_read_again_only_after_a_while() {
+        let mut idle = Idle::new();
+        let list = Watched::list();
+        assert_eq!(list.wait(), Duration::ZERO);
+        idle.link.watch(Some(list));
+        assert!(matches!(idle.shown.try_recv(), Ok(Update::Agents(_))));
+        let wait = idle.link.watched.as_ref().map(Watched::wait);
+        assert!(wait.unwrap() > Duration::from_millis(500));
     }
 
     #[test]

@@ -16,6 +16,7 @@ mod diff;
 mod editor;
 mod footer;
 mod list;
+mod log;
 mod markdown;
 mod menu;
 mod print;
@@ -41,7 +42,7 @@ use fi_core::{Effort, Entry, Event};
 
 pub use crate::{
     footer::Footer,
-    list::{ContextRow, ModelRow, SessionRow},
+    list::{AgentRow, ContextRow, ModelRow, SessionRow},
     review::{ReviewFile, ReviewKind, ReviewLine, ReviewSign},
     side::SideNews,
     table::{TableCell, TableData},
@@ -114,6 +115,17 @@ pub enum Update {
         /// The tokens a compaction would leave. None when there is nothing to compact.
         compaction: Option<u64>,
     },
+    /// The sessions that work or worked for this one, asked for by [`Command::Agents`].
+    Agents(Vec<AgentRow>),
+    /// What one of them did, asked for by [`Command::Log`].
+    Log {
+        /// Which one, and how it is now.
+        agent: AgentRow,
+        /// Its entries, each with the time it was stored.
+        entries: Vec<(SystemTime, Entry)>,
+        /// These are all of them, and not only those stored since the last ones.
+        whole: bool,
+    },
     /// The results that are tables, oldest first, asked for by [`Command::Tables`].
     Tables(Vec<TableData>),
     /// The entries of the session on all its branches, asked for by [`Command::Tree`].
@@ -181,6 +193,13 @@ pub enum Command {
     StopSide,
     /// Stop the sessions that work for this one.
     StopChildren,
+    /// List the sessions that work or worked for this one, as [`Update::Agents`], and again as they
+    /// go on.
+    Agents,
+    /// Show what this one of them does, as [`Update::Log`], in place of the list.
+    Log(i64),
+    /// Neither the list nor a log is shown any more.
+    LeaveAgents,
     /// Say what fills the context, as [`Update::Context`].
     Context,
     /// Show the results that are tables, as [`Update::Tables`].

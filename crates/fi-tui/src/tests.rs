@@ -4,6 +4,7 @@
 
 //! The UI as it is drawn, and what keys and news do to it.
 
+mod agents;
 mod blocks;
 mod context;
 mod folds;

@@ -76,13 +76,16 @@ with recursive path(id, parent, kind, body) as (
 ) select kind, body from path order by id
 ";
 
-/// From an entry of a session, or from its head, back to its first, oldest first.
+/// From an entry of a session, or from its head, back to its first, or to the one after `?3`.
+/// Oldest first.
 const HISTORY: &str = "
 with recursive path(id, parent, created_at, kind, body) as (
   select e.id, e.parent, e.created_at, e.kind, e.body from session s
-  join entry e on e.id = coalesce(?2, s.head) and e.session = s.id where s.id = ?1
+  join entry e on e.id = coalesce(?2, s.head) and e.session = s.id
+  where s.id = ?1 and e.id > coalesce(?3, 0)
   union all
   select e.id, e.parent, e.created_at, e.kind, e.body from path p join entry e on e.id = p.parent
+  where e.id > coalesce(?3, 0)
 ) select id, parent, created_at, kind, body from path order by id
 ";
 
@@ -335,9 +338,10 @@ impl Database {
             .map_err(|source| StoreError::Context(source.into()))
     }
 
-    /// Each entry of session `id` from the first to its head, oldest first.
-    pub(crate) fn history(&self, id: i64) -> Result<Vec<Row>, StoreError> {
-        history(&self.0, id, None)
+    /// Each entry of session `id` from the one after `after`, or from the first, to its head, oldest
+    /// first.
+    pub(crate) fn history(&self, id: i64, after: Option<i64>) -> Result<Vec<Row>, StoreError> {
+        history(&self.0, id, None, after)
     }
 
     /// The journal of the stored session `id`.
@@ -506,7 +510,7 @@ impl Journal {
     /// Each entry from the first to `to`, or to the head, oldest first. Nothing when `to` is not
     /// one of the session.
     pub(crate) fn history(&self, to: Option<i64>) -> Result<Vec<Row>, StoreError> {
-        history(&self.connection, self.session, to)
+        history(&self.connection, self.session, to, None)
     }
 
     pub(crate) fn entries(&self) -> Result<Vec<Row>, StoreError> {
@@ -593,11 +597,18 @@ impl Journal {
     }
 }
 
-/// Each entry of `session` from the first to `to`, or to the head, oldest first.
-fn history(connection: &Connection, session: i64, to: Option<i64>) -> Result<Vec<Row>, StoreError> {
+/// Each entry of `session` from the one after `after`, or from the first, to `to`, or to the head,
+/// oldest first.
+fn history(
+    connection: &Connection,
+    session: i64,
+    to: Option<i64>,
+    after: Option<i64>,
+) -> Result<Vec<Row>, StoreError> {
     let rows: Vec<Past> = sql_query(HISTORY)
         .bind::<BigInt, _>(session)
         .bind::<Nullable<BigInt>, _>(to)
+        .bind::<Nullable<BigInt>, _>(after)
         .load(&mut *connection.get())
         .map_err(|source| StoreError::Context(source.into()))?;
     Ok(rows.into_iter().map(row).collect())
@@ -714,7 +725,7 @@ fn millis(time: SystemTime) -> i64 {
 }
 
 /// A time of the database, which is never before 1970.
-fn unsigned(time: i64) -> u64 {
+pub(crate) fn unsigned(time: i64) -> u64 {
     u64::try_from(time).unwrap_or_default()
 }
 

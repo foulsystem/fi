@@ -4,12 +4,15 @@
 
 //! The children of a session: those that its calls started.
 
-use std::path::PathBuf;
+use std::{path::PathBuf, time::SystemTime};
 
 use diesel::sql_types::{BigInt, Bool, Nullable, Text};
-use fi_core::{Ended, Entry, Report};
+use fi_core::{Cost, Ended, Entry, Report};
 
-use crate::{LOCK, Session, Store, StoreError, derived, locked, records};
+use crate::{
+    LOCK, Record, Session, Store, StoreError, catalog::since_1970, derived, locked, records,
+    sqlite::unsigned,
+};
 
 /// A session that a call of another one started.
 #[derive(Debug, diesel::QueryableByName)]
@@ -35,6 +38,25 @@ pub struct Caller {
     pub entry: i64,
     /// Its directory.
     pub cwd: PathBuf,
+}
+
+/// A session that a call of another one started, or a call of a session below that one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Descendant {
+    /// Its number.
+    pub id: i64,
+    /// How many calls lead to it, from one on.
+    pub depth: usize,
+    /// The first line of what it was asked.
+    pub task: String,
+    /// When it was made.
+    pub started_at: SystemTime,
+    /// When its last entry was stored.
+    pub stored_at: SystemTime,
+    /// How it ended. `None` while it is in use.
+    pub ended: Option<Ended>,
+    /// What it cost, with all below it.
+    pub cost: Cost,
 }
 
 /// What a parent was not told yet of a child.
@@ -64,6 +86,45 @@ impl Store {
     /// When they cannot be read.
     pub fn children(&self, id: i64) -> Result<Vec<Child>, StoreError> {
         self.database.children(id)
+    }
+
+    /// Every session below session `id`, on all its branches, also while they are in use. Each one
+    /// is followed by those below it, the oldest first.
+    ///
+    /// # Errors
+    ///
+    /// When they cannot be read.
+    pub fn descendants(&self, id: i64) -> Result<Vec<Descendant>, StoreError> {
+        let rows = self.database.descendants(id)?.into_iter();
+        rows.map(|row| {
+            let ended = match row.told {
+                Some(ref told) => {
+                    serde_json::from_str(told).map_err(|source| StoreError::List(source.into()))?
+                }
+                None if row.done => Ended::Done,
+                None => Ended::Interrupted,
+            };
+            Ok(Descendant {
+                id: row.id,
+                depth: usize::try_from(row.depth).unwrap_or(usize::MAX),
+                task: row.task,
+                started_at: since_1970(unsigned(row.created_at)),
+                stored_at: since_1970(unsigned(row.stored_at)),
+                ended: (!self.is_used(row.id)?).then_some(ended),
+                cost: self.cost(row.id)?,
+            })
+        })
+        .collect()
+    }
+
+    /// The entries of session `id` from the one after `after`, or from its first, to its head, also
+    /// while it is in use.
+    ///
+    /// # Errors
+    ///
+    /// When they cannot be read.
+    pub fn log(&self, id: i64, after: Option<i64>) -> Result<Vec<Record>, StoreError> {
+        records(self.database.history(id, after)?)
     }
 
     /// Session `id` as its own call sees it, while it is in use.
@@ -134,8 +195,7 @@ impl Store {
 
     fn news_of(&self, child: Child) -> Result<Option<News>, StoreError> {
         // Before its entries, which are then all of those of a child that is not in use.
-        let path = self.directory(child.id).join(LOCK);
-        let working = locked(&path).map_err(|source| StoreError::Lock { path, source })?;
+        let working = self.is_used(child.id)?;
         let report = self.report_of(child)?;
         Ok(report.map(|report| {
             if working {
@@ -146,9 +206,15 @@ impl Store {
         }))
     }
 
+    /// Whether a process uses session `id`.
+    fn is_used(&self, id: i64) -> Result<bool, StoreError> {
+        let path = self.directory(id).join(LOCK);
+        locked(&path).map_err(|source| StoreError::Lock { path, source })
+    }
+
     /// The report of `child` if it ended now.
     fn report_of(&self, child: Child) -> Result<Option<Report>, StoreError> {
-        let mut past = records(self.database.history(child.id)?)?;
+        let mut past = records(self.database.history(child.id, None)?)?;
         past.retain(|record| child.reported.is_none_or(|reported| record.id > reported));
         // An effort or a compaction is nothing a parent waits for.
         let last = past

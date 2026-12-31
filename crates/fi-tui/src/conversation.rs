@@ -5,7 +5,7 @@
 //! A conversation as the UI shows it: its blocks, the place in them, what is selected and searched.
 //! That of the session is one, and the log of an agent another.
 
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use fi_core::{Content, Entry, Event, Part, Report};
@@ -62,6 +62,8 @@ pub(crate) struct Conversation {
     pub(crate) selection: Option<Selection>,
     /// The last turn, until it is folded.
     turn: Option<Turn>,
+    /// When the message of that turn was stored, if it was read from there.
+    sent: Option<SystemTime>,
     /// Where it was drawn.
     pub(crate) area: Rect,
     detail: Detail,
@@ -94,7 +96,7 @@ impl Conversation {
         usize::from(self.area.height)
     }
 
-    fn scroll(&mut self, rows: isize, now: Instant) {
+    pub(crate) fn scroll(&mut self, rows: isize, now: Instant) {
         self.transcript.scroll(rows, self.height(), now);
     }
 
@@ -136,9 +138,12 @@ impl Conversation {
         self.totals = Totals::default();
         self.selection = None;
         self.turn = None;
+        self.add(entries, now)
+    }
+
+    /// Shows stored entries after what is shown. Returns what the user asked in them.
+    pub(crate) fn add(&mut self, entries: &[(SystemTime, Entry)], now: Instant) -> Vec<String> {
         let mut prompts = Vec::new();
-        // When the message of the turn was stored.
-        let mut sent = UNIX_EPOCH;
         for &(at, ref entry) in entries {
             match *entry {
                 Entry::User(ref content) => {
@@ -158,7 +163,7 @@ impl Conversation {
                     let message = self.transcript.blocks().len();
                     self.transcript.push(Body::User(shown.join("\n")));
                     self.turn = Some(Turn::new(message, Duration::ZERO, now));
-                    sent = at;
+                    self.sent = Some(at);
                 }
                 Entry::Assistant {
                     ref parts, usage, ..
@@ -178,6 +183,7 @@ impl Conversation {
                         }
                     }
                     if let Some(ref mut turn) = self.turn {
+                        let sent = self.sent.unwrap_or(at);
                         let took = at.duration_since(sent).unwrap_or_default();
                         turn.stored(answer, took, !called);
                     }
@@ -200,7 +206,7 @@ impl Conversation {
                 Entry::Effort(_) => {}
                 Entry::Report(ref report) => {
                     if self.report(report.clone(), now) {
-                        sent = at;
+                        self.sent = Some(at);
                     }
                 }
                 Entry::Compaction(_) => {

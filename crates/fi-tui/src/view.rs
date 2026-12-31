@@ -29,14 +29,18 @@ pub(crate) fn draw(app: &mut App, area: Rect, buffer: &mut Buffer, now: Instant,
     let rows = area.height;
     let most = (rows.saturating_mul(3) / 10).max(5);
     let border = Style::new().fg(theme::effort(app.footer.effort));
-    if let Some(ref mut review) = app.review {
+    if app.review.is_some() || app.log.is_some() {
         let footer = footer::lines(&app.footer, &app.session.totals, width, wall);
         let below = u16::try_from(footer.len()).unwrap_or(u16::MAX);
         let above = Rect {
             height: rows.saturating_sub(below),
             ..area
         };
-        review.draw(above, buffer, most, border);
+        if let Some(ref mut review) = app.review {
+            review.draw(above, buffer, most, border);
+        } else if let Some(ref mut log) = app.log {
+            log.draw(above, buffer, now);
+        }
         for (y, line) in (above.bottom()..area.bottom()).zip(footer) {
             put(buffer, area, y, &line);
         }

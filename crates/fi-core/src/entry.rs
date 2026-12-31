@@ -150,13 +150,21 @@ impl Report {
     /// Its first line: which child, how it ended, and its task.
     #[must_use]
     pub fn heading(&self) -> String {
-        let ended = match self.ended {
-            Ended::Done => "done",
-            Ended::Stopped => "stopped",
-            Ended::Failed(ref why) => &format!("failed ({why})"),
-            Ended::Interrupted => "interrupted",
-        };
-        format!("report of session {}, {ended}: {}", self.session, self.task)
+        format!(
+            "report of session {}, {}: {}",
+            self.session, self.ended, self.task
+        )
+    }
+}
+
+impl fmt::Display for Ended {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::Done => formatter.write_str("done"),
+            Self::Stopped => formatter.write_str("stopped"),
+            Self::Failed(ref why) => write!(formatter, "failed ({why})"),
+            Self::Interrupted => formatter.write_str("interrupted"),
+        }
     }
 }
 

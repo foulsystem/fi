@@ -19,6 +19,7 @@ use crate::{
     conversation::{Conversation, WHEEL},
     footer::Footer,
     list::Picker,
+    log::Log,
     menu::{self, Action, Menu, SIDE, Word},
     prompt::Prompt,
     review::Review,
@@ -79,6 +80,8 @@ pub(crate) struct App {
     asked: u64,
     /// What is open in place of all but the footer.
     pub(crate) review: Option<Review>,
+    /// The same, of an agent. The list it was taken from stays open below it.
+    pub(crate) log: Option<Box<Log>>,
     files: Files,
     /// When `Ctrl+C` was last pressed.
     cleared: Option<Instant>,
@@ -167,6 +170,22 @@ impl App {
                 self.picker
                     .take_if(|picker| matches!(*picker, Picker::Side(_)));
             }
+            Update::Agents(rows) => {
+                if let Some(Picker::Agents(ref mut list)) = self.picker {
+                    list.fill(rows, false);
+                }
+            }
+            Update::Log {
+                agent,
+                entries,
+                whole,
+            } => {
+                if let Some(ref mut log) = self.log
+                    && log.id == agent.id
+                {
+                    log.fill(&agent, &entries, whole, now);
+                }
+            }
             Update::Context { rows, compaction } => {
                 if let Some(Picker::Context(ref mut list)) = self.picker {
                     let tokens = rows.iter().map(|row| row.tokens).sum();
@@ -196,6 +215,10 @@ impl App {
                 let text = clean(&text.replace("\r\n", "\n").replace('\r', "\n"));
                 if let Some(ref mut review) = self.review {
                     review.paste(&text);
+                    Vec::new()
+                } else if let Some(ref mut log) = self.log {
+                    let log = &mut log.conversation;
+                    log.type_search(|query| query.push_str(&text), now);
                     Vec::new()
                 } else if let Some(ref mut picker) = self.picker {
                     picker.paste(&text);
@@ -227,13 +250,22 @@ impl App {
         // A shortcut that the terminal has no use for is not text.
         if matches!(key.code, KeyCode::Char(_)) && key.modifiers.contains(KeyModifiers::SUPER) {
             return match key.code {
-                KeyCode::Char('c') => self.session.copy_selection(now),
+                KeyCode::Char('c') => match self.log {
+                    Some(ref mut log) => log.conversation.copy_selection(now),
+                    None => self.session.copy_selection(now),
+                },
                 _ => Vec::new(),
             };
         }
         if self.review.is_some() {
             self.review_key(key);
             return Vec::new();
+        }
+        if let Some(ref mut log) = self.log {
+            return log.key(key, now).unwrap_or_else(|| {
+                self.log = None;
+                vec![Effect::Command(Command::Agents)]
+            });
         }
         if self.picker.is_some() {
             return self.picker_key(key);
@@ -387,6 +419,10 @@ impl App {
         let Some(picked) = self.picker.as_mut().and_then(|picker| picker.key(key)) else {
             return Vec::new();
         };
+        if let Some(Command::Log(id)) = picked.command {
+            self.log = Some(Box::new(Log::new(id)));
+            return vec![Effect::Command(Command::Log(id))];
+        }
         if let Some(Picker::Side(side)) = self.picker.take() {
             self.side = Some(side);
         }
@@ -536,6 +572,9 @@ impl App {
                 _ => {}
             }
             return Vec::new();
+        }
+        if let Some(ref mut log) = self.log {
+            return log.conversation.mouse(mouse, now);
         }
         if let Some(Picker::Side(ref mut side)) = self.picker {
             // The rest is for the conversation, which can still be marked and copied.

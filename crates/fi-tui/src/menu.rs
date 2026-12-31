@@ -30,7 +30,11 @@ pub(crate) struct Named {
 impl Named {
     /// Whether there is such a command in a fi that can run `children`, or not.
     fn is_offered(&self, children: bool) -> bool {
-        children || !matches!(self.action, Action::Ask(Command::StopChildren))
+        let of_children = matches!(
+            self.action,
+            Action::Ask(Command::Agents | Command::StopChildren)
+        );
+        children || !of_children
     }
 }
 
@@ -48,7 +52,7 @@ pub(crate) enum Action {
 pub(crate) const SIDE: &str = "/btw";
 
 /// The commands, in the order the list shows them.
-pub(crate) const COMMANDS: [Named; 13] = [
+pub(crate) const COMMANDS: [Named; 14] = [
     Named {
         name: "/new",
         does: "start a new session",
@@ -113,6 +117,12 @@ pub(crate) const COMMANDS: [Named; 13] = [
         name: SIDE,
         does: "ask a question beside the work",
         action: Action::Side,
+        waits: false,
+    },
+    Named {
+        name: "/agents",
+        does: "see the agents and their logs",
+        action: Action::Ask(Command::Agents),
         waits: false,
     },
     Named {
