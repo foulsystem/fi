@@ -716,6 +716,7 @@ fn thinking_lists_the_efforts_from_the_current_one() {
         for effort in Effort::ALL {
             assert!(listed.contains(effort.name()), "{listed}");
         }
+        assert!(window.text().contains("Select the effort"));
         assert!(chosen(&mut window).contains("high"));
         window.key(KeyCode::Down);
         assert_eq!(enter(&mut window), Some(Command::Effort(Effort::Xhigh)));
@@ -729,6 +730,14 @@ fn thinking_lists_the_efforts_from_the_current_one() {
         assert!(window.key(KeyCode::Esc).is_empty());
         assert_eq!(window.app.footer.effort, Effort::Xhigh);
     }
+}
+
+#[test]
+fn the_efforts_take_at_most_half_of_the_window() {
+    let mut window = Window::new(80, 16);
+    window.write("/thinking");
+    enter(&mut window);
+    assert_eq!(rows(&mut window).len(), 3);
 }
 
 #[test]

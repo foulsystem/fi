@@ -279,6 +279,11 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_cache_holds_for_any_effort_by_default() {
+        assert!(!Script(Mutex::default()).cache_needs_same_effort());
+    }
+
     /// Echoes the name of the call. `cancel` cancels, as a user would while it runs, `change`
     /// changes a file, and `refuse` does not run. Keeps what it is told it ran.
     struct Echo(watch::Sender<bool>, [ToolSpec; 1], Mutex<Vec<String>>);

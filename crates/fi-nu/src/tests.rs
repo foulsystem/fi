@@ -10,6 +10,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use nu_command::External;
+use nu_protocol::engine::Command as _;
 use tokio::time;
 
 use crate::{Ended, Nu};
@@ -130,6 +132,14 @@ async fn a_search_of_rg_without_a_match_is_no_failure() {
         assert_eq!(ended, Ended::Failed, "{source}: {written}");
         assert!(!written.contains("\nafter"), "{source}: {written}");
     }
+}
+
+#[tokio::test]
+async fn run_external_is_described_as_that_of_nushell() {
+    let mut shell = Shell::new("described");
+    let source = "scope commands | where name == run-external | get 0.description";
+    let described = shell.out(source).await;
+    assert_eq!(described.trim_end(), External.description());
 }
 
 #[tokio::test]

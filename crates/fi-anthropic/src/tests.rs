@@ -347,6 +347,12 @@ async fn every_request_starts_with_the_one_before() {
     );
 }
 
+#[test]
+fn the_cache_of_the_default_model_holds_for_any_effort() {
+    let provider = Anthropic::new(MockHttpClient::new().client(), DEFAULT_MODEL);
+    assert!(!provider.cache_needs_same_effort());
+}
+
 #[tokio::test]
 async fn an_older_model_gets_the_last_effort_at_the_top_only() {
     for (model, sent, recorded) in [

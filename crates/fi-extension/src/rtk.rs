@@ -178,6 +178,7 @@ exit 1
         assert!(extension(Path::new("/"), bin.env()).is_none());
         assert!(extension(Path::new("/"), Vec::new()).is_none());
         bin.install_rtk();
-        assert!(extension(Path::new("/"), bin.env()).is_some());
+        let found = extension(Path::new("/"), bin.env());
+        assert_eq!(found.unwrap().name, "rtk");
     }
 }
