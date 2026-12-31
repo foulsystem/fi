@@ -746,6 +746,10 @@ criteria = "safe-to-deploy"
 version = "0.4.35"
 criteria = "safe-to-deploy"
 
+[[exemptions.imagesize]]
+version = "0.15.0"
+criteria = "safe-to-deploy"
+
 [[exemptions.indexmap]]
 version = "2.15.0"
 criteria = "safe-to-deploy"

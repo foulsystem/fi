@@ -328,6 +328,16 @@ When a window of a subscription is used up, `retry-after` should give the time t
 
 The limit is 47 times the longest silence, and not less: one that is too short throws away a response already paid for, and asks for it again. These are 10 turns of one morning, all without a fallback to another model.
 
+## The size of images
+
+`read` takes an image of at most 3,000 px a side. The [docs](https://platform.claude.com/docs/en/build-with-claude/vision#request-limits) advise that for a request with more than 20 images, where the usual limit of 8,000 px does not hold. An entry is never changed, so one accepted long ago would block the session when the 21st arrives. A full-screen 4K screenshot is 3,840 px wide. Nothing is lost: Claude scales a larger image down to 2,576 px at most.
+
+**Checked** on 2026-12-31 with a login: Opus 5.6 accepted 21 images of 3,000 by 10 px. The 2,000 px that other agents use no longer holds.
+
+**`imagesize`** reads the width and height: MIT, no dependency, only four of its formats built. Its code for those four was read at 0.15.0: no `unsafe`, nothing that panics, and no loop without progress. It replaces about 50 lines, most of them for JPEG and the three kinds of WebP.
+
+**Left out:** a damaged image or a PDF with a password can still block a session.
+
 ## Lines already shown
 
 Asked by you on 2026-12-28, after [pi-readcache](https://github.com/Gurpartap/pi-readcache). Simulated on your 496 pi sessions, as the share of the context that would not be sent, each byte counted once per request that carries it. The first figure cuts the context at about 200k tokens, as fi will; the second keeps it until pi compacted.

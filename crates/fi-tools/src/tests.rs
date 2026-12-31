@@ -23,6 +23,67 @@ fn file(directory: &TempDir, name: &str, content: impl AsRef<[u8]>) -> PathBuf {
     path
 }
 
+/// The bytes that `images` adds after the size: a GIF has 3 more in its header.
+const AFTER_SIZE: usize = 3;
+
+/// The start of an image of each format, with its size.
+fn images(width: u16, height: u16) -> [(&'static str, Vec<u8>); 6] {
+    let (wide, high) = (u32::from(width), u32::from(height));
+    let webp = |rest: &[&[u8]]| [b"RIFF\0\0\0\0WEBP", rest.concat().as_slice()].concat();
+    let [w0, w1, w2, _] = (wide.saturating_sub(1)).to_le_bytes();
+    let [h0, h1, h2, _] = (high.saturating_sub(1)).to_le_bytes();
+    let packed = wide.saturating_sub(1) | (high.saturating_sub(1) << 14_u32);
+    [
+        (
+            "image/png",
+            [
+                b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".as_slice(),
+                &wide.to_be_bytes(),
+                &high.to_be_bytes(),
+            ]
+            .concat(),
+        ),
+        (
+            "image/gif",
+            [
+                b"GIF89a".as_slice(),
+                &width.to_le_bytes(),
+                &height.to_le_bytes(),
+            ]
+            .concat(),
+        ),
+        (
+            "image/jpeg",
+            [
+                b"\xff\xd8\xff\xe0\0\x04\0\0\xff\xc0\0\x11\x08".as_slice(),
+                &height.to_be_bytes(),
+                &width.to_be_bytes(),
+            ]
+            .concat(),
+        ),
+        (
+            "image/webp",
+            webp(&[
+                b"VP8 \0\0\0\0\0\0\0\x9d\x01\x2a",
+                &width.to_le_bytes(),
+                &height.to_le_bytes(),
+            ]),
+        ),
+        (
+            "image/webp",
+            webp(&[b"VP8L\0\0\0\0\x2f", &packed.to_le_bytes()]),
+        ),
+        (
+            "image/webp",
+            webp(&[b"VP8X\0\0\0\0\0\0\0\0", &[w0, w1, w2, h0, h1, h2]]),
+        ),
+    ]
+    .map(|(mime, mut bytes)| {
+        bytes.extend([0; AFTER_SIZE]);
+        (mime, bytes)
+    })
+}
+
 /// The status and the text of lines of `path`.
 fn lines(path: &Path, offset: Option<usize>, limit: Option<usize>) -> (String, String) {
     let number = |number: usize| NonZeroUsize::new(number).unwrap();
@@ -113,7 +174,12 @@ fn read_says_what_to_do_instead() {
             64 * 1024 * 1024,
             "over 64 MiB: read it with nu",
         ),
-        ("image", "GIF89a", 7_500_000, "over the limit of 7.5 MB"),
+        (
+            "image",
+            "GIF89a\x01\0\x01\0\0\0\0",
+            7_500_000,
+            "over the limit of 7.5 MB",
+        ),
         ("pdf", "%PDF-", 20_000_000, "over the limit of 20 MB"),
     ] {
         let large = file(&directory, name, head);
@@ -133,14 +199,11 @@ fn read_says_what_to_do_instead() {
 #[test]
 fn read_knows_images_and_pdfs_by_their_first_bytes() {
     let directory = tempfile::tempdir().unwrap();
-    for (bytes, mime) in [
-        (&b"\x89PNG\r\n\x1a\n\0"[..], "image/png"),
-        (b"\xff\xd8\xff\xe0", "image/jpeg"),
-        (b"GIF87a\x01", "image/gif"),
-        (b"GIF89a\x01", "image/gif"),
-        (b"RIFF\x04\0\0\0WEBPVP8 ", "image/webp"),
-        (b"%PDF-1.7\n", "application/pdf"),
-    ] {
+    let others = [
+        ("image/gif", b"GIF87a\x01\0\x01\0\0\0\0".to_vec()),
+        ("application/pdf", b"%PDF-1.7\n".to_vec()),
+    ];
+    for (mime, bytes) in images(1, 1).into_iter().chain(others) {
         let path = file(&directory, "wrong.txt", bytes);
         let Contents::Media { mime: found, data } = read(&path, None, None, None).unwrap() else {
             panic!("{mime} read as text");
@@ -164,6 +227,53 @@ fn read_knows_images_and_pdfs_by_their_first_bytes() {
             data: "JVBERi0=".to_owned()
         }
     );
+}
+
+#[test]
+fn an_image_over_3000_px_is_refused() {
+    let directory = tempfile::tempdir().unwrap();
+    for (mime, bytes) in images(3000, 3000) {
+        let path = file(&directory, "a", bytes);
+        assert!(
+            matches!(read(&path, None, None, None), Ok(Contents::Media { mime: found, .. }) if found == mime),
+            "{mime}"
+        );
+    }
+    for (width, height) in [(3001, 10), (10, 3001)] {
+        for (mime, bytes) in images(width, height) {
+            let path = file(&directory, "a", bytes);
+            let said = refused(&path, None).to_string();
+            assert!(
+                said.contains(&format!("{width} x {height} px")),
+                "{mime}: {said}"
+            );
+            assert!(said.contains("2576 px"), "{mime}: {said}");
+        }
+    }
+}
+
+#[test]
+fn an_image_without_a_size_is_refused() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut broken: Vec<Vec<u8>> = Vec::new();
+    for (_, mut bytes) in images(10, 10) {
+        bytes.truncate(bytes.len() - AFTER_SIZE - 1);
+        broken.push(bytes);
+    }
+    // Neither of the others can say 0.
+    for (mime, bytes) in images(0, 10).into_iter().chain(images(10, 0)) {
+        if mime != "image/webp" {
+            broken.push(bytes);
+        }
+    }
+    broken.push(b"\xff\xd8\xff\xe0\0\0\0\0".to_vec());
+    for bytes in broken {
+        let path = file(&directory, "a", &bytes);
+        assert!(
+            matches!(refused(&path, None), ReadError::ImageHeader { .. }),
+            "{bytes:?}"
+        );
+    }
 }
 
 #[test]
