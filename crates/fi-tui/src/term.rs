@@ -246,11 +246,6 @@ fn retake(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result<EventStre
     Ok(EventStream::new())
 }
 
-/// Shows what went wrong in the conversation.
-fn fail(app: &mut App, message: String) {
-    app.update(Update::Error(message), Instant::now(), SystemTime::now());
-}
-
 /// Gives the terminal back and stops fi until the shell continues it, then takes the terminal again.
 /// Nothing else may read the keys meanwhile.
 async fn suspend(
@@ -259,7 +254,7 @@ async fn suspend(
 ) -> Result<EventStream, Error> {
     restore();
     if let Err(error) = stop().await {
-        fail(app, format!("cannot suspend: {error}"));
+        app.fail(format!("cannot suspend: {error}"));
     }
     retake(terminal)
 }
@@ -350,7 +345,7 @@ async fn serve(
                 }
                 Effect::Copy(text) => {
                     if let Err(error) = clipboard::copy(&text) {
-                        fail(app, format!("cannot copy: {error}"));
+                        app.fail(format!("cannot copy: {error}"));
                     }
                 }
                 Effect::Suspend => {
