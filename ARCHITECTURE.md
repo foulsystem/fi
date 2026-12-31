@@ -570,7 +570,7 @@ from request r
 where r.input is not null or r.reported_cost is not null;
 ```
 
-**Tree.** `head` is the active leaf, and branching means pointing `head` at an older entry. If that entry holds calls, they are answered as after a kill. Context is a recursive query from `head` through `parent`, stopping at the first `Compaction`. Compacted entries stay in the database.
+**Tree.** `head` is the active leaf, and branching means pointing `head` at an older entry. If that entry holds calls, they are answered as after a kill. Context is a recursive query from `head` through `parent`, stopping at the first `Compaction`. It collects ids, and the bodies are read afterwards, which [halves the time](docs/THINKING.md#speed-of-the-database). Compacted entries stay in the database.
 
 **Children.** A call can start another session, its child: `called_by` names the entry with that call. `parent` could not, since it also means a fork and does not say which branch made the call. Lists of sessions and `fi -c` leave children out, the cost of a session includes all those below it, and `fi rm` deletes them too.
 
