@@ -323,7 +323,7 @@ Measured on your pi sessions: how long requests kept failing before one succeede
 
 The times include the answer that followed. Many of the runs that did not recover ended after one error, so they say little about waiting longer.
 
-8 tries with fi's delays last about 2 minutes, which covers these. The SDK's default, 2 tries within about 1.5 s, does not. A [spend limit](https://platform.claude.com/docs/en/api/rate-limits#reaching-your-spend-cap) is not retried: it lasts until the next month. The SDK takes it for a rate limit, so fi tells it by its error code.
+8 tries with fi's delays last 2 to 3 minutes, which covers these. The SDK's default, 2 tries within about 1.5 s, does not. A [spend limit](https://platform.claude.com/docs/en/api/rate-limits#reaching-your-spend-cap) is not retried: it lasts until the next month. The SDK takes it for a rate limit, so fi tells it by its error code.
 
 When a window of a subscription is used up, `retry-after` should give the time to its reset, and fi stops for that. Claude Code's own mock of the API does so; no real response was seen.
 
@@ -714,7 +714,7 @@ Checked on 2026-12-31. The numbers are of fi's own 637 requests, all with a logi
 | [Fast mode](https://platform.claude.com/docs/en/build-with-claude/fast-mode) | **yes, in the UI**, asked for on 2026-12-31: `/fast`. Twice the price of every token, a cache of its own, and with a login paid from usage credits. A live request on Opus 5.6 was refused, as it has no fast mode on the Claude API, and one on Opus 5.5 too, as fast mode was not enabled for that login, so no fast answer was seen yet | Opus 5.6 gets it |
 | Accepting an unknown stop reason | no. The docs of `schema_enforcement_failed`, which fi does not know, say to discard the response and not run its calls. An error is the safe answer | fi uses strict tools or structured outputs |
 | The other headers and `cc_*` keys of Claude Code 2.1.358, from `claude-telemetry-audit` | no. Requests are accepted without them. They report on the user (`x-claude-code-prompt-id`, `-prev-tool-durations`, `-sandy-plover`: the tools used) or vouch for the history (`-own-history`), and none changes the answer as far as the audit shows | a login is refused without them |
-| Random delays between retries | not now. No request failed with an error of the API | several agents run at once |
+| Random delays between retries | **yes**, since a session can have [children](../ARCHITECTURE.md#subagents): they are refused together. Up to half is added and nothing taken off, as the API may have asked for the delay | - |
 
 ## Shell state and subagents
 
@@ -920,7 +920,7 @@ The SDK is the one fi uses, 0.5.0, the latest. A stream that sends nothing for 5
 | Commands that go on in the background after their timeout | later, with `fi acp` or `fi-tui`: a process has to stay to report the end |
 | Compact when the API refuses a request as too long | later: only for a model whose window is smaller than `compaction.limit` |
 | Summary written ahead of time | no: fi's view needs no model call |
-| Retry for an hour when the network is down | no: fi stops after about 2 minutes, and `fi -c` resumes |
+| Retry for an hour when the network is down | no: fi stops after 2 to 3 minutes, and `fi -c` resumes |
 | Snapshot of the files at each step, to undo | later, with git |
 
 ## Dropped from the earlier notes

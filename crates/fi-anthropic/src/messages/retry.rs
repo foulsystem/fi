@@ -12,9 +12,10 @@ use crate::AnthropicError;
 
 /// The number of times a failed request is sent again.
 const MOST_RETRIES: u32 = 8;
-/// The longest wait before it is, when the API does not ask for one.
+/// The longest wait before it is, in seconds, when the API does not ask for one. [`spread`] may add
+/// to it.
 const LONGEST_DELAY: u64 = 30;
-/// The longest wait the API may ask for.
+/// The longest wait the API may ask for. [`spread`] may add to it.
 const LONGEST_WAIT: Duration = Duration::from_secs(60);
 
 /// What the user is told and how long to wait before the next try, after `retried` of them. The
@@ -36,7 +37,14 @@ pub(super) fn next(
     if retried == MOST_RETRIES {
         return Err(error);
     }
-    Ok((reason, wait))
+    Ok((reason, spread(wait)))
+}
+
+/// `wait`, or up to half as long again, at random: sessions that work side by side are refused
+/// together, and would be again if they all came back together. Never less, as the API may have
+/// asked for it. Without randomness it is `wait`.
+fn spread(wait: Duration) -> Duration {
+    wait + wait / 2 * getrandom::u32().unwrap_or_default() / u32::MAX
 }
 
 /// Why the API refused a request in fast mode, when it may take the same one without: fast mode is
