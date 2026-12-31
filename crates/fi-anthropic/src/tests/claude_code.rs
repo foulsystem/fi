@@ -270,27 +270,36 @@ fn the_fingerprint_is_of_the_first_text_that_is_sent() {
         mime: "image/png".to_owned(),
         data: "aGk=".to_owned(),
     };
-    let entries = [
-        Entry::User(vec![Content::Text(String::new())]),
-        Entry::User(vec![image, Content::Text("go".to_owned())]),
-        Entry::User(vec![Content::Text("later".to_owned())]),
-    ];
-    let request = Request {
-        preamble,
-        entries: &entries,
-        tries: &Tries::default(),
-    };
-    let params = request::params(
-        Credential::Login,
-        DEFAULT_MODEL,
-        CacheLifetime::OneHour,
-        request,
-    )
-    .unwrap();
-    assert_eq!(
-        serde_json::to_value(params).unwrap()["system"][0]["text"],
-        billing("go")
-    );
+    let user = |text: &str| Entry::User(vec![Content::Text(text.to_owned())]);
+    let view = |text: &str| Entry::Compaction(Compaction::View(text.to_owned()));
+    // A text of less than 5 characters has the fingerprint of an empty one.
+    let first = "the first";
+    for entries in [
+        [
+            user(""),
+            Entry::User(vec![image, Content::Text(first.to_owned())]),
+            user("later"),
+        ],
+        [view(""), view(first), user("later")],
+    ] {
+        let request = Request {
+            preamble,
+            entries: &entries,
+            tries: &Tries::default(),
+        };
+        let params = request::params(
+            Credential::Login,
+            DEFAULT_MODEL,
+            CacheLifetime::OneHour,
+            request,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(params).unwrap()["system"][0]["text"],
+            billing(first),
+            "{entries:?}"
+        );
+    }
 }
 
 #[tokio::test]
