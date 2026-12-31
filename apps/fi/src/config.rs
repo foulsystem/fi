@@ -139,8 +139,8 @@ impl Default for Config {
 impl Default for Compaction {
     fn default() -> Self {
         Self {
-            limit: Tokens(200_000),
-            idle_limit: Tokens(100_000),
+            limit: Tokens(150_000),
+            idle_limit: Tokens(75_000),
         }
     }
 }
@@ -208,8 +208,8 @@ mod tests {
             effort: Effort::Medium,
             max_turns: 200.try_into().unwrap(),
             compaction: Compaction {
-                limit: Tokens(200_000),
-                idle_limit: Tokens(100_000),
+                limit: Tokens(150_000),
+                idle_limit: Tokens(75_000),
             },
             read: Read { skip_shown: true },
             anthropic: Anthropic {

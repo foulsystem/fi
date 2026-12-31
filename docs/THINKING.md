@@ -278,9 +278,18 @@ Checked with a login and thinking on, on a prompt of 7,590 tokens: a request wit
 | 150k | same | 1,032 | 1,172 |
 | 100k | same | 845 | 1,911 |
 
-Compacting from 100k after a pause saves 13% for 15% more compactions, so it is in the design. With a view of one quarter, the saving is the same. A lower limit always looks cheaper here, because the simulation ignores what a compaction loses and the model must read again. So the limit stays at 200k until step 8 measures that.
-
 This table is not comparable with the first: it replaces your real compactions with simulated ones.
+
+Compacting from 100k after a pause saves 13% for 15% more compactions, so it is in the design. With a view of one quarter, the saving is the same. A lower limit always looks cheaper here, because the simulation ignores what a compaction loses and the model must read again. So the limit stayed at 200k until that was measured.
+
+**What is read again**, measured on 2026-12-31 on 17 compactions in fi's own sessions: the 10 responses after one read again about 50 KB that had been read before it, against 1 KB elsewhere. That is about $0.13 on Opus 5.6. Simulated on five of those sessions, with the 5-minute cache, against 200k and 100k after a pause:
+
+| Limit | After a pause | Cost | With what is read again | Extra compactions |
+|---|---|---|---|---|
+| 150k | 75k | 6% less | 4% less | 5 |
+| 100k | 50k | 11% to 12% less | 5% to 6% less | 18 |
+
+The requests that read again are not counted, so the gap between the two is smaller still. fi compacts from 150k, or 75k after a pause. The view takes at most about 50,000 tokens, so it stays below both.
 
 **Why one breakpoint is enough inside a session.** Anthropic looks back 20 blocks for an earlier entry, and a run of tool calls or of results counts as one block. A turn adds two or three.
 
@@ -384,7 +393,7 @@ From 117,000 Claude requests of your pi sessions: 40% of the cost is reading the
 |---|---|---|
 | Ask for independent calls in one response | up to 9% of the total | one line of the prompt, in step 6. 86% of the turns with tools made one call, and each request reads 114k tokens again on average |
 | Lower effort | not measured; thinking is 35% of the output | compared at the pause |
-| Compact at 100k tokens instead of 200k | 21% of the input, without what must be read again | compared at the pause |
+| Compact at 100k tokens instead of 200k | 21% of the input, without what must be read again | no: what is read again takes half of it. 150k instead, see [when to compact](#prompt-cache) |
 | 5-minute cache, refreshed up to 6 times | 13% of the input if fi keeps running, about 1% with one prompt per process | done in the UI |
 | Output limit of 8 KiB instead of 16 | measured again on 2026-12-31: 26% of the tool output of fi and 13% of that of pi, simulated as 13% and 3% of the cost, without what must be read again. It cuts 3 in 10 outputs of fi | done, except for `read`, where the model chose the range |
 | Clear old tool results through the API | costs 11% to 30% more, since it rewrites the cache | no |

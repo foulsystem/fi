@@ -158,8 +158,8 @@ model = "claude-haiku-5-5"   # runs web_search and web_fetch
 
 [compaction]
 method = "vcc"               # or "provider"
-limit = 200000               # tokens
-idle_limit = 100000          # tokens, for a model whose cache is cold
+limit = 150000               # tokens
+idle_limit = 75000           # tokens, for a model whose cache is cold
 
 [read]
 skip_shown = true            # leave out the lines the model has already seen
