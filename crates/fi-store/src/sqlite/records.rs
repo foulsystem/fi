@@ -147,6 +147,7 @@ fn insert(
                 request::model.eq(&made.model),
                 request::answered_by.eq(made.answered_by.as_deref()),
                 request::effort.eq(made.effort.map(Effort::name)),
+                request::fast.eq(made.fast),
             ),
             (
                 request::started_at.eq(millis(made.started_at)),

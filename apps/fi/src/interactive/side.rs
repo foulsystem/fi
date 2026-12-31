@@ -102,6 +102,9 @@ fn news(event: Event) -> Option<SideNews> {
                 "{reason}; trying again in {seconds} s"
             )))
         }
+        Event::Slowed { reason } => Some(SideNews::Retry(format!(
+            "asking again at standard speed: {reason}"
+        ))),
         Event::Call(_)
         | Event::Thinking(_)
         | Event::Sent(_)

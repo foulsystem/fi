@@ -196,6 +196,7 @@ pub(crate) fn usage(counted: Option<&Counted>) -> Usage {
         output: counted.output,
         cache_read: counted.cache_read,
         cache_write: counted.cache_write,
+        fast: false,
     })
 }
 

@@ -75,8 +75,8 @@ impl Store {
         self.database.quota(session)
     }
 
-    /// What writing `tokens` to the cache of `model` costs now, to be kept for `lifetime`: at the
-    /// price for a prompt of that size. `None` when the price is not known.
+    /// What writing `tokens` to the cache of `model` costs now, to be kept for `lifetime`, in fast
+    /// mode if `fast`: at the price for a prompt of that size. `None` when the price is not known.
     ///
     /// # Errors
     ///
@@ -85,14 +85,17 @@ impl Store {
         &self,
         provider: &str,
         model: &str,
+        fast: bool,
         tokens: u64,
         lifetime: Duration,
     ) -> Result<Option<Money>, StoreError> {
-        self.database.cache_write(provider, model, tokens, lifetime)
+        self.database
+            .cache_write(provider, model, fast, tokens, lifetime)
     }
 
-    /// How many tokens of `session` the cache of `model` still holds, when it keeps them for
-    /// `lifetime`: those of its last request, unless the session was compacted since.
+    /// How many tokens of `session` the cache of `model` still holds, that of its fast mode if
+    /// `fast`, when it keeps them for `lifetime`: those of its last request, unless the session was
+    /// compacted since.
     ///
     /// # Errors
     ///
@@ -102,9 +105,11 @@ impl Store {
         session: i64,
         provider: &str,
         model: &str,
+        fast: bool,
         lifetime: Duration,
     ) -> Result<u64, StoreError> {
-        self.database.cached(session, provider, model, lifetime)
+        self.database
+            .cached(session, provider, model, fast, lifetime)
     }
 
     /// The stored models of `provider`, the latest first.

@@ -137,6 +137,7 @@ impl Link {
             next: Sent {
                 model,
                 effort: Some(effort),
+                fast: false,
                 at: SystemTime::now(),
             },
             sent: Vec::new(),
@@ -172,9 +173,16 @@ impl Link {
 
     /// When `model` was last sent what its cache still needs for the next prompt.
     fn last_sent(&self, model: &str) -> Option<SystemTime> {
+        let provider = self.asking(model);
+        fi_runtime::last_sent(&self.sent, &provider, Some(self.footer.effort))
+    }
+
+    /// The provider as the next prompt to `model` asks it.
+    fn asking(&self, model: &str) -> Anthropic {
         let mut provider = self.beside.clone();
         provider.set_model(model);
-        fi_runtime::last_sent(&self.sent, &provider, Some(self.footer.effort))
+        provider.set_fast(self.footer.fast);
+        provider
     }
 
     /// How long until the cache of the last request has to be refreshed. None when it is not to be,
@@ -196,8 +204,7 @@ impl Link {
         let Some(before) = self.sent.last().map(|sent| sent.at) else {
             return;
         };
-        let mut provider = self.beside.clone();
-        provider.set_model(self.footer.model.clone());
+        let provider = self.asking(&self.footer.model);
         match self.store.snapshot(self.session) {
             Ok(snapshot) => match fi_runtime::last_answered(&snapshot.history, &provider) {
                 Some(answered) => self.refreshes.start(provider, snapshot, answered, before),
@@ -243,6 +250,7 @@ impl Link {
         self.next = Sent {
             model: model.to_owned(),
             effort: Some(self.footer.effort),
+            fast: self.footer.fast,
             at: SystemTime::now(),
         };
         self.say(Update::Working(true));
@@ -287,21 +295,50 @@ impl Link {
         Ok(())
     }
 
-    /// Takes the model the UI chose for the next prompt, and says what that costs.
+    /// Takes the model the UI chose for the next prompt, and says what that costs. One without fast
+    /// mode turns it off.
     fn model(&mut self, model: String) {
-        let said = self.chosen(&model).map(Update::Notice);
+        let fast = self.footer.fast && fast_times(&model).is_some();
+        self.choose(model, fast);
+    }
+
+    /// Turns fast mode on or off from the next prompt on, and says what that costs.
+    fn fast(&mut self) {
+        let model = self.footer.model.clone();
+        if !self.footer.fast && fast_times(&model).is_none() {
+            let prices = Anthropic::PRICES.iter();
+            let others: Vec<&str> = prices
+                .filter(|price| price.fast_times.is_some())
+                .map(|price| price.model)
+                .collect();
+            let others = others.join(", ");
+            let said = format!("{model} has no fast mode: choose one of {others} with /model");
+            return self.say(Update::Notice(said));
+        }
+        self.choose(model, !self.footer.fast);
+    }
+
+    /// Takes `model` for the next prompt, in fast mode if `fast`, and says what that costs.
+    fn choose(&mut self, model: String, fast: bool) {
+        let was = std::mem::replace(&mut self.footer.fast, fast);
+        let speed = match fast_times(&model) {
+            Some(times) if fast => format!(" in fast mode, at {times} times the price,"),
+            _ if was => " at standard speed".to_owned(),
+            _ => String::new(),
+        };
+        let said = self.chosen(&model, &speed).map(Update::Notice);
         self.answer(said);
         self.footer.model = model;
         self.footer();
     }
 
-    /// What is said as `model` is chosen: what its cache does not hold has to be written to it,
-    /// after a compaction if that is too much.
-    fn chosen(&self, model: &str) -> Result<String, StoreError> {
+    /// What is said as `model` is chosen, with its `speed`: what its cache does not hold has to be
+    /// written to it, after a compaction if that is too much.
+    fn chosen(&self, model: &str, speed: &str) -> Result<String, StoreError> {
         let listed = self.store.models(Anthropic::NAME)?;
         let name = listed.iter().find(|listed| listed.id == model);
         let name = name.map_or(model, |listed| &listed.name);
-        let said = format!("{name} from the next prompt on");
+        let said = format!("{name}{speed} from the next prompt on");
         let Some(context) = self.context else {
             return Ok(said);
         };
@@ -319,8 +356,13 @@ impl Link {
             ("fi compacts the context first, then ", tokens)
         } else {
             let cached = if sent.is_some() {
-                self.store
-                    .cached(self.session, Anthropic::NAME, model, lifetime)?
+                self.store.cached(
+                    self.session,
+                    Anthropic::NAME,
+                    model,
+                    self.footer.fast,
+                    lifetime,
+                )?
             } else {
                 0
             };
@@ -332,9 +374,9 @@ impl Link {
         };
         let thousands = (tokens.saturating_add(500) / 1000).max(1);
         let said = format!("{said}: {first}it has to write about {thousands}k tokens to its cache");
-        let price = self
-            .store
-            .cache_write(Anthropic::NAME, model, tokens, lifetime)?;
+        let price =
+            self.store
+                .cache_write(Anthropic::NAME, model, self.footer.fast, tokens, lifetime)?;
         Ok(match price {
             Some(price) => format!("{said}, {price}"),
             None => said,
@@ -428,8 +470,7 @@ impl Link {
                 return self.say(Update::Side { id, news });
             }
         };
-        let mut provider = self.beside.clone();
-        provider.set_model(self.footer.model.clone());
+        let provider = self.asking(&self.footer.model);
         let question = side::Question {
             session: self.session,
             snapshot,
@@ -586,10 +627,12 @@ impl Link {
             // The request of this response was sent after what was stored before it.
             Event::Usage(usage) => {
                 self.context = Some(usage.context());
+                self.next.fast = usage.fast;
                 self.sent.push(self.next.clone());
                 self.refreshes.answered();
                 self.next.at = SystemTime::now();
             }
+            Event::Slowed { .. } => self.footer.fast = false,
             Event::Text(_)
             | Event::Call(_)
             | Event::Thinking(_)
@@ -600,10 +643,10 @@ impl Link {
         }
         let sent = matches!(event, Event::Sent(_));
         // A command may have changed the branch, a response has a cost, and both a response and a
-        // compaction change what the cache holds.
+        // compaction change what the cache holds. The footer says whether fast mode is on.
         let changed = matches!(
             event,
-            Event::Ran(_) | Event::Usage(_) | Event::Compacted { .. }
+            Event::Ran(_) | Event::Usage(_) | Event::Compacted { .. } | Event::Slowed { .. }
         );
         self.say(Update::Event(event));
         if sent {
@@ -758,6 +801,7 @@ impl App {
                 // The work it was meant for has ended.
                 Some(Command::Stop) => {}
                 Some(Command::Effort(effort)) => self.link.effort(effort),
+                Some(Command::Fast) => self.link.fast(),
                 Some(Command::Compact) => self.compact(),
                 Some(Command::New) => self.new_session().await,
                 Some(Command::Sessions) => self.link.answer(self.sessions()),
@@ -791,8 +835,9 @@ impl App {
 
     /// Answers `message`, or goes on without one, while taking what the UI asks for.
     async fn work(&mut self, message: Option<Message>) -> Flow {
-        // A model chosen since the last prompt counts from this one on.
+        // A model or a speed chosen since the last prompt counts from this one on.
         self.provider.set_model(self.link.footer.model.clone());
+        self.provider.set_fast(self.link.footer.fast);
         let Self {
             ref place,
             ref provider,
@@ -949,6 +994,8 @@ impl App {
         self.link.say(Update::SideForgotten);
         self.link.footer.model = kept.model;
         self.link.footer.effort = kept.effort;
+        // Never kept: a session that is opened does not cost more unnoticed.
+        self.link.footer.fast = false;
         self.link.footer.directory = in_home(&self.place.cwd);
         self.link.cwd.clone_from(&self.place.cwd);
         self.link.session = session.id();
@@ -1152,6 +1199,7 @@ fn asked_while_working(
             cancel.send_replace(true);
         }
         Some(Command::Effort(effort)) => link.effort(effort),
+        Some(Command::Fast) => link.fast(),
         Some(Command::Models) => link.list_models(),
         Some(Command::Model(model)) => link.model(model),
         Some(Command::Review) => link.review(toolbox),
@@ -1206,6 +1254,12 @@ fn told(loaded: &Loaded, cwd: &Path, extensions: &Extensions) -> Option<String> 
     (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
+/// How many times its price `model` costs in fast mode, if it has that.
+fn fast_times(model: &str) -> Option<u64> {
+    let mut prices = Anthropic::PRICES.iter();
+    prices.find(|price| price.model == model)?.fast_times
+}
+
 /// The footer of a UI that starts in `cwd`.
 fn footer(cwd: &Path, model: String, effort: Effort, limits: Limits, subscription: bool) -> Footer {
     Footer {
@@ -1214,6 +1268,7 @@ fn footer(cwd: &Path, model: String, effort: Effort, limits: Limits, subscriptio
         branch: None,
         model,
         effort,
+        fast: false,
         limit: limits.limit,
         idle_limit: limits.idle_limit,
         // These three are read each time it is shown.
@@ -1265,7 +1320,7 @@ fn branch(dir: &Path) -> Option<String> {
 mod tests {
     use std::{
         collections::HashMap,
-        fs,
+        fs, iter,
         path::Path,
         time::{Duration, SystemTime},
     };
@@ -1335,6 +1390,7 @@ mod tests {
             link.sent.push(Sent {
                 model: "m".to_owned(),
                 effort: Some(Effort::High),
+                fast: false,
                 at: SystemTime::now() - Duration::from_secs(286),
             });
             link.refreshes.answered();
@@ -1401,6 +1457,48 @@ mod tests {
             };
             assert!(notice.contains(said), "{notice}");
         }
+    }
+
+    #[test]
+    fn fast_mode_is_for_the_models_that_have_it() {
+        let mut idle = Idle::new();
+        let mut said = || {
+            let updates = iter::from_fn(|| idle.shown.try_recv().ok());
+            let notices = updates.filter_map(|update| {
+                if let Update::Notice(notice) = update {
+                    Some(notice)
+                } else {
+                    None
+                }
+            });
+            notices.collect::<Vec<String>>().join("\n")
+        };
+        let link = &mut idle.link;
+        link.fast();
+        assert!(!link.footer.fast);
+        assert_eq!(
+            said(),
+            "m has no fast mode: choose one of claude-fable-5-2, claude-mythos-5-2, \
+             claude-opus-5-5 with /model"
+        );
+        link.model("claude-opus-5-5".to_owned());
+        assert!(!link.footer.fast);
+        assert_eq!(said(), "claude-opus-5-5 from the next prompt on");
+        link.fast();
+        assert!(link.footer.fast);
+        assert_eq!(
+            said(),
+            "claude-opus-5-5 in fast mode, at 2 times the price, from the next prompt on"
+        );
+        // One that has it too keeps it, and one without it does not.
+        link.model("claude-fable-5-2".to_owned());
+        assert!(link.footer.fast);
+        said();
+        link.model("m".to_owned());
+        assert!(!link.footer.fast);
+        assert_eq!(said(), "m at standard speed from the next prompt on");
+        link.model("claude-opus-5-5".to_owned());
+        assert!(!link.footer.fast);
     }
 
     #[test]

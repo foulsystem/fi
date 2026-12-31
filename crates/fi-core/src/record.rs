@@ -28,6 +28,8 @@ pub struct Try {
     pub model: String,
     /// The effort asked for, when one was.
     pub effort: Option<Effort>,
+    /// Whether it ran in the provider's fast mode, or was to if there is no response.
+    pub fast: bool,
     /// When it was sent.
     pub started_at: SystemTime,
     /// How long until the first text or tool input.
@@ -195,6 +197,7 @@ impl Tries {
                 subscription,
                 model: model.to_owned(),
                 effort,
+                fast: false,
                 started_at: SystemTime::now(),
                 first_token: None,
                 duration: Duration::ZERO,
@@ -225,12 +228,13 @@ pub struct Running<'a> {
 }
 
 impl Running<'_> {
-    /// Keeps a try for `model`, which declined within this request and used `tokens`. It comes
-    /// before the try of the model that answered.
-    pub fn declined(&self, model: String, tokens: Option<Tokens>) {
+    /// Keeps a try for `model`, which declined within this request, in fast mode if `fast`, and
+    /// used `tokens`. It comes before the try of the model that answered.
+    pub fn declined(&self, model: String, fast: bool, tokens: Option<Tokens>) {
         self.keep(Try {
             ended: Ok(Stop::Refusal),
             answered_by: Some(model),
+            fast,
             tokens,
             first_token: None,
             cache_miss: None,
@@ -296,6 +300,7 @@ mod tests {
         };
         let tries = Tries::default();
         let mut running = tries.start(ProviderId::new("p"), false, "asked", None);
+        assert!(!running.record.fast);
         let record = &mut running.record;
         record.request_id = Some("req".to_owned());
         record.first_token = Some(Duration::from_secs(1));
@@ -305,7 +310,7 @@ mod tests {
             reason: "model".to_owned(),
             tokens: None,
         });
-        running.declined("asked".to_owned(), tokens(1));
+        running.declined("asked".to_owned(), true, tokens(1));
         drop(running);
 
         let [ref declined, ref answered] = tries.into_vec()[..] else {
@@ -314,6 +319,7 @@ mod tests {
         assert_eq!(declined.ended, Ok(Stop::Refusal));
         assert_eq!(declined.answered_by.as_deref(), Some("asked"));
         assert_eq!(declined.request_id.as_deref(), Some("req"));
+        assert_eq!((declined.fast, answered.fast), (true, false));
         assert_eq!((declined.tokens, answered.tokens), (tokens(1), tokens(2)));
         assert_eq!((declined.first_token, &declined.cache_miss), (None, &None));
     }

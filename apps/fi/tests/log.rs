@@ -74,6 +74,7 @@ fn turn(scale: u64, stop: Stop, part: Part) -> Turn {
             output: 2 * scale,
             cache_read: 3 * scale,
             cache_write: 4 * scale,
+            fast: false,
         },
     }
 }

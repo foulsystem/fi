@@ -63,7 +63,10 @@ fn limit(code: &str) -> Value {
 
 /// One turn of the mock. Returns it with where it puts its events.
 async fn turn(mock: &MockHttpClient) -> (Result<Turn, AnthropicError>, UnboundedReceiver<Event>) {
-    let provider = Anthropic::new(mock.client(), DEFAULT_MODEL);
+    turn_of(&Anthropic::new(mock.client(), DEFAULT_MODEL)).await
+}
+
+async fn turn_of(provider: &Anthropic) -> (Result<Turn, AnthropicError>, UnboundedReceiver<Event>) {
     let preamble = Preamble {
         session: SESSION,
         system: "",
@@ -92,6 +95,7 @@ fn told(mut shown: UnboundedReceiver<Event>) -> (Vec<String>, Vec<u64>) {
             | Event::Ran(_)
             | Event::Usage(_)
             | Event::CacheMiss { .. }
+            | Event::Slowed { .. }
             | Event::Fallback { .. }
             | Event::Refused { .. }
             | Event::Compacted { .. } => {}
@@ -227,6 +231,58 @@ async fn a_wrong_request_is_not_sent_again() {
     assert!(matches!(turn.unwrap_err(), AnthropicError::Request(_)));
     assert_eq!(told(shown).1, [0_u64; 0]);
     assert_eq!(mock.requests().len(), 1);
+}
+
+/// The speeds the requests asked for.
+fn speeds(mock: &MockHttpClient) -> Vec<Value> {
+    let bodies = bodies(mock).into_iter();
+    bodies.map(|mut body| body["speed"].take()).collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refusal_of_fast_mode_is_told_and_the_rest_is_at_standard_speed() {
+    for status in [400, 402, 403, 429, 529] {
+        let mock = MockHttpClient::new();
+        mock.push_api_error(status, ErrorType::InvalidRequest, "not enabled");
+        // Without fast mode it is an error as any other.
+        mock.push_api_error(529, ErrorType::Overloaded, "busy");
+        mock.push_message_stream(text("msg_1"));
+        mock.push_message_stream(text("msg_2"));
+        let mut provider = Anthropic::new(mock.client(), "claude-opus-5-5");
+        provider.set_fast(true);
+        let before = Instant::now();
+        let (turn, mut shown) = turn_of(&provider).await;
+        turn.unwrap();
+        // Only the second error is waited for.
+        assert_eq!(before.elapsed().as_secs(), 1, "{status}");
+        let slowed = iter::from_fn(|| shown.try_recv().ok()).find_map(|event| {
+            if let Event::Slowed { reason } = event {
+                Some(reason)
+            } else {
+                None
+            }
+        });
+        let slowed = slowed.unwrap();
+        assert!(slowed.contains("not enabled"), "{slowed}");
+        assert!(!provider.fast());
+        turn_of(&provider).await.0.unwrap();
+        let standard = Value::Null;
+        let expected = [json!("fast"), standard.clone(), standard.clone(), standard];
+        assert_eq!(speeds(&mock), expected, "{status}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failure_that_is_not_of_fast_mode_keeps_it() {
+    let mock = MockHttpClient::new();
+    mock.push_api_error(500, ErrorType::Api, "broken");
+    mock.push_message_stream(text("msg_1"));
+    let mut provider = Anthropic::new(mock.client(), "claude-opus-5-5");
+    provider.set_fast(true);
+    let (turn, shown) = turn_of(&provider).await;
+    turn.unwrap();
+    assert_eq!(told(shown).1, [1]);
+    assert_eq!(speeds(&mock), ["fast", "fast"]);
 }
 
 #[tokio::test(start_paused = true)]

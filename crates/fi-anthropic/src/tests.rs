@@ -645,6 +645,7 @@ async fn thinking_is_shown_as_it_comes_and_no_empty_piece_is() {
             | Event::Usage(_)
             | Event::Compacted { .. }
             | Event::CacheMiss { .. }
+            | Event::Slowed { .. }
             | Event::Fallback { .. }
             | Event::Refused { .. } => None,
         })

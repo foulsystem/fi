@@ -11,7 +11,10 @@ mod models;
 #[cfg(test)]
 mod tests;
 
-use std::time::Duration;
+use std::{
+    sync::{Arc, atomic::AtomicBool},
+    time::Duration,
+};
 
 use fi_core::Entry;
 use serde::Deserialize;
@@ -146,6 +149,9 @@ pub struct Anthropic {
     model: String,
     credential: Credential,
     cache: CacheLifetime,
+    /// Whether requests ask for fast mode. A refusal turns it off while a prompt is answered,
+    /// also for the copies made since [`Anthropic::set_fast`].
+    fast: Arc<AtomicBool>,
 }
 
 impl Anthropic {
@@ -182,6 +188,7 @@ impl Anthropic {
             model: model.into(),
             credential: Credential::Key,
             cache: CacheLifetime::default(),
+            fast: Arc::default(),
         }
     }
 
@@ -202,6 +209,12 @@ impl Anthropic {
     /// The model the next requests ask for.
     pub fn set_model(&mut self, model: impl Into<String>) {
         self.model = model.into();
+    }
+
+    /// Whether the next requests ask for fast mode, until the API refuses it. Not at first. The
+    /// model must have it: see [`fi_core::Price::fast_times`].
+    pub fn set_fast(&mut self, fast: bool) {
+        self.fast = Arc::new(AtomicBool::new(fast));
     }
 
     /// Whether its requests are paid by a subscription.

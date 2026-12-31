@@ -71,6 +71,8 @@ pub struct Sent {
     pub model: String,
     /// The effort it was asked for, if one was.
     pub effort: Option<Effort>,
+    /// Whether it answered in fast mode.
+    pub fast: bool,
     /// When it started, or was last refreshed, from which the cache lasts.
     pub at: SystemTime,
 }
@@ -89,9 +91,12 @@ pub fn requested<S: BuildHasher>(
         match record.entry {
             Entry::Effort(level) => effort = Some(level),
             // The entry before a response was stored as its request started.
-            Entry::Assistant { ref origin, .. } => sent.extend(before.map(|at| Sent {
+            Entry::Assistant {
+                ref origin, usage, ..
+            } => sent.extend(before.map(|at| Sent {
                 model: origin.model.clone(),
                 effort,
+                fast: usage.fast,
                 at: refreshed.get(&record.id).map_or(at, |&again| at.max(again)),
             })),
             Entry::User(_) | Entry::Results(_) | Entry::Compaction(_) => {}
@@ -111,7 +116,11 @@ pub fn last_sent(
     let any_effort = !provider.cache_needs_same_effort();
     sent.iter()
         .rev()
-        .find(|sent| sent.model == provider.model() && (any_effort || sent.effort == effort))
+        .find(|sent| {
+            sent.model == provider.model()
+                && sent.fast == provider.fast()
+                && (any_effort || sent.effort == effort)
+        })
         .map(|sent| sent.at)
 }
 

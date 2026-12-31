@@ -41,7 +41,7 @@ pub(crate) enum Action {
 pub(crate) const SIDE: &str = "/btw";
 
 /// The commands, in the order the list shows them.
-pub(crate) const COMMANDS: [Named; 11] = [
+pub(crate) const COMMANDS: [Named; 12] = [
     Named {
         name: "/new",
         does: "start a new session",
@@ -76,6 +76,12 @@ pub(crate) const COMMANDS: [Named; 11] = [
         name: "/thinking",
         does: "choose the effort",
         action: Action::Effort,
+        waits: false,
+    },
+    Named {
+        name: "/fast",
+        does: "turn fast mode on or off",
+        action: Action::Ask(Command::Fast),
         waits: false,
     },
     Named {

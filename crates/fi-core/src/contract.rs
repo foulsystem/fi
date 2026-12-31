@@ -32,6 +32,12 @@ pub trait Provider {
         false
     }
 
+    /// Whether the next request asks for its fast mode, which has a cache of its own. Not by
+    /// default.
+    fn fast(&self) -> bool {
+        false
+    }
+
     /// Asks for one response. Dropping the future cancels the request.
     fn turn(
         &self,
@@ -196,6 +202,12 @@ pub enum Event {
         reason: String,
         /// How long until the next try.
         wait: Duration,
+    },
+    /// The provider refused its fast mode. The request is sent again at once without it, as are
+    /// those after it.
+    Slowed {
+        /// Why it was refused.
+        reason: String,
     },
     /// A response ended.
     Usage(Usage),

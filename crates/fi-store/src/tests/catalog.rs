@@ -27,6 +27,7 @@ fn price(valid_from: u64, above: u64, input: u64) -> Price {
         cache_read: 0,
         cache_write_5m: 0,
         cache_write_1h: 0,
+        fast_times: None,
     }
 }
 
@@ -37,6 +38,7 @@ fn request(model: &str, started: u64, tokens: Tokens) -> Try {
         subscription: false,
         model: model.to_owned(),
         effort: None,
+        fast: false,
         started_at: UNIX_EPOCH + Duration::from_millis(started),
         first_token: None,
         duration: Duration::ZERO,
@@ -118,6 +120,32 @@ fn a_request_has_the_price_of_its_time_which_a_correction_changes() {
     assert_eq!(store.cost(session.id()).unwrap(), priced(310, 2, 0));
     store.set_prices("p", &[price(0, 0, 2_000_000)]).unwrap();
     assert_eq!(store.cost(session.id()).unwrap(), priced(320, 2, 0));
+}
+
+#[test]
+fn a_request_in_fast_mode_costs_more_and_nothing_known_without_its_price() {
+    let scratch = Scratch::new("fast");
+    let fast = |model| Try {
+        fast: true,
+        ..request(model, 1, tokens(10))
+    };
+    // Stored first without it, as by an older fi.
+    scratch
+        .store()
+        .set_prices("p", &[price(0, 0, 1_000_000)])
+        .unwrap();
+    let known = Price {
+        fast_times: Some(2),
+        ..price(0, 0, 1_000_000)
+    };
+    scratch.store().set_prices("p", &[known]).unwrap();
+    let slow = Price {
+        model: "slow",
+        ..price(0, 0, 1_000_000)
+    };
+    scratch.store().set_prices("p", &[slow]).unwrap();
+    let tries = [request("m", 1, tokens(10)), fast("m"), fast("slow")];
+    assert_eq!(cost(&scratch, &tries), priced(30, 2, 1));
 }
 
 #[test]
@@ -250,6 +278,7 @@ fn writing_to_the_cache_has_the_price_of_its_lifetime_and_the_size_of_the_prompt
     let written = |above, five: u64, hour| Price {
         cache_write_5m: five,
         cache_write_1h: hour,
+        fast_times: (above > 0).then_some(2),
         ..price(0, above, 0)
     };
     let prices = [
@@ -259,17 +288,22 @@ fn writing_to_the_cache_has_the_price_of_its_lifetime_and_the_size_of_the_prompt
     store.set_prices("p", &prices).unwrap();
     let five = Duration::from_secs(300);
     let hour = Duration::from_secs(3600);
-    for (tokens, lifetime, cost) in [
-        (100_000, five, 100_000),
-        (100_001, five, 300_003),
-        (100_000, hour, 200_000),
-        (100_001, hour, 400_004),
+    for (fast, tokens, lifetime, cost) in [
+        (false, 100_000, five, Some(100_000)),
+        (false, 100_001, five, Some(300_003)),
+        (false, 100_000, hour, Some(200_000)),
+        (false, 100_001, hour, Some(400_004)),
+        (true, 100_001, hour, Some(800_008)),
+        (true, 100_000, hour, None),
     ] {
-        let said = store.cache_write("p", "m", tokens, lifetime).unwrap();
-        assert_eq!(said, Some(Money(cost)), "{tokens} {lifetime:?}");
+        let said = store.cache_write("p", "m", fast, tokens, lifetime).unwrap();
+        assert_eq!(said, cost.map(Money), "{fast} {tokens} {lifetime:?}");
     }
-    assert_eq!(store.cache_write("p", "other", 10, five).unwrap(), None);
-    assert_eq!(store.cache_write("q", "m", 10, five).unwrap(), None);
+    assert_eq!(
+        store.cache_write("p", "other", false, 10, five).unwrap(),
+        None
+    );
+    assert_eq!(store.cache_write("q", "m", false, 10, five).unwrap(), None);
 }
 
 #[test]
@@ -291,16 +325,25 @@ fn the_cache_of_a_model_holds_its_last_request_until_it_expires_or_a_compaction(
         request("a", ago(30), held(1, 0, 0)),
         request("a", ago(20), held(100, 20, 3)),
         request("b", ago(10), held(5, 0, 0)),
+        Try {
+            fast: true,
+            ..request("a", ago(5), held(7, 0, 0))
+        },
     ];
     session.tries(&tries, false).unwrap();
     let store = scratch.store();
     let cached = |session, provider, model, minutes| {
         let lifetime = Duration::from_mins(minutes);
-        store.cached(session, provider, model, lifetime).unwrap()
+        store
+            .cached(session, provider, model, false, lifetime)
+            .unwrap()
     };
     let id = session.id();
     assert_eq!(cached(id, "p", "a", 60), 123);
     assert_eq!(cached(id, "p", "b", 60), 5);
+    let fast = |model| store.cached(id, "p", model, true, Duration::from_mins(60));
+    assert_eq!(fast("a").unwrap(), 7);
+    assert_eq!(fast("b").unwrap(), 0);
     assert_eq!(cached(id, "p", "a", 15), 0);
     assert_eq!(cached(id, "p", "c", 60), 0);
     assert_eq!(cached(id, "q", "a", 60), 0);

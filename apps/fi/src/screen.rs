@@ -53,6 +53,10 @@ impl Screen {
                 self.end_line()?;
                 eprintln!("cache lost: {reason}, about {tokens} tokens");
             }
+            Event::Slowed { reason } => {
+                self.end_line()?;
+                eprintln!("fast mode is off, at standard speed now: {reason}");
+            }
             Event::Fallback { from, to, category } => {
                 self.end_line()?;
                 let category = category.as_deref().unwrap_or("no category");
@@ -86,6 +90,7 @@ impl Screen {
             output,
             cache_read,
             cache_write,
+            fast: _,
         } = self.total;
         let paid = if subscription { " (sub)" } else { "" };
         let cost = spent

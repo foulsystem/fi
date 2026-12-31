@@ -280,8 +280,10 @@ mod tests {
     }
 
     #[test]
-    fn a_cache_holds_for_any_effort_by_default() {
-        assert!(!Script(Mutex::default()).cache_needs_same_effort());
+    fn a_cache_holds_for_any_effort_and_nothing_is_fast_by_default() {
+        let provider = Script(Mutex::default());
+        assert!(!provider.cache_needs_same_effort());
+        assert!(!provider.fast());
     }
 
     /// Echoes the name of the call. `cancel` cancels, as a user would while it runs, `change`

@@ -185,6 +185,9 @@ pub struct Usage {
     pub cache_read: u64,
     /// Written to the cache.
     pub cache_write: u64,
+    /// Whether it was given in the provider's fast mode, which has its own cache and price.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fast: bool,
 }
 
 impl Usage {
@@ -205,11 +208,14 @@ mod tests {
     #[test]
     fn native_json_survives_storage_byte_for_byte() {
         let native = r#"{"z": 1.0,  "a":[1e2, "\u00e9"]}"#;
-        let body = format!(
-            r#"{{"assistant":{{"origin":{{"provider":"anthropic","model":"m"}},"parts":[{{"call":{{"id":"c1","name":"nu","input":{native}}}}}],"native":{native},"usage":{{"input":1,"output":2,"cache_read":3,"cache_write":4}}}}}}"#
-        );
-        let entry: Entry = serde_json::from_str(&body).unwrap();
-        assert_eq!(serde_json::to_string(&entry).unwrap(), body);
+        // Fast mode is named only when it was used.
+        for speed in ["", r#","fast":true"#] {
+            let body = format!(
+                r#"{{"assistant":{{"origin":{{"provider":"anthropic","model":"m"}},"parts":[{{"call":{{"id":"c1","name":"nu","input":{native}}}}}],"native":{native},"usage":{{"input":1,"output":2,"cache_read":3,"cache_write":4{speed}}}}}}}"#
+            );
+            let entry: Entry = serde_json::from_str(&body).unwrap();
+            assert_eq!(serde_json::to_string(&entry).unwrap(), body);
+        }
     }
 
     #[test]

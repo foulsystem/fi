@@ -9,13 +9,16 @@ pub(crate) mod request;
 pub(crate) mod response;
 mod retry;
 
-use std::time::{Duration, Instant};
+use std::{
+    sync::atomic::Ordering,
+    time::{Duration, Instant},
+};
 
 use anthropic::{
-    Call, CallError, StreamError,
+    Call, CallError, Nullable, StreamError,
     types::beta::messages::{
         BetaContentBlockDelta, BetaContentBlockStartEventContentBlock, BetaMessage,
-        BetaMessageStreamEvent, BetaStopReason, MessageCreateParams,
+        BetaMessageStreamEvent, BetaSpeed, BetaStopReason, MessageCreateParams,
     },
 };
 use fi_core::{
@@ -48,6 +51,10 @@ impl Provider for Anthropic {
         models::one_effort(&self.model)
     }
 
+    fn fast(&self) -> bool {
+        self.fast.load(Ordering::Relaxed)
+    }
+
     async fn turn(&self, request: Request<'_>, events: &Events) -> Result<Turn, AnthropicError> {
         let session = request.preamble.session;
         // The tools whose names the request changes.
@@ -57,9 +64,10 @@ impl Provider for Anthropic {
         };
         let tries = request.tries;
         let effort = request::effort(&self.model, request.entries);
-        let params = request::params(self.credential, &self.model, self.cache, request)?;
+        let mut params = request::params(self.credential, &self.model, self.cache, request)?;
         let mut retried: u32 = 0;
         let message = loop {
+            params.speed = self.speed();
             let sent = {
                 let mut running = self.start(tries, effort);
                 let sent = self
@@ -75,6 +83,14 @@ impl Provider for Anthropic {
                 Ok(message) => break message,
                 Err(error) => error,
             };
+            if self.fast()
+                && let Some(reason) = retry::refused_fast(&error)
+            {
+                // Its cache is another: going back and forth would write the context each time.
+                self.fast.store(false, Ordering::Relaxed);
+                drop(events.send(Event::Slowed { reason }));
+                continue;
+            }
             let (reason, wait) = retry::next(error, retried)?;
             // Nobody listening is not a reason to stop.
             drop(events.send(Event::Retry { reason, wait }));
@@ -99,6 +115,7 @@ impl Anthropic {
         let record = &mut running.record;
         let mut params = request::params(self.credential, &self.model, self.cache, request)?;
         params.max_tokens = 0;
+        params.speed = self.speed();
         // The API refuses to stream a response without tokens.
         let call = self.client.beta().messages().create(params);
         let answered = self.signed(call, session).with_response().await;
@@ -131,12 +148,23 @@ impl Anthropic {
     /// Starts the record of a request.
     fn start<'a>(&self, tries: &'a Tries, effort: Option<Effort>) -> Running<'a> {
         // Both credentials are one provider, told apart by `subscription`.
-        tries.start(
+        let mut running = tries.start(
             ProviderId::new(ID),
             self.subscription(),
             &self.model,
             effort,
-        )
+        );
+        running.record.fast = self.fast();
+        running
+    }
+
+    /// The speed to ask for. The standard one is not named: not every model takes the field.
+    fn speed(&self) -> Nullable<BetaSpeed> {
+        if self.fast() {
+            Nullable::Some(BetaSpeed::Fast)
+        } else {
+            Nullable::Unset
+        }
     }
 
     /// Records what the whole `message` says of its request, and of the models that declined it.
@@ -146,7 +174,9 @@ impl Anthropic {
             response::stop(message.stop_reason.as_ref().map(BetaStopReason::as_str))
                 .or(Err(Failure::Broken));
         for (model, tokens) in response::declined(message, self.cache) {
-            running.declined(model, tokens);
+            // The API does not say it of them, but runs those that have fast mode in it.
+            let fast = self.fast() && models::has_fast(&model);
+            running.declined(model, fast, tokens);
         }
     }
 

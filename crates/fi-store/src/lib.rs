@@ -957,6 +957,7 @@ mod tests {
                     output: 2,
                     cache_read: 3,
                     cache_write: 4,
+                    fast: false,
                 },
             },
             Entry::Results(vec![ToolResult {
@@ -1658,9 +1659,9 @@ mod tests {
         fs::create_dir_all(&scratch.path).unwrap();
         scratch
             .database()
-            .batch_execute("pragma user_version = 6")
+            .batch_execute("pragma user_version = 7")
             .unwrap();
-        let (error, newer) = (Store::open(&scratch.path).unwrap_err(), 6);
+        let (error, newer) = (Store::open(&scratch.path).unwrap_err(), 7);
         assert!(
             matches!(error, StoreError::Version { found, .. } if found == newer),
             "{error:?}"

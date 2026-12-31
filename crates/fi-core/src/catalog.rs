@@ -66,6 +66,8 @@ pub struct Price {
     pub cache_write_5m: u64,
     /// Of the prompt written to the cache for 1 hour.
     pub cache_write_1h: u64,
+    /// How many times all these a request in fast mode costs. None for a model without it.
+    pub fast_times: Option<u64>,
 }
 
 /// An amount in millionths of a dollar, shown to the nearest cent.

@@ -167,6 +167,7 @@ impl Picker {
             | Command::TakeBack
             | Command::Stop
             | Command::Effort(_)
+            | Command::Fast
             | Command::Compact
             | Command::New
             | Command::Resume(_)

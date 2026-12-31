@@ -107,6 +107,7 @@ diesel::table! {
         fi_commit -> Nullable<Text>,
         quota_5h -> Nullable<BigInt>,
         quota_7d -> Nullable<BigInt>,
+        fast -> Bool,
     }
 }
 
