@@ -316,14 +316,16 @@ fn sent(content: &[Content]) -> Vec<Cow<'_, str>> {
 /// What is kept of each entry that is a report. As the output of a call, one that was read leaves
 /// only its heading.
 fn reports(history: &[Record]) -> Vec<Option<String>> {
-    let answered = history
+    // Where the entries after the last response start.
+    let unread: usize = history
         .iter()
-        .rposition(|record| matches!(record.entry, Entry::Assistant { .. }));
+        .rposition(|record| matches!(record.entry, Entry::Assistant { .. }))
+        .map_or(0, |at| at.saturating_add(1));
     history
         .iter()
         .enumerate()
         .map(|(at, record)| match record.entry {
-            Entry::Report(ref report) if Some(at) > answered => Some(report.to_string()),
+            Entry::Report(ref report) if at >= unread => Some(report.to_string()),
             Entry::Report(ref report) => Some(report.heading()),
             Entry::User(_)
             | Entry::Assistant { .. }
