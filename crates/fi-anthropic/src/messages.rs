@@ -9,7 +9,7 @@ pub(crate) mod request;
 pub(crate) mod response;
 mod retry;
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anthropic::{
     Call, CallError, StreamError,
@@ -28,6 +28,10 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::{Anthropic, AnthropicError, Credential, ID, claude_code, models};
+
+/// The longest silence of a response that is being streamed. The longest one measured is 1.9 s: a
+/// response given up by mistake is paid for twice.
+const LONGEST_SILENCE: Duration = Duration::from_secs(90);
 
 impl Provider for Anthropic {
     type Error = AnthropicError;
@@ -158,7 +162,7 @@ impl Anthropic {
     ) -> Result<BetaMessage, AnthropicError> {
         // fi retries the whole turn itself: the SDK does not retry a response that broke off.
         let call = self.client.beta().messages().create_stream(params);
-        let call = self.signed(call, session);
+        let call = self.signed(call, session).read_timeout(LONGEST_SILENCE);
         let mut start: Option<Instant> = Some(Instant::now());
         let mut stream = call
             .accumulate()

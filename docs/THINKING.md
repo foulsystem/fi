@@ -318,6 +318,16 @@ The times include the answer that followed. Many of the runs that did not recove
 
 When a window of a subscription is used up, `retry-after` should give the time to its reset, and fi stops for that. Claude Code's own mock of the API does so; no real response was seen.
 
+**A silent stream** is given up after 90 s, where the SDK waits 300 s. The TCP keep-alive of the SDK notices a dead connection after about 105 s, but not a stream that stalls on a live one. Time between two chunks of a response, measured on 2026-12-31 with a login, on Opus 5.6:
+
+| Turns | Length | Longest silence |
+|---|---|---|
+| 4 that think, effort `high` | 5 to 38 s | 1.8 s |
+| 4 that think, effort `xhigh` | 6 to 51 s | 1.9 s |
+| 2 that write a file of about 400 lines with one call | 46 and 54 s | 1.6 s |
+
+The limit is 47 times the longest silence, and not less: one that is too short throws away a response already paid for, and asks for it again. These are 10 turns of one morning, all without a fallback to another model.
+
 ## Lines already shown
 
 Asked by you on 2026-12-28, after [pi-readcache](https://github.com/Gurpartap/pi-readcache). Simulated on your 496 pi sessions, as the share of the context that would not be sent, each byte counted once per request that carries it. The first figure cuts the context at about 200k tokens, as fi will; the second keeps it until pi compacted.

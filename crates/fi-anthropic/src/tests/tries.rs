@@ -8,7 +8,7 @@ use std::{
     convert::Infallible,
     fmt::Write as _,
     pin::Pin,
-    task::{Context, Poll},
+    task::{Context, Poll, ready},
     time::Duration,
 };
 
@@ -17,6 +17,7 @@ use anthropic::transport::{
     http_body::{self, Frame},
 };
 use fi_core::{CacheMiss, ErrorName, Failure, Quota, Tokens, Try};
+use tokio::time::Sleep;
 
 use super::*;
 
@@ -112,21 +113,45 @@ fn error(mock: &MockHttpClient, status: u16, kind: &str) {
     );
 }
 
-/// A body that sends this and then nothing more.
-struct Stalls(Option<Bytes>);
+/// A body that sends one part, and the other after a silence.
+struct Pauses {
+    first: Option<Bytes>,
+    silence: Pin<Box<Sleep>>,
+    rest: Option<Bytes>,
+}
 
-impl http_body::Body for Stalls {
+fn pauses(first: String, silence: Duration, rest: String) -> Body {
+    Body::new(Pauses {
+        first: Some(first.into()),
+        silence: Box::pin(tokio::time::sleep(silence)),
+        rest: Some(rest.into()),
+    })
+}
+
+impl http_body::Body for Pauses {
     type Data = Bytes;
     type Error = Infallible;
 
     fn poll_frame(
         mut self: Pin<&mut Self>,
-        _: &mut Context<'_>,
+        context: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
-        self.0.take().map_or(Poll::Pending, |data| {
-            Poll::Ready(Some(Ok(Frame::data(data))))
-        })
+        if let Some(first) = self.first.take() {
+            return Poll::Ready(Some(Ok(Frame::data(first))));
+        }
+        ready!(self.silence.as_mut().poll(context));
+        Poll::Ready(self.rest.take().map(|rest| Ok(Frame::data(rest))))
     }
+}
+
+/// A provider whose timeouts take their time, unlike those of `mock.client()`.
+fn patient(mock: &MockHttpClient) -> Anthropic {
+    let client = anthropic::Client::builder()
+        .api_key("test")
+        .http_client(mock.clone())
+        .build()
+        .unwrap();
+    Anthropic::new(client, DEFAULT_MODEL)
 }
 
 /// One turn of `provider` on a conversation that asked for two efforts, given up after
@@ -455,26 +480,34 @@ async fn a_response_that_ends_for_no_known_reason_is_broken() {
 
 #[tokio::test(start_paused = true)]
 async fn a_request_given_up_is_cancelled_with_what_it_had() {
-    // `mock.client()` does not wait: this one does, so that no timeout of its own ends the try.
-    let provider_of = |mock: &MockHttpClient| {
-        let client = anthropic::Client::builder()
-            .api_key("test")
-            .http_client(mock.clone())
-            .build()
-            .unwrap();
-        Anthropic::new(client, DEFAULT_MODEL)
-    };
     let mock = MockHttpClient::new();
     mock.push_stall();
-    let before = ask(&provider_of(&mock), Duration::from_secs(1)).await;
+    let before = ask(&patient(&mock), Duration::from_secs(1)).await;
     assert_eq!(ends(&before), [Err(Failure::Cancelled)]);
     assert_eq!((before[0].tokens, before[0].first_token), (None, None));
 
     let usage = json!({"input_tokens": 11_i32, "output_tokens": 1_i32});
     let begun = text_of(&started(&usage, &Value::Null));
-    answer(&mock, Body::new(Stalls(Some(begun.into()))));
-    let after = ask(&provider_of(&mock), Duration::from_secs(1)).await;
+    answer(&mock, pauses(begun, Duration::MAX, String::new()));
+    let after = ask(&patient(&mock), Duration::from_secs(1)).await;
     assert_eq!(ends(&after), [Err(Failure::Cancelled)]);
     assert_eq!(after[0].tokens.unwrap().input, 11);
     assert!(after[0].first_token.is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stream_silent_for_too_long_is_asked_again() {
+    let usage = json!({"input_tokens": 11_i32, "output_tokens": 1_i32});
+    let begun = || text_of(&started(&usage, &Value::Null));
+    let rest = || text_of(&whole("end_turn").split_off(3));
+    for (silence, ended) in [
+        (89, vec![Ok(Stop::Done)]),
+        (91, vec![Err(Failure::Timeout), Ok(Stop::Done)]),
+    ] {
+        let mock = MockHttpClient::new();
+        answer(&mock, pauses(begun(), Duration::from_secs(silence), rest()));
+        answer(&mock, text_of(&whole("end_turn")));
+        let tries = ask(&patient(&mock), Duration::from_hours(1)).await;
+        assert_eq!(ends(&tries), ended, "{silence} s");
+    }
 }
