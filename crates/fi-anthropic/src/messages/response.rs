@@ -7,20 +7,25 @@
 use anthropic::{
     CallError, ErrorType, StreamError,
     error::ErrorCode,
-    types::beta::messages::{BetaContentBlock, BetaMessage, BetaStopDetails, BetaStopReason},
+    types::beta::messages::{
+        BetaCacheCreation, BetaContentBlock, BetaFallbackBlock, BetaIterationsUsageItem,
+        BetaMessage, BetaRefusalCategory, BetaStopDetails, BetaStopReason,
+    },
 };
 use fi_core::{
     CacheMiss, Call, CallId, ErrorName, Event, Events, Failure, Part, Quota, Stop, Tokens,
     ToolSpec, Try, Turn, Usage,
 };
 use serde_json::value::to_raw_value;
+use std::borrow::Cow;
 
 use crate::{AnthropicError, CacheLifetime};
 
 /// The turn of a complete response. Reports a lost cache, unless most of what the API misses was
 /// found all the same: it compares with the previous request, and a model asked again after another
 /// one still has its own cache. A call of one of `renamed` gets back the
-/// name of the tool, whatever its case in the response.
+/// name of the tool, whatever its case in the response. The calls of a model that declined are
+/// left out: the API takes no result for them.
 pub(crate) fn turn(
     message: &BetaMessage,
     events: &Events,
@@ -43,26 +48,23 @@ pub(crate) fn turn(
     }
     let stop = stop(message.stop_reason.as_ref().map(BetaStopReason::as_str))?;
     if stop == Stop::Refusal {
-        let (category, explanation) = match message.stop_details {
-            Some(BetaStopDetails::Refusal(ref details)) => (
-                details
-                    .category
-                    .as_ref()
-                    .map(|kind| kind.as_str().to_owned()),
-                details.explanation.clone(),
-            ),
-            _ => (None, None),
+        let explanation = match message.stop_details {
+            Some(BetaStopDetails::Refusal(ref details)) => details.explanation.clone(),
+            _ => None,
         };
         drop(events.send(Event::Refused {
-            category,
+            category: category(message).map(|kind| kind.as_str().to_owned()),
             explanation,
         }));
     }
     let mut parts: Vec<Part> = Vec::new();
-    for block in &message.content {
+    let answer = handover(&message.content);
+    for (index, block) in message.content.iter().enumerate() {
         if let BetaContentBlock::Text(ref text) = *block {
             parts.push(Part::Text(text.text.clone()));
-        } else if let BetaContentBlock::ToolUse(ref call) = *block {
+        } else if let BetaContentBlock::ToolUse(ref call) = *block
+            && index >= answer
+        {
             let name = renamed
                 .iter()
                 .find(|tool| tool.name.eq_ignore_ascii_case(&call.name))
@@ -99,21 +101,123 @@ pub(crate) fn stop(reason: Option<&str>) -> Result<Stop, AnthropicError> {
     }
 }
 
-/// Puts in `record` what `message` says about its request. `lifetime` is the one asked for, which
-/// is that of the cache written when the response does not tell the two apart.
-pub(crate) fn announced(record: &mut Try, message: &BetaMessage, lifetime: CacheLifetime) {
-    let usage = &message.usage;
-    let written = count(usage.cache_creation_input_tokens);
-    let (short, long) = match (usage.cache_creation.as_ref(), lifetime) {
+/// Where the last model that answered begins: at the last `fallback` block, or at the start.
+pub(crate) fn handover(content: &[BetaContentBlock]) -> usize {
+    content
+        .iter()
+        .rposition(|block| matches!(*block, BetaContentBlock::Fallback(_)))
+        .unwrap_or_default()
+}
+
+/// Each place where a model declined and another one took over.
+fn fallbacks(message: &BetaMessage) -> impl DoubleEndedIterator<Item = &BetaFallbackBlock> {
+    message.content.iter().filter_map(|block| {
+        if let BetaContentBlock::Fallback(ref fallback) = *block {
+            Some(fallback)
+        } else {
+            None
+        }
+    })
+}
+
+/// The models that declined before the one that answered, with what is billed for each. fi uses no
+/// tools of the API, so each has one entry in the usage.
+pub(crate) fn declined(
+    message: &BetaMessage,
+    lifetime: CacheLifetime,
+) -> Vec<(String, Option<Tokens>)> {
+    let mut attempts = attempts(message)
+        .filter(|attempt| matches!(**attempt, BetaIterationsUsageItem::Message(_)));
+    fallbacks(message)
+        .map(|fallback| {
+            let tokens = attempts.next().map(|attempt| {
+                let split = attempt.cache_creation();
+                let written = attempt.cache_creation_input_tokens();
+                let (short, long) = cache_written(written, split.as_deref(), lifetime);
+                Tokens {
+                    input: count(attempt.input_tokens()),
+                    output: count(attempt.output_tokens()),
+                    thinking: None,
+                    cache_read: count(attempt.cache_read_input_tokens()),
+                    cache_write_5m: short,
+                    cache_write_1h: long,
+                }
+            });
+            let category = fallback.trigger.category.as_ref();
+            (
+                fallback.from.model.as_str().to_owned(),
+                tokens.filter(|tokens| billed(category, *tokens)),
+            )
+        })
+        .collect()
+}
+
+/// What each model asked within the request used.
+fn attempts(message: &BetaMessage) -> impl DoubleEndedIterator<Item = &BetaIterationsUsageItem> {
+    message.usage.iterations.iter().flatten()
+}
+
+/// Why the last model declined, when it did and says so.
+fn category(message: &BetaMessage) -> Option<&BetaRefusalCategory> {
+    match message.stop_details {
+        Some(BetaStopDetails::Refusal(ref details)) => details.category.as_ref(),
+        _ => None,
+    }
+}
+
+/// Whether a refusal is billed: always after some output, else by its category. No field says it:
+/// <https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback/pricing>.
+fn billed(category: Option<&BetaRefusalCategory>, tokens: Tokens) -> bool {
+    tokens.output > 0
+        || matches!(
+            category,
+            Some(
+                BetaRefusalCategory::Bio
+                    | BetaRefusalCategory::FrontierLlm
+                    | BetaRefusalCategory::ReasoningExtraction
+            )
+        )
+}
+
+/// The tokens written to the cache for five minutes and for an hour, of `written` in all.
+/// `lifetime` is the one asked for, and that of all of them when the API does not `split` them.
+fn cache_written(
+    written: Option<i64>,
+    split: Option<&BetaCacheCreation>,
+    lifetime: CacheLifetime,
+) -> (u64, u64) {
+    match (split, lifetime) {
         (Some(split), _) => (
             count(Some(split.ephemeral_5m_input_tokens)),
             count(Some(split.ephemeral_1h_input_tokens)),
         ),
-        (None, CacheLifetime::FiveMinutes) => (written, 0),
-        (None, CacheLifetime::OneHour) => (0, written),
+        (None, CacheLifetime::FiveMinutes) => (count(written), 0),
+        (None, CacheLifetime::OneHour) => (0, count(written)),
+    }
+}
+
+/// Puts in `record` what `message` says about its request, and about the model that answered it.
+/// `lifetime` is that of the cache asked for.
+pub(crate) fn announced(record: &mut Try, message: &BetaMessage, lifetime: CacheLifetime) {
+    let usage = &message.usage;
+    // After a fallback in the middle of a stream, the message still has the name and the split of
+    // the model that opened it.
+    let last = attempts(message)
+        .rfind(|attempt| matches!(**attempt, BetaIterationsUsageItem::FallbackMessage(_)));
+    let split = match last {
+        Some(attempt) => attempt.cache_creation(),
+        None => usage.cache_creation.as_ref().map(Cow::Borrowed),
     };
-    record.answered_by = Some(message.model.as_str().to_owned());
-    record.tokens = Some(Tokens {
+    let (short, long) = cache_written(
+        usage.cache_creation_input_tokens,
+        split.as_deref(),
+        lifetime,
+    );
+    let model = fallbacks(message)
+        .next_back()
+        .map_or(&message.model, |fallback| &fallback.to.model);
+    record.answered_by = Some(model.as_str().to_owned());
+    let tokens = Tokens {
         input: count(Some(usage.input_tokens)),
         output: count(Some(usage.output_tokens)),
         thinking: usage
@@ -123,7 +227,9 @@ pub(crate) fn announced(record: &mut Try, message: &BetaMessage, lifetime: Cache
         cache_read: count(usage.cache_read_input_tokens),
         cache_write_5m: short,
         cache_write_1h: long,
-    });
+    };
+    let refused = message.stop_reason.as_ref().map(BetaStopReason::as_str) == Some("refusal");
+    record.tokens = (!refused || billed(category(message), tokens)).then_some(tokens);
     record.cache_miss = message
         .diagnostics
         .as_ref()

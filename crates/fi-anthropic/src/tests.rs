@@ -3,6 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 mod claude_code;
+mod fallbacks;
 mod models;
 mod retries;
 mod tries;
@@ -327,7 +328,7 @@ async fn every_request_starts_with_the_one_before() {
     let last = &requests[2];
     assert_eq!(
         last.header("anthropic-beta"),
-        Some("mid-conversation-output-config-2026-07-01")
+        Some("server-side-fallback-2026-07-01,mid-conversation-output-config-2026-07-01")
     );
     let body = last.json();
     assert_eq!(body["model"], DEFAULT_MODEL);
@@ -384,7 +385,11 @@ async fn an_older_model_gets_the_last_effort_at_the_top_only() {
         let (events, _shown) = mpsc::unbounded_channel();
         provider.turn(request, &events).await.unwrap();
         let request = mock.last_request();
-        assert_eq!(request.header("anthropic-beta"), None, "{model}");
+        assert_eq!(
+            request.header("anthropic-beta"),
+            Some("server-side-fallback-2026-07-01"),
+            "{model}"
+        );
         let body = request.json();
         assert_eq!(body["output_config"], json!({"effort": sent}), "{model}");
         let messages = body["messages"].as_array().unwrap();
@@ -631,6 +636,7 @@ async fn thinking_is_shown_as_it_comes_and_no_empty_piece_is() {
             | Event::Usage(_)
             | Event::Compacted { .. }
             | Event::CacheMiss { .. }
+            | Event::Fallback { .. }
             | Event::Refused { .. } => None,
         })
         .collect();

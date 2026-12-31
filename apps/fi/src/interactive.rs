@@ -550,6 +550,7 @@ impl Link {
             | Event::Thinking(_)
             | Event::Retry { .. }
             | Event::CacheMiss { .. }
+            | Event::Fallback { .. }
             | Event::Refused { .. } => {}
         }
         let sent = matches!(event, Event::Sent(_));

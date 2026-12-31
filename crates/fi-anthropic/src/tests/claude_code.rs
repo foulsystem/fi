@@ -112,7 +112,9 @@ async fn a_login_request_is_that_of_claude_code() {
         ),
         (
             "anthropic-beta",
-            Some("claude-code-20250219,oauth-2025-04-20,mid-conversation-output-config-2026-07-01"),
+            Some(
+                "claude-code-20250219,oauth-2025-04-20,server-side-fallback-2026-07-01,mid-conversation-output-config-2026-07-01",
+            ),
         ),
     ];
     for (name, value) in headers {
@@ -236,7 +238,7 @@ async fn a_key_request_has_nothing_of_it() {
     assert_ne!(sent.header("x-app"), Some("cli"));
     assert_eq!(
         sent.header("anthropic-beta"),
-        Some("mid-conversation-output-config-2026-07-01")
+        Some("server-side-fallback-2026-07-01,mid-conversation-output-config-2026-07-01")
     );
     let body = sent.json();
     assert_eq!(body["system"].as_array().unwrap().len(), 1);

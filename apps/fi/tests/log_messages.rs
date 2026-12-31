@@ -140,6 +140,7 @@ async fn the_log_holds_no_thinking_and_no_message_that_waited() {
             | Event::Usage(_)
             | Event::Compacted { .. }
             | Event::CacheMiss { .. }
+            | Event::Fallback { .. }
             | Event::Refused { .. } => false,
         })
         .count();

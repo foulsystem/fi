@@ -444,7 +444,8 @@ create table entry (
   git_dirty                integer   -- 1 when tracked files had changes that were not committed
 ) strict;
 
--- One row per try, so a request sent three times has three.
+-- One row per try, so a request sent three times has three. A model that declined before another
+-- one went on has its own, with the same request_id. A refusal that is not billed has no tokens.
 create table request (
   id                integer primary key,
   session           integer not null references session(id),
@@ -608,6 +609,7 @@ All of this section lives in `fi-anthropic`. No other crate knows a Claude heade
 - Retries are done by `fi-anthropic`, with those of the SDK turned off: the SDK does not show its waits, and does not retry a reply that broke while streaming. An error the SDK calls retryable is tried again up to 8 times, after 1 s, doubled each time up to 30 s, or after the delay the API asks for. When the API asks for more than 60 s, fi stops and says how long. At a spend limit it stops at once. A stream silent for 90 s counts as broken. Each wait is shown. Nothing of a broken reply is stored, and the next try prints its text from the start.
 - Default model `claude-opus-5-6`, adaptive thinking. It is asked for in readable form, `display: "summarized"`, which the newest models leave out otherwise. It goes out as events and stays in `native`; `parts` never holds it.
 - Effort: the first `Effort` entry of the context is the top-level value. A later one is a `system` message with empty `content` and `output_config.effort`, beta `mid-conversation-output-config-2026-07-01`. Older models, those of `ONE_EFFORT`, refuse that: they get the last `Effort` as the top-level value, and Opus 4.6 and Sonnet 4.6, which do not know `xhigh`, get `high` for it.
+- [Refusals](docs/THINKING.md#another-model-after-a-refusal): every request has `fallbacks: "default"`, beta `server-side-fallback-2026-07-01`. When a model declines, the API asks another one within the same request, and `Event::Fallback` says so. The text already shown stays. The calls of the model that declined are not run, and its calls and thinking are not sent back. When no other model takes over, the turn ends as a refusal.
 - Web: `web_search` and `web_fetch` are ordinary tools of fi. `fi-anthropic` implements them with a side request to `web.model`, which calls Anthropic's own web tool. See [Tools](#tools).
 - Tool input is streamed as it is written (`eager_input_streaming`), as pi does. The API then no longer checks that it is valid JSON; the SDK hands over broken input as `{"INVALID_JSON": "…"}`, which the tool refuses like any wrong argument.
 - Many tools: when some tools are marked `deferred`, `fi-anthropic` sends them with `defer_loading` and adds Anthropic's tool search tool. Claude then sees a definition only after searching for it.
@@ -636,7 +638,7 @@ The measurements: [Prompt cache](docs/THINKING.md#prompt-cache).
 
 `fi-anthropic` receives the directory of `auth.json` and a callback that shows the URL and asks for the code. It never prints.
 
-**The subscription path copies pi.** The references are `packages/ai/src/auth/oauth/anthropic.ts` and `packages/ai/src/api/anthropic-messages.ts`, read at `aa64e75f30`. When pi changes them, fi follows. Do not add to it or leave parts out, with one exception: from the audit `claude-telemetry-audit` (`telemetry/deltas/2.1.358.md` §3–§4), fi adds the `cch` checksum of the billing block (`claude_code::seal`, a middleware: the last step before the bytes leave), `x-claude-code-request-class`, `x-claude-1p-request-class` and `x-client-request-id`. It does not send the other headers or the `cc_*` keys.
+**The subscription path** comes from pi: `packages/ai/src/auth/oauth/anthropic.ts` and `packages/ai/src/api/anthropic-messages.ts`, read at `aa64e75f30`. From the audit `claude-telemetry-audit` (`telemetry/deltas/2.1.358.md` §3–§4), fi adds the `cch` checksum of the billing block (`claude_code::seal`, a middleware: the last step before the bytes leave), `x-claude-code-request-class`, `x-claude-1p-request-class` and `x-client-request-id`. It does not send the other headers or the `cc_*` keys.
 
 **Login:** pi's two methods, with the same client ID, scopes, endpoints and PKCE:
 

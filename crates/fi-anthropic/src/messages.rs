@@ -14,13 +14,13 @@ use std::time::{Duration, Instant};
 use anthropic::{
     Call, CallError, StreamError,
     types::beta::messages::{
-        BetaContentBlockDelta, BetaMessage, BetaMessageStreamEvent, BetaStopReason,
-        MessageCreateParams,
+        BetaContentBlockDelta, BetaContentBlockStartEventContentBlock, BetaMessage,
+        BetaMessageStreamEvent, BetaStopReason, MessageCreateParams,
     },
 };
 use fi_core::{
-    Effort, Event, Events, Failure, Provider, ProviderId, Request, Running, Stop, ToolSpec, Tries,
-    Try, Turn,
+    Effort, Event, Events, Failure, Provider, ProviderId, Request, Running, ToolSpec, Tries, Try,
+    Turn,
 };
 use metrics::{counter, histogram};
 use tokio::time::sleep;
@@ -65,10 +65,10 @@ impl Provider for Anthropic {
                 let sent = self
                     .message(params.clone(), session, events, &mut running.record)
                     .await;
-                running.record.ended = match sent {
-                    Ok(ref message) => ended(message),
-                    Err(ref error) => Err(response::failure(error)),
-                };
+                match sent {
+                    Ok(ref message) => self.answered(&mut running, message),
+                    Err(ref error) => running.record.ended = Err(response::failure(error)),
+                }
                 sent
             };
             let error = match sent {
@@ -110,10 +110,9 @@ impl Anthropic {
         let header = |name: &'static str| answer.headers().get(name)?.to_str().ok();
         record.request_id = header("request-id").map(str::to_owned);
         record.quota = response::quota(header);
-        response::announced(record, answer.body(), self.cache);
-        record.ended = ended(answer.body());
         info!(request_id = record.request_id.as_deref(), "cache refreshed");
-        let used = record.tokens.unwrap_or_default();
+        self.answered(&mut running, answer.body());
+        let used = running.record.tokens.unwrap_or_default();
         for (kind, tokens) in [
             ("input", used.input),
             ("output", used.output),
@@ -138,6 +137,17 @@ impl Anthropic {
             &self.model,
             effort,
         )
+    }
+
+    /// Records what the whole `message` says of its request, and of the models that declined it.
+    fn answered(&self, running: &mut Running<'_>, message: &BetaMessage) {
+        response::announced(&mut running.record, message, self.cache);
+        running.record.ended =
+            response::stop(message.stop_reason.as_ref().map(BetaStopReason::as_str))
+                .or(Err(Failure::Broken));
+        for (model, tokens) in response::declined(message, self.cache) {
+            running.declined(model, tokens);
+        }
     }
 
     /// `call` with the headers of the credential, and without the retries of the SDK.
@@ -194,6 +204,17 @@ impl Anthropic {
             {
                 response::announced(record, message, self.cache);
             }
+            if let BetaMessageStreamEvent::ContentBlockStart(ref start) = event
+                && let BetaContentBlockStartEventContentBlock::Fallback(ref fallback) =
+                    start.content_block
+            {
+                let category = fallback.trigger.category.as_ref();
+                drop(events.send(Event::Fallback {
+                    from: fallback.from.model.as_str().to_owned(),
+                    to: fallback.to.model.as_str().to_owned(),
+                    category: category.map(|kind| kind.as_str().to_owned()),
+                }));
+            }
             if let Some(text) = event.text_delta() {
                 // Nobody listening is not a reason to stop.
                 drop(events.send(Event::Text(text.to_owned())));
@@ -202,9 +223,7 @@ impl Anthropic {
                 drop(events.send(Event::Thinking(piece.to_owned())));
             }
         }
-        let message = stream.final_message().await.map_err(broken)?;
-        response::announced(record, &message, self.cache);
-        Ok(message)
+        stream.final_message().await.map_err(broken)
     }
 }
 
@@ -215,12 +234,6 @@ fn failed(error: CallError, record: &mut Try) -> AnthropicError {
     warn!(request_id = error.request_id(), status, "request failed");
     record.request_id = error.request_id().map(str::to_owned);
     AnthropicError::Request(error)
-}
-
-/// Why `message` ended.
-fn ended(message: &BetaMessage) -> Result<Stop, Failure> {
-    response::stop(message.stop_reason.as_ref().map(BetaStopReason::as_str))
-        .or(Err(Failure::Broken))
 }
 
 /// The piece of readable thinking the event brings, if it brings one.

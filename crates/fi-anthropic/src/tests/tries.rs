@@ -25,7 +25,7 @@ use super::*;
 const MARKER: &str = "MARKER_of_the_request";
 
 /// Events of a stream.
-type Sent = Vec<(&'static str, Value)>;
+pub(super) type Sent = Vec<(&'static str, Value)>;
 
 /// The start of a response that used these, then says one word.
 fn started(usage: &Value, miss: &Value) -> Sent {
@@ -89,7 +89,7 @@ const USED: Tokens = Tokens {
 };
 
 /// The events as a stream sends them.
-fn text_of(events: &[(&'static str, Value)]) -> String {
+pub(super) fn text_of(events: &[(&'static str, Value)]) -> String {
     let mut text = String::new();
     for &(name, ref data) in events {
         write!(text, "event: {name}\ndata: {data}\n\n").unwrap();
@@ -97,7 +97,7 @@ fn text_of(events: &[(&'static str, Value)]) -> String {
     text
 }
 
-fn answer(mock: &MockHttpClient, body: impl Into<Body>) {
+pub(super) fn answer(mock: &MockHttpClient, body: impl Into<Body>) {
     let response = hyper::Response::builder()
         .header("content-type", "text/event-stream")
         .header("request-id", "req_1")

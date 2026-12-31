@@ -338,6 +338,15 @@ The limit is 47 times the longest silence, and not less: one that is too short t
 
 **Left out:** a damaged image or a PDF with a password can still block a session.
 
+## Another model after a refusal
+
+Decided on 2026-12-31, from the [documentation](https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback/server-side-fallback/responses). None of fi's own 637 requests was refused, so no real fallback was seen: the tests use the responses of the documentation.
+
+- **`"default"`, not a list.** Anthropic picks the model by the kind of refusal, and there is no list to keep.
+- **On every request, with a key or a login.** The API then sends later turns straight to the model that answered, for about an hour. Tried live with a login: it takes the field on Opus 5.6 and Sonnet 5.6, after a change of effort, on a refresh, and on Opus 4.8, which has no fallback models. The cache is still read.
+- **What it does not do.** On Opus 5.6 and Sonnet 5.6, refusals in `general_harms` and `reasoning_extraction` never fall back. The first turn of another model writes the prompt to its own cache, less what the API credits.
+- **Whether a refusal is billed** is in no field. fi follows the [pricing page](https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback/pricing): always after some output, else by category. That list can change.
+
 ## Lines already shown
 
 Asked by you on 2026-12-28, after [pi-readcache](https://github.com/Gurpartap/pi-readcache). Simulated on your 496 pi sessions, as the share of the context that would not be sent, each byte counted once per request that carries it. The first figure cuts the context at about 200k tokens, as fi will; the second keeps it until pi compacted.
