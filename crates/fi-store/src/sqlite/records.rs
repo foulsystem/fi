@@ -10,7 +10,8 @@ use std::{
 };
 
 use diesel::{
-    ExpressionMethods as _, QueryDsl as _, QueryResult, RunQueryDsl as _, SqliteConnection,
+    ExpressionMethods as _, OptionalExtension as _, QueryDsl as _, QueryResult, RunQueryDsl as _,
+    SqliteConnection,
 };
 use fi_core::{Effort, Failure, Stop, ToolRun, Try};
 
@@ -48,6 +49,18 @@ impl Journal {
                 QueryResult::Ok(())
             })
             .map_err(|source| StoreError::Append(source.into()))
+    }
+
+    /// The model that the last request of a turn asked for.
+    pub(crate) fn asked_model(&self) -> Result<Option<String>, StoreError> {
+        request::table
+            .filter(request::session.eq(self.session))
+            .filter(request::purpose.eq(TURN))
+            .order(request::id.desc())
+            .select(request::model)
+            .first(&mut *self.connection.get())
+            .optional()
+            .map_err(|source| StoreError::Context(source.into()))
     }
 
     /// When the request that each of these responses answers was last refreshed.

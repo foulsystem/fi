@@ -106,6 +106,7 @@ async fn a_new_session_stores_the_provided_tools() {
         trust: &Trust::default(),
         specs: &tools(&extensions).unwrap().specs,
         effort: Effort::High,
+        call: None,
     };
     let store = Store::open(&scratch.0.join("data")).unwrap();
     let (session, _) = crate::start(store, new, &extensions).await.unwrap();

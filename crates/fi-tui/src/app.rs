@@ -399,6 +399,7 @@ impl App {
                 self.transcript.push(Body::User(text));
                 self.turn = Some(Turn::new(message, Duration::ZERO, now));
             }
+            Event::Report(report) => self.notice(report.heading()),
             Event::Ran(output) => {
                 let running = |call: &Invocation| matches!(call.state, State::Running(Some(_)));
                 self.finish(running, |since| State::Done {

@@ -18,9 +18,10 @@ One binary, no required runtime dependency, built from a workspace of small crat
 | `fi-extension` | the [hooks and tools](#extensions) of an extension, and fi's own extensions, one module each; the first is `rtk` | `fi-core` | `tokio` (`process`) |
 | `fi-compaction` | the compacted view, one module per algorithm | nothing | none |
 | `fi-runtime` | a working session: system prompt, built-in tools, `recall`, when to compact | all above except `fi-anthropic` | `git2`, `globset`, `ignore`, `serde-saphyr` |
+| `fi-subagents` | [sessions that work for another one](#subagents): the tool `delegate`, and what runs them | `fi-core`, `fi-extension`, `fi-runtime`, `fi-store` | none |
 | `fi-pi` | pi's session files, read as fi's entries and requests | `fi-core` | `serde`, `serde_json` |
 | `fi-tui` | the [terminal UI](#terminal-ui): drawing, keys, scrolling, selection | `fi-core` | `ratatui`, `ratatui-textarea`, `pulldown-cmark` |
-| `fi` | the binary: arguments, paths, choice of provider, printing | `fi-core`, `fi-store`, `fi-extension`, `fi-runtime`, `fi-anthropic`, `fi-pi`, `fi-tui` | `clap`, `toml`, `tempfile` |
+| `fi` | the binary: arguments, paths, choice of provider, printing | `fi-core`, `fi-store`, `fi-extension`, `fi-runtime`, `fi-anthropic`, `fi-pi`, `fi-tui`, and `fi-subagents` with the feature `subagents` | `clap`, `toml`, `tempfile` |
 
 Later: `fi-mcp` (MCP servers), `fi-acp` (editors, through the Agent Client Protocol) and `fi-piext` (pi extensions).
 
@@ -38,7 +39,7 @@ fi ─┬─ fi-tui ──────────────────┐
 Rules:
 
 - `fi-core` names no provider, database or shell.
-- Crates below `fi-runtime` do not depend on each other, only on `fi-core`. `fi-runtime` joins them.
+- Crates below `fi-runtime` do not depend on each other, only on `fi-core`. `fi-runtime` joins them. `fi-subagents` is above `fi-runtime`, and only `fi` uses it.
 - `fi-runtime` is generic over `Provider`, so it works without Claude. Extra tools (web, MCP, pi) come from [extensions](#extensions), so it does not know their source either.
 - Only `fi`, `fi-acp` and `fi-tui` write to stdout or stderr. Only `fi` reads arguments, environment variables and configuration, or chooses paths.
 - A session has its own working directory, passed in. No crate reads or changes the directory of the process, because `fi acp` runs several sessions at once.
@@ -171,7 +172,7 @@ cache = "5m"                 # or "1h". Without it, 5m in the UI and 1h with one
 level = "info"
 ```
 
-An unknown key is an error that names it, so a typo cannot pass silently. A key exists from the step that uses it: until then it is unknown too. MCP servers have their own file, [`mcp.toml`](#mcp), and so does each extension: `extensions/<name>.toml`, where `enabled = false` turns it off.
+An unknown key is an error that names it, so a typo cannot pass silently. A key exists from the step that uses it: until then it is unknown too. MCP servers have their own file, [`mcp.toml`](#mcp), and so does each extension: `extensions/<name>.toml`, where `enabled = false` turns it off. [Subagents](#subagents) are off until `enabled = true`.
 
 **Trust.** From a project, fi takes `AGENTS.md` or `CLAUDE.md`, skills, `.fi/SYSTEM.md` and `.fi/APPEND_SYSTEM.md`, and only if the user trusts it. From any other project it takes nothing. The user's own files need no trust.
 
@@ -311,6 +312,8 @@ loop:
 - **For the end:** once the model is done.
 
 Each message is its own `User` entry, since a compaction keeps the first text of an entry only. A context over the limit is compacted before them, and `max_turns` starts again. After a cancel, an error or any other outcome, the messages that still wait go back to the user.
+
+The [reports](#subagents) of children wait in a list of their own, so they never go back to the user as if they had written them. Those that wait together go in one request, each as its own entry. They do not start `max_turns` again: else a session that only delegates would never end.
 
 Every append is one transaction, made before the next side effect.
 
@@ -571,7 +574,7 @@ where r.input is not null or r.reported_cost is not null;
 
 **Children.** A call can start another session, its child: `called_by` names the entry with that call. `parent` could not, since it also means a fork and does not say which branch made the call. Lists of sessions and `fi -c` leave children out, the cost of a session includes all those below it, and `fi rm` deletes them too.
 
-A parent is owed a `Report` for each child that is not in use and has entries after the last report about it. Both the call and that report count only when they are on the way from the head to the first entry, so each branch hears once of each end of its own children. All of it is computed from the store, so a crash neither loses a report nor repeats one. A child is `Done` when its model had nothing left to do and it is itself owed nothing. The store knows no other ending than `Interrupted`: only the process that ran the child can say that it was stopped or why it failed. Nothing in fi starts a child yet.
+A parent is owed a `Report` for each child that is not in use and has entries after the last report about it. Both the call and that report count only when they are on the way from the head to the first entry, so each branch hears once of each end of its own children. All of it is computed from the store, so a crash neither loses a report nor repeats one. A child is `Done` when its model had nothing left to do and it is itself owed nothing. The store knows no other ending than `Interrupted`: only the process that ran the child can say that it was stopped or why it failed. [Subagents](#subagents) are what starts them.
 
 **Projects.** A project is known by its places: the main directory of its repository, which all worktrees share, and its remote `origin` as `host/owner/repo`. The main directory is the parent of git's common directory when that is named `.git`, else the common directory itself, as for a submodule or a bare repository. Without git, the place is the working directory. When a session starts:
 
@@ -915,7 +918,7 @@ An extension is a struct of optional functions. fi skips those that are `None`:
 - No hook can change an entry already stored, so none can break [append-only](#append-only).
 - A new hook is added when something needs it.
 
-**Tools.** An extension can also provide tools: a list of definitions, each with the function that runs it, which gets the call, the cancel and the number of the session. The web tools, MCP servers and pi extensions are all extensions, so nothing else lists the sources. None that fi ships provides one yet.
+**Tools.** An extension can also provide tools: a list of definitions, each with the function that runs it, which gets the call, the cancel and the number of the session. The web tools, MCP servers and pi extensions are all extensions, so nothing else lists the sources. The first one is [`delegate`](#subagents).
 
 - A tool with a new name is added after fi's own.
 - A tool named like one of fi's own, in any case, replaces it, at the same place in the list. fi says so on stderr, because a replaced `edit` or `nu` changes what every session can do.
@@ -923,6 +926,21 @@ An extension is a struct of optional functions. fi skips those that are `None`:
 - The hooks and the [output limit](#output-limits) apply to these tools too.
 - A cancel waits for the tool to return, so that it leaves nothing running. The shell is free meanwhile, so the user can run a command.
 - The list is stored when a session starts, like the rest of what is [sent first](#append-only). What runs is what the extensions provide now: a tool that has gone away answers that it is unknown, or gives its place back to that of fi. From step 11 on, a tool that appears or goes away later is a `Tools` entry; until then, the model of a stored session does not learn of it.
+
+## Subagents
+
+A child is a session that works for another one, its parent. `fi-subagents` runs them, above `fi-runtime`, which does not know of it: its `delegate` is a tool of an [extension](#extensions). The Cargo feature `subagents` builds it in, and `extensions/subagents.toml` turns it on. Both are off by default. The UI does not have it yet, whatever the setting. What is [stored](#storage) does not depend on either, so every fi opens a session that has children.
+
+**`delegate`** starts a child for a `task` and returns its number at once. With `session`, the task goes to a child of the caller instead, while it works or after it ended. The rest is optional: `cwd`, `model` and `effort`, by default those of the parent. A child is never in fast mode, and never asks about trust: what is undecided is not used, and the result of the call says so.
+
+**Contract.** An `Agent` opens a child, new or stored, and a `Child` works on a message until nothing is left to do. Each step is stored before the next, and after a cancel nothing is left running. `Local` runs a child as a session of fi. The same tests check it and a second, minimal agent. An implementation runs one child and nothing more: the rest is common to all.
+
+**One task runs all children**, at every level, and the tool asks it over a channel, so nothing is behind a lock:
+
+- A child ends when its model is done and none of its own children is left. Until then their reports wake it. Any other ending stops the children below it.
+- Its report wakes the parent only while the prompt of the parent runs. After a cancel or an error it goes with the next message, so that nothing restarts what was stopped.
+- At most 16 children of one root are unfinished at once, those that wait for their own included. One more is refused, not queued, so nothing can deadlock, and a chain that only delegates ends too.
+- `fi "…"` returns once no child is left. A signal stops them all, and waits for their commands to end.
 
 ## pi extensions
 

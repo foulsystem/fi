@@ -71,6 +71,7 @@ async fn answer(scratch: &Path, workspace: &Workspace) -> Session {
         trust: &crate::Trust::default(),
         specs: &[],
         effort: Effort::High,
+        call: None,
     };
     let extensions = Arc::new(Extensions::default());
     let (mut session, _) = crate::start(store, new, &extensions).await.unwrap();

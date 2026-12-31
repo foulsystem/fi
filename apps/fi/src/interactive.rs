@@ -619,7 +619,7 @@ impl Link {
     fn event(&mut self, event: Event, queue: &Queue, shell: &Shell) {
         match event {
             // What a request is sent after.
-            Event::Sent(_) | Event::Ran(_) => self.next.at = SystemTime::now(),
+            Event::Sent(_) | Event::Report(_) | Event::Ran(_) => self.next.at = SystemTime::now(),
             Event::Compacted { .. } => {
                 self.context = None;
                 self.sent.clear();
@@ -1027,7 +1027,10 @@ impl App {
         let store = crate::open_store(&self.place.data)?;
         let effort = self.link.footer.effort;
         let workspace = self.place.workspace();
-        let (session, new) = self.place.start(store, &workspace, trust, effort).await?;
+        let (session, new) = self
+            .place
+            .start(store, &workspace, trust, effort, None)
+            .await?;
         said.extend(told(&new, &self.place.cwd, &self.place.extensions));
         said.extend(new.left.iter().map(crate::left_out));
         let toolbox = self.place.toolbox(&session, workspace, false)?;
@@ -1046,7 +1049,7 @@ impl App {
     async fn stored(&self, id: i64) -> Result<(Place, Next), FiError> {
         let mut said: Vec<String> = Vec::new();
         let mut session = crate::open_store(&self.place.data)?.resume(id)?;
-        let place = self.place.moved(crate::directory(&session)?);
+        let place = self.place.moved(crate::directory(&session)?)?;
         let workspace = place.workspace();
         let adoption = if session.is_foreign() {
             let trust = load_trust(&place, &mut said)?;
@@ -1067,7 +1070,7 @@ impl App {
             adoption,
             from: None,
             effort: None,
-            ui: true,
+            asked_next: true,
         };
         if carry_on(&place, &mut session, &toolbox, stored).await? {
             said.push("its last prompt has no answer yet: send a message to go on".to_owned());

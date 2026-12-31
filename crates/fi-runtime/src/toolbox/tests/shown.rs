@@ -257,6 +257,7 @@ pub(super) async fn session(scratch: &Scratch, extensions: &Arc<Extensions>) -> 
         trust: &crate::Trust::default(),
         specs: &specs,
         effort: Effort::High,
+        call: None,
     };
     let (session, _) = crate::start(store, new, extensions).await.unwrap();
     let (fi, shared) = (Path::new("fi"), Arc::clone(extensions));

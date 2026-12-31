@@ -91,6 +91,7 @@ fn told(mut shown: UnboundedReceiver<Event>) -> (Vec<String>, Vec<u64>) {
             Event::Retry { wait, .. } => waits.push(wait.as_secs()),
             Event::Call(_)
             | Event::Sent(_)
+            | Event::Report(_)
             | Event::Thinking(_)
             | Event::Ran(_)
             | Event::Usage(_)

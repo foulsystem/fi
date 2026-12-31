@@ -1426,6 +1426,7 @@ dependencies = [
  "fi-pi",
  "fi-runtime",
  "fi-store",
+ "fi-subagents",
  "fi-tui",
  "ignore",
  "metrics-util",
@@ -1562,6 +1563,21 @@ dependencies = [
  "thiserror 2.0.24",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "fi-subagents"
+version = "0.0.0"
+dependencies = [
+ "fi-core",
+ "fi-extension",
+ "fi-runtime",
+ "fi-store",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.24",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

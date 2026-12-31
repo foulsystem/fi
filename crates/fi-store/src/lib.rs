@@ -724,6 +724,16 @@ impl Session {
         records(self.journal.entries()?)
     }
 
+    /// The model that its last turn asked for, also when no response came. `None` before the first
+    /// request.
+    ///
+    /// # Errors
+    ///
+    /// When it cannot be read.
+    pub fn asked_model(&self) -> Result<Option<String>, StoreError> {
+        self.journal.asked_model()
+    }
+
     /// When the cache of a request was last refreshed, by the response that answers it. Those never
     /// refreshed are left out.
     ///

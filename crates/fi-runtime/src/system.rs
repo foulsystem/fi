@@ -601,6 +601,7 @@ mod tests {
             trust,
             specs: &[],
             effort: Effort::High,
+            call: None,
         };
         let started = start(store, new, &Extensions::default()).await;
         started.map(|started| started.0)
