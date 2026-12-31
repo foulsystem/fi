@@ -5,6 +5,7 @@
 //! `fi` without a prompt, in a terminal: what the UI asks for is done on one provider, and on one
 //! toolbox and session until `/new` or `/resume`.
 
+mod refresh;
 mod review;
 mod shell;
 mod side;
@@ -15,16 +16,16 @@ use std::{
     path::{Path, PathBuf},
     process::ExitCode,
     sync::Arc,
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
 
-use fi_anthropic::{Anthropic, AnthropicError};
+use fi_anthropic::{Anthropic, AnthropicError, CacheLifetime};
 use fi_core::{Catalog as _, Cost, Effort, Event, Journal as _, Model, Outcome, Provider as _};
 use fi_extension::Extensions;
 use fi_runtime::{
     Extended, Found, Limits, Loaded, Message, Queue, Sent, TableError, Toolbox, Trust, User, When,
 };
-use fi_store::{Session, Store, StoreError};
+use fi_store::{Aside, Session, Store, StoreError};
 use fi_tui::{
     Command, ContextRow, Footer, ModelRow, SessionRow, SideNews, TableCell, TableData, TreeEntry,
     Update,
@@ -38,7 +39,10 @@ use tokio::{
     task::{self, JoinError, JoinSet},
 };
 
-use self::shell::Shell;
+use self::{
+    refresh::{Refreshed, Refreshes, due},
+    shell::Shell,
+};
 use crate::{
     CANCELLED, FiError, Kept, Place, Stored, capped, carry_on, config, described, interrupt, kept,
     models, open_store, stops, trust,
@@ -66,6 +70,8 @@ pub(crate) struct Interactive {
     pub(crate) session: Session,
     pub(crate) toolbox: Toolbox,
     pub(crate) limits: Limits,
+    /// How long `provider` keeps the conversation in its cache.
+    pub(crate) cache: CacheLifetime,
     /// The effort of the next prompt.
     pub(crate) effort: Effort,
     /// What it loaded, when it is new.
@@ -107,6 +113,7 @@ struct Link {
     asking: JoinSet<side::Asked>,
     /// Dropping it stops the last side question.
     aside: Option<oneshot::Sender<()>>,
+    refreshes: Refreshes,
 }
 
 impl Link {
@@ -135,6 +142,66 @@ impl Link {
         let mut provider = self.beside.clone();
         provider.set_model(model);
         fi_runtime::last_sent(&self.sent, &provider, Some(self.footer.effort))
+    }
+
+    /// How long until the cache of the last request has to be refreshed. None when it is not to be,
+    /// as when the next prompt does not read it.
+    fn refresh_wait(&self) -> Option<Duration> {
+        let last = self.sent.last()?;
+        if self.last_sent(&self.footer.model) != Some(last.at) {
+            return None;
+        }
+        self.refreshes.wait(last.at, SystemTime::now())
+    }
+
+    /// Refreshes the cache of the last request, if it is time to.
+    fn refresh(&mut self) {
+        // The clock of the wait stands still while the computer sleeps.
+        if self.refresh_wait() != Some(Duration::ZERO) {
+            return;
+        }
+        let Some(before) = self.sent.last().map(|sent| sent.at) else {
+            return;
+        };
+        let mut provider = self.beside.clone();
+        provider.set_model(self.footer.model.clone());
+        match self.store.snapshot(self.session) {
+            Ok(snapshot) => match fi_runtime::last_answered(&snapshot.history, &provider) {
+                Some(answered) => self.refreshes.start(provider, snapshot, answered, before),
+                None => self.refreshes.end(),
+            },
+            Err(error) => {
+                self.refreshes.end();
+                self.say(Update::Error(described(&error)));
+            }
+        }
+    }
+
+    /// Stores what a refresh cost. After one that failed, the cache is left to expire.
+    fn refreshed(&mut self, refreshed: Result<Refreshed, JoinError>) {
+        let Refreshed { by, before, tries } = match refreshed {
+            Ok(refreshed) => refreshed,
+            Err(error) => {
+                self.refreshes.end();
+                return self.say(Update::Error(described(&error)));
+            }
+        };
+        let stored = self
+            .store
+            .side_tries(self.session, Aside::Refresh(by), &tries);
+        if let Err(error) = stored {
+            self.say(Update::Error(described(&error)));
+        }
+        match tries.last() {
+            Some(made) if made.ended.is_ok() => {
+                // A compaction may have come meanwhile, or another response.
+                if let Some(sent) = self.sent.iter_mut().rfind(|sent| sent.at == before) {
+                    sent.at = made.started_at;
+                }
+            }
+            _ => self.refreshes.end(),
+        }
+        self.footer();
     }
 
     /// Says that a prompt is being answered by `model`, at the effort chosen last.
@@ -175,7 +242,8 @@ impl Link {
     /// Shows the stored conversation of `session`, as far as it is in its context.
     fn show(&mut self, session: &Session) -> Result<(), StoreError> {
         let history = session.history(None)?;
-        self.sent = fi_runtime::requested(&history);
+        self.sent = fi_runtime::requested(&history, &session.refreshed()?);
+        self.refreshes.end();
         self.context = fi_runtime::context_tokens(&history);
         let entries = fi_runtime::context(&history)
             .iter()
@@ -348,7 +416,10 @@ impl Link {
             Ok(asked) => asked,
             Err(error) => return self.say(Update::Error(described(&error))),
         };
-        if let Err(error) = self.store.side_tries(asked.session, &asked.tries) {
+        if let Err(error) = self
+            .store
+            .side_tries(asked.session, Aside::Question, &asked.tries)
+        {
             self.say(Update::Error(described(&error)));
         }
         if let Some(answer) = asked.answer {
@@ -361,11 +432,14 @@ impl Link {
         self.footer();
     }
 
-    /// Stops the side question under way and stores what it cost.
+    /// Stops the side question and the refresh under way, and stores what they cost.
     async fn stop_asking(&mut self) {
         self.aside = None;
         while let Some(asked) = self.asking.join_next().await {
             self.answered(asked);
+        }
+        if let Some(refreshed) = self.refreshes.stop().await {
+            self.refreshed(refreshed);
         }
     }
 
@@ -468,6 +542,7 @@ impl Link {
             Event::Usage(usage) => {
                 self.context = Some(usage.context());
                 self.sent.push(self.next.clone());
+                self.refreshes.answered();
                 self.next.at = SystemTime::now();
             }
             Event::Text(_)
@@ -555,6 +630,7 @@ pub(crate) async fn run(start: Interactive) -> Result<ExitCode, FiError> {
             reading: JoinSet::new(),
             asking: JoinSet::new(),
             aside: None,
+            refreshes: Refreshes::new(start.cache),
         },
         place: start.place,
         provider: start.provider,
@@ -609,6 +685,7 @@ impl App {
                 }
                 continue;
             }
+            let wait = self.link.refresh_wait();
             let command = tokio::select! {
                 biased;
                 () = stopped(&mut self.signalled) => return Ok(()),
@@ -630,6 +707,14 @@ impl App {
                 }
                 Some(asked) = self.link.asking.join_next() => {
                     self.link.answered(asked);
+                    continue;
+                }
+                Some(refreshed) = self.link.refreshes.next() => {
+                    self.link.refreshed(refreshed);
+                    continue;
+                }
+                () = due(wait) => {
+                    self.link.refresh();
                     continue;
                 }
                 command = self.commands.recv() => command,
@@ -727,6 +812,7 @@ impl App {
                     queue.push(when, message);
                     link.waiting(queue, shell);
                 }
+                let wait = link.refresh_wait();
                 tokio::select! {
                     biased;
                     () = stopped(signalled), if flow == Flow::Continue => {
@@ -747,6 +833,8 @@ impl App {
                     Some(found) = link.reviewing.join_next() => link.say(review::update(found)),
                     Some(read) = link.reading.join_next() => link.read(read),
                     Some(asked) = link.asking.join_next() => link.answered(asked),
+                    Some(refreshed) = link.refreshes.next() => link.refreshed(refreshed),
+                    () = due(wait), if flow == Flow::Continue => link.refresh(),
                     command = commands.recv(), if flow == Flow::Continue => {
                         flow = asked_while_working(command, link, toolbox, shell, queue, &cancel);
                     }

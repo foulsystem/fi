@@ -103,7 +103,8 @@ pub(crate) fn params(
             Entry::Compaction(Compaction::Native { .. }) => return Err(AnthropicError::Compaction),
         }
     }
-    let cache = cache_control(lifetime);
+    // Other sessions read these, long after this one: the hour is worth its price for so little.
+    let shared = cache_control(CacheLifetime::OneHour);
     let mut tools: Vec<BetaTool> = request
         .preamble
         .tools
@@ -112,7 +113,7 @@ pub(crate) fn params(
         .collect::<Result<_, _>>()?;
     // Other sessions share the tools, and those of the same directory the system prompt too.
     if let Some(last) = tools.pop() {
-        tools.push(last.cache_control(cache.clone()));
+        tools.push(last.cache_control(shared.clone()));
     }
     let mut betas = match credential {
         Credential::Key => Vec::new(),
@@ -122,7 +123,7 @@ pub(crate) fn params(
         betas.push(AnthropicBeta::MidConversationOutputConfig2026_07_01);
     }
     let mut params = MessageCreateParams::new(model, messages, MAX_TOKENS)
-        .system(system(credential, request, cache.clone()))
+        .system(system(credential, request, shared))
         .tools(tools)
         .betas(betas)
         // Readable, so that the user can follow it.
@@ -130,7 +131,7 @@ pub(crate) fn params(
             BetaThinkingConfigAdaptive::new().display(BetaThinkingDisplayMode::Summarized),
         ))
         // Moves forward with the conversation.
-        .cache_control(cache)
+        .cache_control(cache_control(lifetime))
         .diagnostics(BetaDiagnosticsParam::new().previous_message_id(previous));
     if let Some(level) = top {
         params = params.output_config(BetaOutputConfig::new().effort(effort_level(level)));

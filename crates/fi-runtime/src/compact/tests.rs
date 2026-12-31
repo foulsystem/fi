@@ -3,7 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     convert::Infallible,
     env, fs, future,
     path::{Path, PathBuf},
@@ -21,7 +21,7 @@ use fi_store::{Places, Record, Session, Store};
 use serde_json::value::RawValue;
 use tokio::sync::{mpsc, watch};
 
-use super::{HEADER, Limits, Sent, context_tokens, last_sent, requested, view};
+use super::{HEADER, Limits, Sent, context_tokens, last_answered, last_sent, requested, view};
 use crate::{Extended, Queue, Toolbox, User, Workspace, prompt};
 
 const HOUR: Duration = Duration::from_hours(1);
@@ -202,14 +202,54 @@ fn the_requests_since_the_compaction_are_those_a_cache_may_hold() {
         record(5, 250, asked("b", Vec::new(), 2000)),
         record(6, 300, user()),
     ];
-    assert_eq!(requested(&history[..1]), Vec::new());
+    let none = HashMap::new();
+    assert_eq!(requested(&history[..1], &none), Vec::new());
     assert_eq!(context_tokens(&history[..1]), None);
     let both = [sent("a", None, 100), sent("b", Some(Effort::Low), 200)];
-    assert_eq!(requested(&history), both);
+    assert_eq!(requested(&history, &none), both);
     assert_eq!(context_tokens(&history), Some(2000));
+    // A refresh starts the lifetime again.
+    let refreshed = HashMap::from([(5, at(500))]);
+    let later = [both[0].clone(), sent("b", Some(Effort::Low), 500)];
+    assert_eq!(requested(&history, &refreshed), later);
     history.push(record(7, 350, compaction()));
-    assert_eq!(requested(&history), Vec::new());
+    assert_eq!(requested(&history, &refreshed), Vec::new());
     assert_eq!(context_tokens(&history), None);
+}
+
+#[test]
+fn the_request_to_send_again_is_that_of_the_last_response_when_the_provider_gave_it() {
+    let provider = script(Vec::new());
+    let user = |said: &str| Entry::User(vec![text(said)]);
+    let mut entries = vec![user("go"), assistant(Vec::new(), 1000), user("more")];
+    let last = |entries: &[Entry]| last_answered(&records(entries.to_vec()), &provider);
+    assert!(last(&entries[..1]).is_none());
+    // The last message has no response yet.
+    let answered = last(&entries).unwrap();
+    assert_eq!(answered.by, 2);
+    assert_eq!(
+        format!("{:?}", answered.entries),
+        format!("{:?}", &entries[..1])
+    );
+    entries.push(assistant(Vec::new(), 1000));
+    let answered = last(&entries).unwrap();
+    assert_eq!((answered.by, answered.entries.len()), (4, 3));
+
+    let other = Origin {
+        provider: ProviderId::new("other"),
+        model: "m".to_owned(),
+    };
+    let mut elsewhere = assistant(Vec::new(), 1000);
+    if let Entry::Assistant { ref mut origin, .. } = elsewhere {
+        *origin = other;
+    }
+    for reply in [asked("another", Vec::new(), 1000), elsewhere] {
+        entries.push(reply);
+        assert!(last(&entries).is_none());
+        entries.pop();
+    }
+    entries.push(compaction());
+    assert!(last(&entries).is_none());
 }
 
 #[test]

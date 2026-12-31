@@ -106,7 +106,8 @@ pub(crate) struct Log {
 #[derive(Debug, Default, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Anthropic {
-    pub(crate) cache: CacheLifetime,
+    /// Without one, that of the way fi is used.
+    pub(crate) cache: Option<CacheLifetime>,
     pub(crate) credential: CredentialChoice,
 }
 
@@ -212,7 +213,7 @@ mod tests {
             },
             read: Read { skip_shown: true },
             anthropic: Anthropic {
-                cache: CacheLifetime::OneHour,
+                cache: None,
                 credential: CredentialChoice::Login,
             },
             log: Log { level: Level::Info },
@@ -248,7 +249,7 @@ mod tests {
             },
             read: Read { skip_shown: false },
             anthropic: Anthropic {
-                cache: CacheLifetime::FiveMinutes,
+                cache: Some(CacheLifetime::FiveMinutes),
                 credential: CredentialChoice::Key,
             },
             log: Log {

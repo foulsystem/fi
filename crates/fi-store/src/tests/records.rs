@@ -4,7 +4,10 @@
 
 //! The rows of the requests and of the tool calls.
 
-use std::time::{Duration, UNIX_EPOCH};
+use std::{
+    collections::HashMap,
+    time::{Duration, UNIX_EPOCH},
+};
 
 use diesel::{RunQueryDsl as _, dsl::sql, sql_types::Text};
 use fi_core::{
@@ -13,6 +16,7 @@ use fi_core::{
 };
 
 use super::{Scratch, create, json, text};
+use crate::Aside;
 
 /// A try that says nothing but how it ended.
 fn made(ended: Result<Stop, Failure>) -> Try {
@@ -223,7 +227,7 @@ fn a_side_question_leaves_rows_without_an_entry_and_the_session_as_it_was() {
     let cancelled = made(Err(Failure::Cancelled));
     let store = scratch.store().built_from(Some("abc"));
     store
-        .side_tries(id, &[cancelled, made(Ok(Stop::Done))])
+        .side_tries(id, Aside::Question, &[cancelled, made(Ok(Stop::Done))])
         .unwrap();
 
     let written = "session, entry, purpose, stop, error, fi_commit";
@@ -236,6 +240,40 @@ fn a_side_question_leaves_rows_without_an_entry_and_the_session_as_it_was() {
     );
     assert_eq!(rows(&scratch, "session", columns), before);
     assert_eq!(session.history(None).unwrap().len(), 1);
+}
+
+#[test]
+fn a_refresh_counts_for_the_response_whose_request_it_repeats_unless_it_failed() {
+    let scratch = Scratch::new("tries-refresh");
+    let mut session = scratch.session();
+    session.append(&text("a")).unwrap();
+    session.append(&text("b")).unwrap();
+    let id = session.id();
+    assert_eq!(session.refreshed().unwrap(), HashMap::new());
+
+    let at = |seconds| UNIX_EPOCH + Duration::from_secs(seconds);
+    let store = scratch.store();
+    let refresh = |entry, seconds, ended| {
+        let request = Try {
+            started_at: at(seconds),
+            ..made(ended)
+        };
+        store
+            .side_tries(id, Aside::Refresh(entry), &[request])
+            .unwrap();
+    };
+    refresh(1, 10, Ok(Stop::Length));
+    refresh(1, 20, Ok(Stop::Length));
+    refresh(1, 30, Err(Failure::Timeout));
+    refresh(2, 40, Err(Failure::Timeout));
+    store
+        .side_tries(id, Aside::Question, &[made(Ok(Stop::Done))])
+        .unwrap();
+    assert_eq!(session.refreshed().unwrap(), HashMap::from([(1, at(20))]));
+    assert_eq!(
+        rows(&scratch, "request", "entry, purpose")[0],
+        r#"[1,"refresh"]"#
+    );
 }
 
 #[test]

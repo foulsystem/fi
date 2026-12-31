@@ -461,7 +461,7 @@ async fn a_side_question_sends_the_next_request_and_the_question_after_it() {
 }
 
 #[tokio::test]
-async fn five_minutes_of_cache_change_only_the_lifetime() {
+async fn five_minutes_of_cache_change_only_the_lifetime_of_the_conversation() {
     let mut requests: Vec<(Value, Option<String>)> = Vec::new();
     for lifetime in [CacheLifetime::OneHour, CacheLifetime::FiveMinutes] {
         let mock = MockHttpClient::new();
@@ -475,13 +475,11 @@ async fn five_minutes_of_cache_change_only_the_lifetime() {
         requests.push((request.json(), beta));
     }
     let [(hour, hour_beta), (minutes, minutes_beta)] = <[_; 2]>::try_from(requests).unwrap();
-    let (one_hour, five_minutes) = (r#""ttl":"1h""#, r#""ttl":"5m""#);
     // After the tools, after the system prompt, and at the end.
-    assert_eq!(hour.to_string().matches(one_hour).count(), 3);
-    assert_eq!(
-        hour.to_string().replace(one_hour, five_minutes),
-        minutes.to_string()
-    );
+    assert_eq!(hour.to_string().matches(r#""ttl":"1h""#).count(), 3);
+    let mut expected = hour;
+    expected["cache_control"]["ttl"] = "5m".into();
+    assert_eq!(expected.to_string(), minutes.to_string());
     assert_eq!(hour_beta, minutes_beta);
     assert_eq!(CacheLifetime::OneHour.duration().as_secs(), 3600);
     assert_eq!(CacheLifetime::FiveMinutes.duration().as_secs(), 300);
@@ -860,6 +858,44 @@ async fn live_a_change_of_effort_keeps_the_cache() {
         "{:?}",
         journal.0.last()
     );
+}
+
+#[tokio::test]
+#[ignore = "calls the real API, which costs money: `just live`"]
+async fn live_a_refresh_reads_the_cache_and_writes_nothing() {
+    let provider = live_provider(DEFAULT_MODEL).with_cache(CacheLifetime::FiveMinutes);
+    // Neither the system prompt nor the conversation is in the cache of an earlier run.
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+    let long = format!("{now} ") + &"Answer with one short sentence. ".repeat(400);
+    let tools = echo();
+    let mut journal = session();
+    converse(
+        &provider,
+        &long,
+        &tools,
+        &mut journal,
+        &format!("{long}What is 2+2?"),
+    )
+    .await;
+    let mut entries = journal.context().unwrap();
+    let Some(Entry::Assistant { usage, .. }) = entries.pop() else {
+        panic!("no response");
+    };
+    let tries = Tries::default();
+    let request = Request {
+        preamble: Preamble {
+            session: SESSION,
+            system: &long,
+            tools: tools.specs(),
+        },
+        entries: &entries,
+        tries: &tries,
+    };
+    provider.refresh(request).await.unwrap();
+    let tokens = tries.into_vec()[0].tokens.unwrap();
+    assert_eq!(tokens.output, 0);
+    assert_eq!((tokens.cache_write_5m, tokens.cache_write_1h), (0, 0));
+    assert_eq!(tokens.cache_read, usage.cache_read + usage.cache_write);
 }
 
 #[tokio::test]

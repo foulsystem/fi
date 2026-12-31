@@ -14,7 +14,7 @@ mod search;
 mod sqlite;
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     error::Error,
     fs::{self, DirBuilder, File, TryLockError},
     io::{self, Write},
@@ -263,6 +263,15 @@ impl Snapshot {
     }
 }
 
+/// What a request that is no turn of its session was sent for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Aside {
+    /// A side question. No entry is its own.
+    Question,
+    /// Keeping the cache of the request that this entry, a response, answers.
+    Refresh(i64),
+}
+
 /// An entry as stored: its number, that of its parent, when in milliseconds since 1970, its kind
 /// and its body.
 type Row = (i64, Option<i64>, u64, String, String);
@@ -431,14 +440,13 @@ impl Store {
         })
     }
 
-    /// Stores the requests of a side question of session `id`. No entry is theirs, and the session
-    /// is not said to be used.
+    /// Stores requests that are no turn of session `id`, which is not said to be used.
     ///
     /// # Errors
     ///
     /// When they cannot be stored.
-    pub fn side_tries(&self, id: i64, tries: &[Try]) -> Result<(), StoreError> {
-        self.database.side_tries(id, tries)
+    pub fn side_tries(&self, id: i64, aside: Aside, tries: &[Try]) -> Result<(), StoreError> {
+        self.database.side_tries(id, aside, tries)
     }
 
     /// The number of the session of the directory `cwd` used last.
@@ -648,6 +656,16 @@ impl Session {
     /// When they cannot be read.
     pub fn entries(&self) -> Result<Vec<Record>, StoreError> {
         records(self.journal.entries()?)
+    }
+
+    /// When the cache of a request was last refreshed, by the response that answers it. Those never
+    /// refreshed are left out.
+    ///
+    /// # Errors
+    ///
+    /// When it cannot be read.
+    pub fn refreshed(&self) -> Result<HashMap<i64, SystemTime>, StoreError> {
+        self.journal.refreshed()
     }
 
     /// The number of the project of the session.

@@ -264,6 +264,84 @@ async fn without_the_two_kinds_of_cache_the_written_one_is_the_one_asked_for() {
     }
 }
 
+/// Refreshes the cache of a conversation, and returns whether that worked and its tries.
+async fn refresh(provider: &Anthropic, entries: &[Entry]) -> (bool, Vec<Try>) {
+    let tools = echo();
+    let tries = Tries::default();
+    let request = Request {
+        preamble: Preamble {
+            session: SESSION,
+            system: "Be brief.",
+            tools: tools.specs(),
+        },
+        entries,
+        tries: &tries,
+    };
+    let refreshed = provider.refresh(request).await.is_ok();
+    (refreshed, tries.into_vec())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refresh_sends_the_same_prompt_and_asks_for_no_response() {
+    let mock = MockHttpClient::new();
+    let mut provider = Anthropic::new(mock.client(), DEFAULT_MODEL);
+    provider.credential = Credential::Login;
+    let provider = provider.with_cache(CacheLifetime::FiveMinutes);
+    answer(&mock, text_of(&whole("end_turn")));
+    let mut journal = session();
+    converse(&provider, "Be brief.", &echo(), &mut journal, "go").await;
+    let mut entries = journal.context().unwrap();
+    entries.pop();
+
+    let mut empty = serde_json::to_value(reply("msg_2", &json!([]), "max_tokens")).unwrap();
+    empty["usage"] = json!({"input_tokens": 4_i32, "output_tokens": 0_i32,
+        "cache_read_input_tokens": 28_i32, "cache_creation_input_tokens": 0_i32});
+    let response = hyper::Response::builder()
+        .header("content-type", "application/json")
+        .header("request-id", "req_2")
+        .header("anthropic-ratelimit-unified-5h-utilization", "0.02")
+        .header("anthropic-ratelimit-unified-7d-utilization", "0.91")
+        .body(Body::from(empty.to_string()))
+        .unwrap();
+    mock.push_response(response);
+    let (refreshed, tries) = refresh(&provider, &entries).await;
+
+    let [ref turn, ref again] = mock.requests()[..] else {
+        panic!("not two requests");
+    };
+    let mut expected = turn.json();
+    expected["max_tokens"] = 0_i32.into();
+    expected.as_object_mut().unwrap().remove("stream");
+    assert_eq!(again.json(), expected);
+    for name in ["anthropic-beta", "x-claude-code-session-id"] {
+        assert!(turn.header(name).is_some(), "{name}");
+        assert_eq!(turn.header(name), again.header(name), "{name}");
+    }
+    assert!(refreshed);
+    assert_eq!(ends(&tries), [Ok(Stop::Length)]);
+    assert_eq!(tries[0].request_id.as_deref(), Some("req_2"));
+    let tokens = tries[0].tokens.unwrap();
+    assert_eq!((tokens.input, tokens.output, tokens.cache_read), (4, 0, 28));
+    let quota = Quota {
+        five_hours: 20,
+        seven_days: 910,
+    };
+    assert_eq!(tries[0].quota, Some(quota));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refresh_that_fails_is_not_tried_again() {
+    let mock = MockHttpClient::new();
+    error(&mock, 529, "overloaded_error");
+    let provider = Anthropic::new(mock.client(), DEFAULT_MODEL);
+    let entries = [Entry::User(vec![Content::Text("go".to_owned())])];
+    let (refreshed, tries) = refresh(&provider, &entries).await;
+    assert!(!refreshed);
+    assert_eq!(ends(&tries), [Err(named("overloaded_error"))]);
+    assert_eq!(mock.requests().len(), 1);
+    assert!(!format!("{tries:?}").contains(MARKER));
+}
+
 #[tokio::test(start_paused = true)]
 async fn each_failed_request_says_why_and_never_with_its_text() {
     let mock = MockHttpClient::new();

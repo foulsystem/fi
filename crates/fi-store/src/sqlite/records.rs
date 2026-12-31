@@ -4,7 +4,10 @@
 
 //! The rows of the requests and of the tool calls of a session.
 
-use std::time::Duration;
+use std::{
+    collections::HashMap,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use diesel::{
     ExpressionMethods as _, QueryDsl as _, QueryResult, RunQueryDsl as _, SqliteConnection,
@@ -15,7 +18,10 @@ use super::{
     Database, FI, Journal, millis,
     schema::{request, session, tool_call},
 };
-use crate::StoreError;
+use crate::{Aside, StoreError};
+
+/// The purpose of the requests that keep the cache.
+const REFRESH: &str = "refresh";
 
 impl Journal {
     /// Stores the requests of a turn. With `replied`, the reply is the head of the session, and
@@ -40,6 +46,26 @@ impl Journal {
                 QueryResult::Ok(())
             })
             .map_err(|source| StoreError::Append(source.into()))
+    }
+
+    /// When the request that each of these responses answers was last refreshed.
+    pub(crate) fn refreshed(&self) -> Result<HashMap<i64, SystemTime>, StoreError> {
+        let rows: Vec<(Option<i64>, i64)> = request::table
+            .filter(request::session.eq(self.session))
+            .filter(request::purpose.eq(REFRESH))
+            .filter(request::error.is_null())
+            .order(request::started_at)
+            .select((request::entry, request::started_at))
+            .load(&mut *self.connection.get())
+            .map_err(|source| StoreError::Context(source.into()))?;
+        // The last one of an entry replaces those before it.
+        Ok(rows
+            .into_iter()
+            .filter_map(|(entry, millis)| {
+                let since = Duration::from_millis(u64::try_from(millis).ok()?);
+                Some((entry?, UNIX_EPOCH.checked_add(since)?))
+            })
+            .collect())
     }
 
     /// Stores the calls that ran, whose results are the head of the session.
@@ -76,14 +102,23 @@ impl Journal {
 }
 
 impl Database {
-    /// Stores the requests of a side question of `session`. No entry is theirs.
-    pub(crate) fn side_tries(&self, session: i64, tries: &[Try]) -> Result<(), StoreError> {
+    /// Stores requests that are no turn of `session`.
+    pub(crate) fn side_tries(
+        &self,
+        session: i64,
+        aside: Aside,
+        tries: &[Try],
+    ) -> Result<(), StoreError> {
         let commit = self.0.commit;
+        let (entry, purpose) = match aside {
+            Aside::Question => (None, "btw"),
+            Aside::Refresh(entry) => (Some(entry), REFRESH),
+        };
         self.0
             .get()
             .immediate_transaction(|connection| {
                 for made in tries {
-                    insert(connection, (session, None, "btw"), commit, made)?;
+                    insert(connection, (session, entry, purpose), commit, made)?;
                 }
                 QueryResult::Ok(())
             })
@@ -91,7 +126,7 @@ impl Database {
     }
 }
 
-/// Stores `made`, a request of a session for a purpose, and the entry it gave.
+/// Stores `made`, a request of a session for a purpose, and the entry it gave or repeats.
 fn insert(
     connection: &mut SqliteConnection,
     (session, entry, purpose): (i64, Option<i64>, &str),

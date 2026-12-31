@@ -263,6 +263,10 @@ Simulated on your pi sessions: 116,688 Claude requests in 481 sessions, from the
 
 1 hour is 7% cheaper overall, because 3,090 requests came 5 to 60 minutes after the previous one and would have written everything again. But 5 minutes was cheaper in 291 of the 481 sessions, the short ones, hence the setting.
 
+**5 minutes, refreshed.** Simulated again on 2026-12-31, output included, on 425 requests of fi and 118,840 of pi: a cache of 5 minutes, refreshed up to 6 times, costs 19% less than 1 hour on the sessions of fi and 9% less on those of pi. The refresh needs fi to keep running, so it is for the UI only. On the subscription, how the limits count a write is not known.
+
+Checked with a login and thinking on, on a prompt of 7,590 tokens: a request with `max_tokens: 0` is accepted, but not streamed. It gave no output token and wrote nothing. Refreshed after 285 s, the cache was read in full after 9 minutes; without a refresh, it was lost.
+
 **When to compact**, with the 1-hour cache and a view of one eighth of the context:
 
 | Limit | After a pause of 1 hour | Cost | Compactions |
@@ -349,10 +353,10 @@ From 117,000 Claude requests of your pi sessions: 40% of the cost is reading the
 | Ask for independent calls in one response | up to 9% of the total | one line of the prompt, in step 6. 86% of the turns with tools made one call, and each request reads 114k tokens again on average |
 | Lower effort | not measured; thinking is 35% of the output | compared at the pause |
 | Compact at 100k tokens instead of 200k | 21% of the input, without what must be read again | compared at the pause |
-| 5-minute cache, refreshed up to 6 times | 13% of the input if fi keeps running, about 1% with one prompt per process | with `fi-tui` or `fi-acp` |
+| 5-minute cache, refreshed up to 6 times | 13% of the input if fi keeps running, about 1% with one prompt per process | done in the UI |
 | Output limit of 8 KiB | 9% of the tool output | no, unless the comparison shows a clear gain |
 | Clear old tool results through the API | costs 11% to 30% more, since it rewrites the cache | no |
-| Keep the cache warm during pauses | at most 1.7% | no |
+| Keep the 1-hour cache warm during pauses | at most 1.7% | no |
 
 Web side requests stay under 100,000 tokens: above, Haiku 5.5 costs 5 times more.
 
