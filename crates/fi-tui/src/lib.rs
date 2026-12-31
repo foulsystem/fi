@@ -11,6 +11,7 @@
 mod app;
 mod block;
 mod clipboard;
+mod conversation;
 mod diff;
 mod editor;
 mod footer;

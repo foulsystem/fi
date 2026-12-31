@@ -142,7 +142,7 @@ fn a_long_conversation_scrolls_and_streams_fast() {
         window.event(Event::Call(call("1", "nu", &json!({"command": "ls"}))));
         window.event(ran(&numbered(20), false));
     }
-    assert_eq!(window.app.transcript.blocks().len(), 5000);
+    assert_eq!(window.app.session.transcript.blocks().len(), 5000);
     window.draw();
     let started = Instant::now();
     for _ in 0..30_u32 {

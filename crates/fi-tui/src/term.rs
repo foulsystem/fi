@@ -254,7 +254,7 @@ async fn suspend(
 ) -> Result<EventStream, Error> {
     restore();
     if let Err(error) = stop().await {
-        app.fail(format!("cannot suspend: {error}"));
+        app.session.fail(format!("cannot suspend: {error}"));
     }
     retake(terminal)
 }
@@ -345,7 +345,7 @@ async fn serve(
                 }
                 Effect::Copy(text) => {
                     if let Err(error) = clipboard::copy(&text) {
-                        app.fail(format!("cannot copy: {error}"));
+                        app.session.fail(format!("cannot copy: {error}"));
                     }
                 }
                 Effect::Suspend => {

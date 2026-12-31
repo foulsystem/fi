@@ -29,11 +29,11 @@ pub(crate) fn conversation(app: &mut App) -> io::Result<()> {
 
 /// Writes the conversation for a window of `width`.
 pub(crate) fn write_to(app: &mut App, width: u16, out: &mut impl Write) -> io::Result<()> {
-    app.search = None;
-    app.relook(usize::from(width));
-    let look = app.transcript.look();
+    app.session.search = None;
+    app.session.relook(usize::from(width));
+    let look = app.session.transcript.look();
     let now = Instant::now();
-    for block in app.transcript.blocks_mut() {
+    for block in app.session.transcript.blocks_mut() {
         write(out, block, look, now)?;
     }
     Ok(())

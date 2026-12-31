@@ -113,7 +113,7 @@ impl Window {
     /// The rows of the conversation.
     fn conversation_rows(&mut self) -> Vec<String> {
         let mut screen = self.screen();
-        screen.truncate(usize::from(self.app.area.height));
+        screen.truncate(usize::from(self.app.session.area.height));
         screen
     }
 
@@ -122,7 +122,7 @@ impl Window {
     fn marks(&mut self, marked: impl Fn(&Cell) -> bool) -> Vec<String> {
         self.draw();
         let buffer = self.terminal.backend().buffer();
-        (0..self.app.area.height)
+        (0..self.app.session.area.height)
             .map(|y| {
                 let row: String = (0..buffer.area.width)
                     .map(|x| if marked(&buffer[(x, y)]) { '#' } else { '.' })
