@@ -5,10 +5,12 @@
 //! Another model that goes on after a refusal. The responses are those of
 //! <https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback/server-side-fallback/responses>.
 
+use std::time::Duration;
+
 use fi_core::{Tokens, Try};
 
 use super::{
-    tries::{Sent, answer, text_of},
+    tries::{Sent, answer, ask, text_of},
     *,
 };
 
@@ -54,7 +56,7 @@ fn stream(model: &str, blocks: &[Value], stop: &Value, attempts: &[Value]) -> St
                 "input_tokens": first["input_tokens"], "output_tokens": 0_i32,
                 "cache_read_input_tokens": first["cache_read_input_tokens"],
                 "cache_creation_input_tokens": first["cache_creation_input_tokens"],
-                "cache_creation": first["cache_creation"]},
+                "cache_creation": first["cache_creation"], "speed": first["speed"]},
         }}),
     )];
     for (index, block) in blocks.iter().enumerate() {
@@ -267,6 +269,32 @@ async fn a_fallback_in_the_middle_goes_on_with_the_text() {
             (OTHER, Stop::Done, Some(used(200, 7))),
         ]
     );
+}
+
+#[tokio::test]
+async fn a_fallback_is_in_fast_mode_only_when_its_model_has_it() {
+    for (asked, to, fast) in [
+        (true, "claude-fable-5-2", true),
+        (true, THIRD, false),
+        (false, THIRD, false),
+    ] {
+        let blocks = [handover(OTHER, to, &json!("bio")), said("done")];
+        let mut attempts = [
+            attempt("message", OTHER, 100, 0),
+            attempt("fallback_message", to, 200, 7),
+        ];
+        attempts[0]["speed"] = if asked { "fast" } else { "standard" }.into();
+        let mock = MockHttpClient::new();
+        answer(&mock, stream(to, &blocks, &stopped("end_turn"), &attempts));
+        let mut provider = Anthropic::new(mock.client(), OTHER);
+        provider.set_fast(asked);
+        let tries = ask(&provider, Duration::from_hours(1)).await;
+        let speeds: Vec<(Option<&str>, bool)> = tries
+            .iter()
+            .map(|made| (made.answered_by.as_deref(), made.fast))
+            .collect();
+        assert_eq!(speeds, [(Some(OTHER), asked), (Some(to), fast)]);
+    }
 }
 
 #[tokio::test]

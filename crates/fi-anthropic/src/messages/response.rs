@@ -9,7 +9,7 @@ use anthropic::{
     error::ErrorCode,
     types::beta::messages::{
         BetaCacheCreation, BetaContentBlock, BetaFallbackBlock, BetaIterationsUsageItem,
-        BetaMessage, BetaRefusalCategory, BetaStopDetails, BetaStopReason,
+        BetaMessage, BetaRefusalCategory, BetaSpeed, BetaStopDetails, BetaStopReason,
     },
 };
 use fi_core::{
@@ -19,7 +19,7 @@ use fi_core::{
 use serde_json::value::to_raw_value;
 use std::borrow::Cow;
 
-use crate::{AnthropicError, CacheLifetime};
+use crate::{AnthropicError, CacheLifetime, models};
 
 /// The turn of a complete response. Reports a lost cache, unless most of what the API misses was
 /// found all the same: it compares with the previous request, and a model asked again after another
@@ -89,6 +89,7 @@ pub(crate) fn turn(
             output: count(Some(message.usage.output_tokens)),
             cache_read: count(message.usage.cache_read_input_tokens),
             cache_write: count(message.usage.cache_creation_input_tokens),
+            fast: fast(message),
         },
     })
 }
@@ -111,6 +112,15 @@ pub(crate) fn handover(content: &[BetaContentBlock]) -> usize {
         .iter()
         .rposition(|block| matches!(*block, BetaContentBlock::Fallback(_)))
         .unwrap_or_default()
+}
+
+/// Whether the model that answered did so in fast mode. After a fallback the message may still say
+/// that of the model that opened it, so one without fast mode is known to have had none.
+fn fast(message: &BetaMessage) -> bool {
+    message.usage.speed == Some(BetaSpeed::Fast)
+        && fallbacks(message)
+            .next_back()
+            .is_none_or(|fallback| models::has_fast(fallback.to.model.as_str()))
 }
 
 /// Each place where a model declined and another one took over.
@@ -221,6 +231,7 @@ pub(crate) fn announced(record: &mut Try, message: &BetaMessage, lifetime: Cache
         .next_back()
         .map_or(&message.model, |fallback| &fallback.to.model);
     record.answered_by = Some(model.as_str().to_owned());
+    record.fast = fast(message);
     let tokens = Tokens {
         input: count(Some(usage.input_tokens)),
         output: count(Some(usage.output_tokens)),

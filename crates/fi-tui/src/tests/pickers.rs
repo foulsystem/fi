@@ -7,7 +7,7 @@
 use std::time::{Duration, Instant};
 
 use crossterm::event::{Event as Input, KeyCode, KeyModifiers};
-use fi_core::{CallId, Compaction, Content, Effort, Entry, ToolResult, Usage};
+use fi_core::{CallId, Compaction, Content, Effort, Entry, Event, ToolResult, Usage};
 use serde_json::json;
 
 use super::Window;
@@ -738,6 +738,22 @@ fn the_efforts_take_at_most_half_of_the_window() {
     window.write("/thinking");
     enter(&mut window);
     assert_eq!(rows(&mut window).len(), 3);
+}
+
+#[test]
+fn fast_is_asked_for_while_fi_works_and_its_end_is_told() {
+    let mut window = Window::new(80, 24);
+    window.update(Update::Working(true));
+    window.write("/fast");
+    assert_eq!(enter(&mut window), Some(Command::Fast));
+    window.event(Event::Slowed {
+        reason: "no credits".to_owned(),
+    });
+    let text = window.text();
+    assert!(
+        text.contains("fast mode is off, at standard speed now: no credits"),
+        "{text}"
+    );
 }
 
 #[test]

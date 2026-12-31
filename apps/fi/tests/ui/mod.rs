@@ -746,6 +746,51 @@ fn a_model_chosen_while_fi_works_answers_from_the_next_prompt_on() {
 }
 
 #[test]
+fn fast_mode_has_its_cache_and_price_and_ends_with_the_session() {
+    let sandbox = Sandbox::new("ui-fast");
+    let config = sandbox.root.join("config/fi/config.toml");
+    fs::write(config, "model = \"claude-opus-5-5\"\n").unwrap();
+    let mut terminal = Terminal::start(sandbox.fi(&[]));
+    let asked = |request: &str| request.contains("\"speed\":\"fast\"");
+    let request = ask(&sandbox, &mut terminal, "go", cached(&done(), 30_000));
+    assert!(!asked(&request), "{request}");
+    settle(&terminal);
+
+    terminal.type_in("/fast\r");
+    terminal.shows("in fast mode, at 2 times the price, from the next prompt on");
+    // Twice the 5 dollars of writing a million tokens.
+    terminal.shows("it has to write about 30k tokens to its cache, $0.30");
+    terminal.shows("fast • claude-opus-5-5");
+    let fast = cached(&done(), 30_000).replace("\"usage\":{", "\"usage\":{\"speed\":\"fast\",");
+    let request = ask(&sandbox, &mut terminal, "on", fast);
+    assert!(asked(&request), "{request}");
+    settle(&terminal);
+    assert_eq!(sandbox.entries().matches("\"fast\":true").count(), 1);
+
+    terminal.type_in("/fast\r");
+    terminal.shows("at standard speed from the next prompt on: its cache still");
+    let request = ask(&sandbox, &mut terminal, "more", cached(&done(), 30_000));
+    assert!(!asked(&request), "{request}");
+    settle(&terminal);
+
+    terminal.type_in("/fast\r");
+    settle(&terminal);
+    terminal.type_in("/new\r");
+    settle(&terminal);
+    assert!(
+        !terminal.screen().contains("fast •"),
+        "{}",
+        terminal.screen()
+    );
+    let request = ask(&sandbox, &mut terminal, "again", done());
+    assert!(!asked(&request), "{request}");
+    settle(&terminal);
+    terminal.type_in("\u{4}");
+    assert_eq!(terminal.end().0, Some(0_i32));
+    sandbox.remove();
+}
+
+#[test]
 fn a_switch_to_a_model_without_a_cache_compacts_from_the_idle_limit() {
     let sandbox = Sandbox::new("ui-switch");
     let config = sandbox.root.join("config/fi/config.toml");

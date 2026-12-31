@@ -6,9 +6,8 @@
 //!
 //! Copied by hand from <https://platform.claude.com/docs/en/about-claude/pricing> on 2026-12-30.
 //! Each row has the columns of that page: input, cache write for 5 minutes, cache write for
-//! 1 hour, cache read and output, in millionths of a dollar for a million tokens. Fast mode,
-//! batches, web searches and the 10 % more of US-only inference are left out, so a cost that used
-//! them is wrong.
+//! 1 hour, cache read and output, in millionths of a dollar for a million tokens. Batches, web
+//! searches and the 10 % more of US-only inference are left out, so a cost that used them is wrong.
 
 use fi_core::Price;
 
@@ -29,18 +28,28 @@ const fn above(model: &'static str, above_prompt_tokens: u64, amounts: [u64; 5])
         cache_read,
         cache_write_5m: five_minutes,
         cache_write_1h: hour,
+        fast_times: None,
+    }
+}
+
+/// `price`, of a model that has fast mode on the Claude API without a beta or a contract:
+/// <https://platform.claude.com/docs/en/build-with-claude/fast-mode>.
+const fn fast(price: Price) -> Price {
+    Price {
+        fast_times: Some(2),
+        ..price
     }
 }
 
 pub(crate) const PRICES: &[Price] = &[
-    price(
+    fast(price(
         "claude-fable-5-2",
         [8_000_000, 10_000_000, 16_000_000, 200_000, 40_000_000],
-    ),
-    price(
+    )),
+    fast(price(
         "claude-mythos-5-2",
         [8_000_000, 10_000_000, 16_000_000, 200_000, 40_000_000],
-    ),
+    )),
     price(
         "claude-fable-5-1",
         [10_000_000, 12_500_000, 20_000_000, 250_000, 50_000_000],
@@ -61,10 +70,10 @@ pub(crate) const PRICES: &[Price] = &[
         "claude-opus-5-6",
         [4_000_000, 5_000_000, 8_000_000, 200_000, 20_000_000],
     ),
-    price(
+    fast(price(
         "claude-opus-5-5",
         [4_000_000, 5_000_000, 8_000_000, 200_000, 20_000_000],
-    ),
+    )),
     price(
         "claude-opus-5",
         [5_000_000, 6_250_000, 10_000_000, 500_000, 25_000_000],

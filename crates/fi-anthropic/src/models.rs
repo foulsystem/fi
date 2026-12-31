@@ -71,6 +71,13 @@ pub(crate) fn one_effort(model: &str) -> bool {
     ONE_EFFORT.contains(&model)
 }
 
+/// Whether `model` has fast mode.
+pub(crate) fn has_fast(model: &str) -> bool {
+    PRICES
+        .iter()
+        .any(|price| price.model == model && price.fast_times.is_some())
+}
+
 /// `level`, or the one below it when `model` does not know it.
 pub(crate) fn taken(model: &str, level: Effort) -> Effort {
     if level == Effort::Xhigh && NO_XHIGH.contains(&model) {

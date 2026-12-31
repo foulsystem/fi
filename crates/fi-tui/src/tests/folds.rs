@@ -18,6 +18,7 @@ const USAGE: Usage = Usage {
     output: 2,
     cache_read: 0,
     cache_write: 0,
+    fast: false,
 };
 
 const LINE: &str = "5 calls, 1 failed, 2 files, 2 min";

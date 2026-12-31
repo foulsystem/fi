@@ -235,6 +235,7 @@ fn conversation(window: &mut Window) {
         output: 4100,
         cache_read: 41_000,
         cache_write: 3800,
+        fast: false,
     }));
     window.event(Event::Call(call(
         "1",

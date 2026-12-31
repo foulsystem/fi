@@ -39,6 +39,7 @@ fn assistant(input: u64) -> Entry {
             output: 400,
             cache_read: 0,
             cache_write: 0,
+            fast: false,
         },
     }
 }

@@ -39,6 +39,28 @@ pub(super) fn next(
     Ok((reason, wait))
 }
 
+/// Why the API refused a request in fast mode, when it may take the same one without: fast mode is
+/// not enabled, has no credits left, or is at its limit or capacity, all of them its own. The API
+/// names none of these apart from other errors, which the request without it then meets again.
+pub(super) fn refused_fast(error: &AnthropicError) -> Option<String> {
+    if let AnthropicError::Request(CallError::Api(ref api)) = *error
+        && matches!(api.status().as_u16(), 400 | 402 | 403 | 429 | 529)
+    {
+        Some(spelled(error))
+    } else {
+        None
+    }
+}
+
+/// `error` with its causes.
+fn spelled(error: &AnthropicError) -> String {
+    let causes: Vec<String> =
+        iter::successors(Some::<&dyn Error>(error), |error| (*error).source())
+            .map(ToString::to_string)
+            .collect();
+    causes.join(": ")
+}
+
 /// What the user is told and how long the API asks to wait, when sending the request again may
 /// help. It does not at a spend limit, which the SDK takes for a rate limit: access returns with
 /// the next month, or a higher limit.
@@ -68,9 +90,5 @@ fn retryable(error: &AnthropicError) -> Option<(String, Option<Duration>)> {
     if spent || !retryable {
         return None;
     }
-    let reason: Vec<String> =
-        iter::successors(Some::<&dyn Error>(error), |error| (*error).source())
-            .map(ToString::to_string)
-            .collect();
-    Some((reason.join(": "), asked))
+    Some((spelled(error), asked))
 }

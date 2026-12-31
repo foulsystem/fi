@@ -25,6 +25,7 @@ fn made(ended: Result<Stop, Failure>) -> Try {
         subscription: false,
         model: "m".to_owned(),
         effort: None,
+        fast: false,
         started_at: UNIX_EPOCH + Duration::from_millis(1500),
         first_token: None,
         duration: Duration::from_millis(20),
@@ -53,6 +54,7 @@ fn each_try_is_a_row_and_the_reply_has_the_last_that_did_not_fail() {
     let answered = Try {
         subscription: true,
         effort: Some(Effort::Xhigh),
+        fast: true,
         first_token: Some(Duration::from_millis(7)),
         answered_by: Some("m-1".to_owned()),
         request_id: Some("req".to_owned()),
@@ -102,15 +104,15 @@ fn each_try_is_a_row_and_the_reply_has_the_last_that_did_not_fail() {
     let columns = "session, purpose, provider, subscription, model, answered_by, effort, \
                    started_at, first_token_ms, duration_ms, request_id, input, output, thinking, \
                    cache_read, cache_write_5m, cache_write_1h, cache_miss, cache_miss_tokens, \
-                   quota_5h, quota_7d";
+                   quota_5h, quota_7d, fast";
     let all = rows(&scratch, "request", columns);
     assert_eq!(
         all[5],
-        r#"[1,"turn","p",1,"m","m-1","xhigh",1500,7,20,"req",1,2,3,4,5,6,"system_changed",8,20,910]"#
+        r#"[1,"turn","p",1,"m","m-1","xhigh",1500,7,20,"req",1,2,3,4,5,6,"system_changed",8,20,910,1]"#
     );
     assert_eq!(
         all[0],
-        r#"[1,"turn","p",0,"m",null,null,1500,null,20,null,null,null,null,null,null,null,null,null,null,null]"#
+        r#"[1,"turn","p",0,"m",null,null,1500,null,20,null,null,null,null,null,null,null,null,null,null,null,0]"#
     );
 }
 

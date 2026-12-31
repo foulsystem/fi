@@ -37,6 +37,7 @@ fn usage(tokens: u64) -> Usage {
         output: 1,
         cache_read: 1,
         cache_write: 1,
+        fast: false,
     }
 }
 
@@ -191,15 +192,20 @@ fn the_requests_since_the_compaction_are_those_a_cache_may_hold() {
     let sent = |model: &str, effort, seconds| Sent {
         model: model.to_owned(),
         effort,
+        fast: model == "b",
         at: at(seconds),
     };
+    let mut fast = asked("b", Vec::new(), 2000);
+    if let Entry::Assistant { ref mut usage, .. } = fast {
+        usage.fast = true;
+    }
     let mut history = vec![
         record(1, 100, user()),
         // A cache lasts from the start of the request, not from the response.
         record(2, 150, asked("a", Vec::new(), 1000)),
         record(3, 190, Entry::Effort(Effort::Low)),
         record(4, 200, user()),
-        record(5, 250, asked("b", Vec::new(), 2000)),
+        record(5, 250, fast),
         record(6, 300, user()),
     ];
     let none = HashMap::new();
@@ -263,6 +269,7 @@ fn a_cache_is_read_by_its_model_and_by_its_effort_when_that_counts() {
     let sent = sent.map(|(model, effort, seconds)| Sent {
         model: model.to_owned(),
         effort: Some(effort),
+        fast: false,
         at: at(seconds),
     });
     for (same_effort, effort, expected) in [
@@ -281,6 +288,9 @@ fn a_cache_is_read_by_its_model_and_by_its_effort_when_that_counts() {
     }
     let provider = script(Vec::new());
     assert_eq!(last_sent(&sent[2..], &provider, Some(Effort::Low)), None);
+    // Fast mode has a cache of its own.
+    let fast = sent.map(|sent| Sent { fast: true, ..sent });
+    assert_eq!(last_sent(&fast, &provider, Some(Effort::Low)), None);
 }
 
 #[test]

@@ -117,6 +117,7 @@ fn stored_entries_look_like_events_without_the_time() {
         output: 2,
         cache_read: 0,
         cache_write: 0,
+        fast: false,
     };
     live.event(Event::Usage(usage));
     let input = json!({"command": "ls"});

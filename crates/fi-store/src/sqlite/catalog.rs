@@ -25,11 +25,13 @@ use crate::{ListedModel, StoreError, catalog::since_1970};
 /// Stores a price, unless it is the stored one.
 const PRICE: &str = "
 insert into model_price (provider, model, valid_from, above_prompt_tokens,
-  input, output, cache_read, cache_write_5m, cache_write_1h)
-values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+  input, output, cache_read, cache_write_5m, cache_write_1h, fast_times)
+values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
 on conflict (provider, model, valid_from, above_prompt_tokens) do update
-set input = ?5, output = ?6, cache_read = ?7, cache_write_5m = ?8, cache_write_1h = ?9
-where (input, output, cache_read, cache_write_5m, cache_write_1h) <> (?5, ?6, ?7, ?8, ?9)
+set input = ?5, output = ?6, cache_read = ?7, cache_write_5m = ?8, cache_write_1h = ?9,
+  fast_times = ?10
+where (input, output, cache_read, cache_write_5m, cache_write_1h, fast_times)
+  is not (?5, ?6, ?7, ?8, ?9, ?10)
 ";
 
 /// The models of the provider `?1`, each with its price for a short prompt at the time `?2`.
@@ -44,20 +46,23 @@ where m.provider = ?1 order by m.released_at desc, m.id
 ";
 
 /// What writing `?3` tokens to the cache of the model `?2` of the provider `?1` costs at the time
-/// `?4`: for five minutes when `?5`, else for one hour. The price is that of a prompt of `?3`
-/// tokens, chosen as `request_cost` chooses it.
+/// `?4`: for five minutes when `?5`, else for one hour, and in fast mode when `?6`. The price is
+/// that of a prompt of `?3` tokens, chosen as `request_cost` chooses it.
 const CACHE_WRITE: &str = "
-select (?3 * iif(?5, cache_write_5m, cache_write_1h) + 500000) / 1000000 as cost
+select (?3 * iif(?5, cache_write_5m, cache_write_1h) * iif(?6, fast_times, 1) + 500000) / 1000000
+  as cost
 from model_price where provider = ?1 and model = ?2 and valid_from <= ?4
   and (above_prompt_tokens = 0 or above_prompt_tokens < ?3)
 order by valid_from desc, above_prompt_tokens desc limit 1
 ";
 
-/// What the cache of the model `?3` of the provider `?2` holds of the session `?1`: what its last
-/// request since the time `?4` read and wrote, unless a compaction came after it.
+/// What the cache of the model `?3` of the provider `?2` holds of the session `?1`, in fast mode
+/// when `?5`: what its last request since the time `?4` read and wrote, unless a compaction came
+/// after it.
 const CACHED: &str = "
 select cache_read + cache_write_5m + cache_write_1h as tokens from request
-where session = ?1 and provider = ?2 and model = ?3 and cache_read is not null
+where session = ?1 and provider = ?2 and model = ?3 and fast = ?5
+  and cache_read is not null
   and started_at > max(?4, coalesce(
     (select max(created_at) from entry where session = ?1 and kind = 'compaction'), 0))
 order by id desc limit 1
@@ -66,8 +71,8 @@ order by id desc limit 1
 /// The row of [`CACHE_WRITE`].
 #[derive(QueryableByName)]
 struct Written {
-    #[diesel(sql_type = BigInt)]
-    cost: i64,
+    #[diesel(sql_type = Nullable<BigInt>)]
+    cost: Option<i64>,
 }
 
 /// The row of [`CACHED`].
@@ -132,6 +137,7 @@ impl Database {
                         .bind::<BigInt, _>(kept(price.cache_read))
                         .bind::<BigInt, _>(kept(price.cache_write_5m))
                         .bind::<BigInt, _>(kept(price.cache_write_1h))
+                        .bind::<Nullable<BigInt>, _>(price.fast_times.map(kept))
                         .execute(connection)?;
                 }
                 QueryResult::Ok(())
@@ -202,6 +208,7 @@ impl Database {
         &self,
         provider: &str,
         model: &str,
+        fast: bool,
         tokens: u64,
         lifetime: Duration,
     ) -> Result<Option<Money>, StoreError> {
@@ -211,10 +218,13 @@ impl Database {
             .bind::<BigInt, _>(i64::try_from(tokens).unwrap_or(i64::MAX))
             .bind::<BigInt, _>(time())
             .bind::<Bool, _>(lifetime <= Duration::from_mins(5))
+            .bind::<Bool, _>(fast)
             .get_result(&mut *self.0.get())
             .optional()
             .map_err(|source| StoreError::Models(source.into()))?;
-        Ok(row.map(|row| Money(unsigned(row.cost))))
+        Ok(row
+            .and_then(|row| row.cost)
+            .map(|cost| Money(unsigned(cost))))
     }
 
     pub(crate) fn cached(
@@ -222,6 +232,7 @@ impl Database {
         session: i64,
         provider: &str,
         model: &str,
+        fast: bool,
         lifetime: Duration,
     ) -> Result<u64, StoreError> {
         let lifetime = i64::try_from(lifetime.as_millis()).unwrap_or(i64::MAX);
@@ -230,6 +241,7 @@ impl Database {
             .bind::<Text, _>(provider)
             .bind::<Text, _>(model)
             .bind::<BigInt, _>(time().saturating_sub(lifetime))
+            .bind::<Bool, _>(fast)
             .get_result(&mut *self.0.get())
             .optional()
             .map_err(|source| StoreError::Models(source.into()))?;

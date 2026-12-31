@@ -17,6 +17,7 @@ mod v2;
 mod v3;
 mod v4;
 mod v5;
+mod v6;
 
 use std::{
     cell::{RefCell, RefMut},
@@ -55,7 +56,7 @@ use crate::{
 };
 
 /// The version this fi reads, kept in `user_version`.
-const VERSION: i64 = 5;
+const VERSION: i64 = 6;
 
 /// What `session.fi_version` says of this fi.
 const FI: &str = env!("CARGO_PKG_VERSION");
@@ -836,6 +837,7 @@ fn upgrade(connection: &mut SqliteConnection, path: &Path) -> Result<i64, Upgrad
                 2 => v3::upgrade(connection)?,
                 3 => v4::upgrade(connection, Machine::this().as_ref())?,
                 4 => v5::upgrade(connection)?,
+                5 => v6::upgrade(connection)?,
                 _ => break,
             }
             version += 1;

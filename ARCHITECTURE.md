@@ -475,7 +475,8 @@ create table request (
   fi_version        text,                          -- the fi that sent it, null for an import
   fi_commit         text,                          -- ends in -dirty with uncommitted changes
   quota_5h          integer,                       -- used of the subscription after it, in thousandths
-  quota_7d          integer
+  quota_7d          integer,
+  fast              integer not null default 0     -- 1 when it ran in fast mode
 ) strict;
 
 create table tool_call (
@@ -516,6 +517,7 @@ create table model_price (
   cache_read          integer not null,
   cache_write_5m      integer not null,
   cache_write_1h      integer not null,
+  fast_times          integer,           -- how many times all that in fast mode, null without it
   primary key (provider, model, valid_from, above_prompt_tokens)
 ) strict, without rowid;
 
@@ -540,10 +542,11 @@ create index tool_call_entry on tool_call(entry);
 -- In millionths of a dollar. Null when the price is not known, never 0.
 create view request_cost as
 select r.id as request, r.session as session, coalesce(r.reported_cost, (
-  select (coalesce(r.input, 0) * p.input + coalesce(r.output, 0) * p.output
+  select ((coalesce(r.input, 0) * p.input + coalesce(r.output, 0) * p.output
     + coalesce(r.cache_read, 0) * p.cache_read
     + coalesce(r.cache_write_5m, 0) * p.cache_write_5m
-    + coalesce(r.cache_write_1h, 0) * p.cache_write_1h + 500000) / 1000000
+    + coalesce(r.cache_write_1h, 0) * p.cache_write_1h) * iif(r.fast, p.fast_times, 1)
+    + 500000) / 1000000
   from model_price p
   where p.provider = r.provider and p.model = coalesce(r.answered_by, r.model)
     and p.valid_from <= r.started_at
@@ -609,6 +612,7 @@ All of this section lives in `fi-anthropic`. No other crate knows a Claude heade
 - Retries are done by `fi-anthropic`, with those of the SDK turned off: the SDK does not show its waits, and does not retry a reply that broke while streaming. An error the SDK calls retryable is tried again up to 8 times, after 1 s, doubled each time up to 30 s, or after the delay the API asks for. When the API asks for more than 60 s, fi stops and says how long. At a spend limit it stops at once. A stream silent for 90 s counts as broken. Each wait is shown. Nothing of a broken reply is stored, and the next try prints its text from the start.
 - Default model `claude-opus-5-6`, adaptive thinking. It is asked for in readable form, `display: "summarized"`, which the newest models leave out otherwise. It goes out as events and stays in `native`; `parts` never holds it.
 - Effort: the first `Effort` entry of the context is the top-level value. A later one is a `system` message with empty `content` and `output_config.effort`, beta `mid-conversation-output-config-2026-07-01`. Older models, those of `ONE_EFFORT`, refuse that: they get the last `Effort` as the top-level value, and Opus 4.6 and Sonnet 4.6, which do not know `xhigh`, get `high` for it.
+- Fast mode: `/fast` in the UI asks for it with `speed: "fast"`, on the models whose price has `fast_times`. It is off when a session is started or opened, and nothing stores the choice, so no session costs more unnoticed. When the API answers 400, 402, 403, 429 or 529, the request is sent again at once at standard speed, `Event::Slowed` says why, and fast mode stays off. A refresh is not sent again, as it would write the other cache. A request is stored with the speed the API says it had, which is what it is priced at.
 - [Refusals](docs/THINKING.md#another-model-after-a-refusal): every request has `fallbacks: "default"`, beta `server-side-fallback-2026-07-01`. When a model declines, the API asks another one within the same request, and `Event::Fallback` says so. The text already shown stays. The calls of the model that declined are not run, and its calls and thinking are not sent back. When no other model takes over, the turn ends as a refusal, and fi says how to go on: the prompt stays in the context, and with it the API may decline every later one.
 - Web: `web_search` and `web_fetch` are ordinary tools of fi. `fi-anthropic` implements them with a side request to `web.model`, which calls Anthropic's own web tool. See [Tools](#tools).
 - Tool input is streamed as it is written (`eager_input_streaming`), as pi does. The API then no longer checks that it is valid JSON; the SDK hands over broken input as `{"INVALID_JSON": "…"}`, which the tool refuses like any wrong argument.
@@ -678,7 +682,7 @@ Runs after `Results` or before a new `User`, when the last response's input + ca
 | `vcc` (default) | fi builds a view from the stored entries: no model call, any provider |
 | `provider` | the provider writes a summary; for Anthropic, beta `compact-2026-09-04`. Needs a `compact` method on `Provider`, added in step 16 |
 
-**After a pause, or for another model.** Each model has its own cache. When a new prompt goes to a model whose cache has expired, or that got no request since the last compaction, the whole context must be written again at full price. fi then compacts from `compaction.idle_limit` instead, because the smaller view is what gets written. The lifetime counts from the start of the last request to that model, or of its last refresh, not from its end. On a model that only takes the effort at the top level, a request at another effort does not count either: `Provider::cache_needs_same_effort` says so.
+**After a pause, or for another model.** Each model has its own cache, and another one for its fast mode. When a new prompt goes to a model whose cache has expired, or that got no request since the last compaction, the whole context must be written again at full price. fi then compacts from `compaction.idle_limit` instead, because the smaller view is what gets written. The lifetime counts from the start of the last request to that model, or of its last refresh, not from its end. On a model that only takes the effort at the top level, a request at another effort does not count either: `Provider::cache_needs_same_effort` says so.
 
 An `Effort` entry with the current effort follows every compaction, since the context starts there.
 
@@ -984,7 +988,7 @@ What pi does not have:
 - **Side question.** `/btw …` is answered from the context of the session, also while fi works, and is not stored in it. The request has the same start as the others, tools included, so that it reads the cache; a call in the answer is not run. Only its cost is stored, as a request with the purpose `btw`.
 - **Context.** `/context` shows what fills it, by file and by command, and the size a compaction would leave. The parts are estimates, scaled to what the provider counted.
 
-As in pi, `/resume` opens another session, without sending anything until the next message, `/tree` goes back to any entry of this one, `/model` changes the model from the next prompt on, and `/thinking` the effort, as Shift+Tab does. A message of the user that is gone back to returns to the prompt, to be changed. Only models that take what fi always sends are listed.
+As in pi, `/resume` opens another session, without sending anything until the next message, `/tree` goes back to any entry of this one, `/model` changes the model from the next prompt on, `/thinking` the effort, as Shift+Tab does, and `/fast` turns fast mode on or off. A message of the user that is gone back to returns to the prompt, to be changed. Only models that take what fi always sends are listed.
 
 Going back in the tree does not change files: it could overwrite what the user did meanwhile. The shell keeps its state too.
 

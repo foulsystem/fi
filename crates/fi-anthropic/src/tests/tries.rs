@@ -156,7 +156,7 @@ fn patient(mock: &MockHttpClient) -> Anthropic {
 
 /// One turn of `provider` on a conversation that asked for two efforts, given up after
 /// `patience`. Returns its tries.
-async fn ask(provider: &Anthropic, patience: Duration) -> Vec<Try> {
+pub(super) async fn ask(provider: &Anthropic, patience: Duration) -> Vec<Try> {
     let preamble = Preamble {
         session: SESSION,
         system: "",
@@ -352,6 +352,44 @@ async fn a_refresh_sends_the_same_prompt_and_asks_for_no_response() {
         seven_days: 910,
     };
     assert_eq!(tries[0].quota, Some(quota));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_speed_is_the_one_the_api_says() {
+    for (said, fast) in [
+        (Some("fast"), true),
+        (Some("standard"), false),
+        (None, false),
+    ] {
+        let mock = MockHttpClient::new();
+        let mut events = whole("end_turn");
+        if let Some(said) = said {
+            events[0].1["message"]["usage"]["speed"] = said.into();
+        }
+        answer(&mock, text_of(&events));
+        let mut provider = Anthropic::new(mock.client(), "claude-opus-5-5");
+        provider.set_fast(true);
+        let tries = ask(&provider, Duration::from_hours(1)).await;
+        assert_eq!(
+            tries.iter().map(|made| made.fast).collect::<Vec<_>>(),
+            [fast]
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refresh_in_fast_mode_keeps_that_cache_or_none() {
+    let mock = MockHttpClient::new();
+    error(&mock, 429, "rate_limit_error");
+    let mut provider = Anthropic::new(mock.client(), "claude-opus-5-5");
+    provider.set_fast(true);
+    let entries = [Entry::User(vec![Content::Text("go".to_owned())])];
+    let (refreshed, tries) = refresh(&provider, &entries).await;
+    assert!(!refreshed);
+    assert!(tries[0].fast);
+    // At standard speed it would write another cache.
+    assert_eq!(mock.requests().len(), 1);
+    assert_eq!(mock.last_request().json()["speed"], "fast");
 }
 
 #[tokio::test(start_paused = true)]

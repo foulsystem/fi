@@ -23,6 +23,7 @@ fn answered(model: &str, prompt: u64, output: u64) -> Entry {
             output,
             cache_read: prompt - 3,
             cache_write: 2,
+            fast: false,
         },
     }
 }

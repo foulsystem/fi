@@ -137,6 +137,8 @@ pub enum Command {
     Stop,
     /// Use this effort from the next prompt on.
     Effort(Effort),
+    /// Ask for fast mode from the next prompt on, or no more.
+    Fast,
     /// Compact the conversation now.
     Compact,
     /// Start a new session.

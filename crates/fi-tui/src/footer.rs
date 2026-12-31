@@ -29,6 +29,8 @@ pub struct Footer {
     pub model: String,
     /// The effort of the next prompt.
     pub effort: Effort,
+    /// Whether the next prompt asks for fast mode.
+    pub fast: bool,
     /// The size of the context at which it is compacted.
     pub limit: u64,
     /// The same, for a prompt sent when the cache does not hold it.
@@ -64,6 +66,7 @@ impl Default for Footer {
             branch: None,
             model: String::new(),
             effort: Effort::High,
+            fast: false,
             limit: 0,
             idle_limit: 0,
             cost: Cost::default(),
@@ -220,8 +223,10 @@ pub(crate) fn lines(
         .cache
         .map_or_else(String::new, |until| cache(until, wall));
 
-    let right = format!("{} • {}", clean(&footer.model), footer.effort.name());
-    // The right side gives way to the left one, which is cut only when it does not fit alone.
+    // The right side gives way to the left one, which is cut only when it does not fit alone. Fast
+    // mode is said first, as it doubles the price.
+    let speed = if footer.fast { "fast • " } else { "" };
+    let right = format!("{speed}{} • {}", clean(&footer.model), footer.effort.name());
     let used = left.width() + context.width() + cache.width();
     if used > width {
         left = truncate(&format!("{left}{context}{cache}"), width);
@@ -403,6 +408,7 @@ mod tests {
             output: 300,
             cache_read: 46_000,
             cache_write: 2000,
+            fast: false,
         });
         for (width, expected) in [
             (40, "↑1.2k ↓300 R46k W2.0k CH93.4% $0.42+ ..."),
@@ -419,6 +425,17 @@ mod tests {
                 assert!(second.ends_with("opus-5-6 • high"), "{second}");
             }
         }
+    }
+
+    #[test]
+    fn fast_mode_is_said_before_the_model() {
+        let footer = Footer {
+            fast: true,
+            ..footer()
+        };
+        let [_, second] = lines(&footer, &Totals::default(), 80, UNIX_EPOCH);
+        let second = second.to_string();
+        assert!(second.ends_with(" fast • opus-5-6 • high"), "{second}");
     }
 
     #[test]

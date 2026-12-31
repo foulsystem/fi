@@ -18,6 +18,7 @@ const USAGE: Usage = Usage {
     output: 2,
     cache_read: 0,
     cache_write: 0,
+    fast: false,
 };
 
 /// Types `line` and presses Enter.
