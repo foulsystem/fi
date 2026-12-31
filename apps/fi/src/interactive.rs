@@ -19,7 +19,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use fi_anthropic::{Anthropic, AnthropicError, CacheLifetime};
+use fi_anthropic::{Anthropic, AnthropicError};
 use fi_core::{Catalog as _, Cost, Effort, Event, Journal as _, Model, Outcome, Provider as _};
 use fi_extension::Extensions;
 use fi_runtime::{
@@ -70,8 +70,6 @@ pub(crate) struct Interactive {
     pub(crate) session: Session,
     pub(crate) toolbox: Toolbox,
     pub(crate) limits: Limits,
-    /// How long `provider` keeps the conversation in its cache.
-    pub(crate) cache: CacheLifetime,
     /// The effort of the next prompt.
     pub(crate) effort: Effort,
     /// What it loaded, when it is new.
@@ -117,6 +115,41 @@ struct Link {
 }
 
 impl Link {
+    /// Shows nothing yet of `session`, which runs in `cwd` and asks `provider`.
+    fn new(
+        updates: UnboundedSender<Update>,
+        store: Store,
+        cwd: &Path,
+        session: i64,
+        provider: &Anthropic,
+        limits: Limits,
+        effort: Effort,
+    ) -> Self {
+        let model = provider.model().to_owned();
+        Self {
+            updates: Some(updates),
+            footer: footer(cwd, model.clone(), effort, limits, provider.subscription()),
+            cwd: cwd.to_owned(),
+            session,
+            store,
+            limits,
+            context: None,
+            next: Sent {
+                model,
+                effort: Some(effort),
+                at: SystemTime::now(),
+            },
+            sent: Vec::new(),
+            beside: provider.clone(),
+            listing: JoinSet::new(),
+            reviewing: JoinSet::new(),
+            reading: JoinSet::new(),
+            asking: JoinSet::new(),
+            aside: None,
+            refreshes: Refreshes::new(provider.cache()),
+        }
+    }
+
     fn say(&self, update: Update) {
         if let Some(ref updates) = self.updates {
             // A UI that is gone says so by its commands, which end.
@@ -617,34 +650,15 @@ pub(crate) async fn run(start: Interactive) -> Result<ExitCode, FiError> {
     // It blocks, and has a runtime of its own.
     let ui = task::spawn_blocking(move || fi_tui::run(shown, asked));
     let mut app = App {
-        link: Link {
-            updates: Some(updates),
-            footer: footer(
-                &start.place.cwd,
-                start.provider.model().to_owned(),
-                start.effort,
-                start.limits,
-                start.provider.subscription(),
-            ),
-            cwd: start.place.cwd.clone(),
-            session: start.session.id(),
+        link: Link::new(
+            updates,
             store,
-            limits: start.limits,
-            context: None,
-            next: Sent {
-                model: start.provider.model().to_owned(),
-                effort: Some(start.effort),
-                at: SystemTime::now(),
-            },
-            sent: Vec::new(),
-            beside: start.provider.clone(),
-            listing: JoinSet::new(),
-            reviewing: JoinSet::new(),
-            reading: JoinSet::new(),
-            asking: JoinSet::new(),
-            aside: None,
-            refreshes: Refreshes::new(start.cache),
-        },
+            &start.place.cwd,
+            start.session.id(),
+            &start.provider,
+            start.limits,
+            start.effort,
+        ),
         place: start.place,
         provider: start.provider,
         model: start.model,
@@ -1249,13 +1263,145 @@ fn branch(dir: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, path::Path};
+    use std::{
+        collections::HashMap,
+        fs,
+        path::Path,
+        time::{Duration, SystemTime},
+    };
 
+    use fi_anthropic::{Anthropic, CacheLifetime, Login};
+    use fi_core::{
+        Content, Effort, Entry, Journal as _, Origin, Outcome, Provider as _, Stop, Tries, Usage,
+    };
     use fi_extension::{Extension, Extensions};
-    use fi_runtime::Loaded;
+    use fi_runtime::{Limits, Loaded, Sent};
+    use fi_store::{Places, Session, Store};
+    use fi_tui::Update;
+    use serde_json::value::RawValue;
     use tempfile::TempDir;
+    use tokio::sync::mpsc::{self, UnboundedReceiver};
 
-    use super::{branch, files, told};
+    use super::{Link, Refreshed, branch, files, told};
+
+    /// A session with one answered prompt, whose cache is about to be lost.
+    struct Idle {
+        /// Removed when dropped.
+        _directory: TempDir,
+        session: Session,
+        link: Link,
+        shown: UnboundedReceiver<Update>,
+    }
+
+    impl Idle {
+        fn new() -> Self {
+            let directory = TempDir::new().unwrap();
+            let open = || Store::open(directory.path()).unwrap();
+            // Without a login a request fails before it is sent.
+            let provider = Anthropic::from_login(Login::at(directory.path()), "m")
+                .unwrap()
+                .with_cache(CacheLifetime::FiveMinutes);
+            let mut session = open()
+                .create(directory.path(), "system", &[], &Places::default())
+                .unwrap();
+            let prompt = Entry::User(vec![Content::Text("go".to_owned())]);
+            let answer = Entry::Assistant {
+                origin: Origin {
+                    provider: provider.id(),
+                    model: "m".to_owned(),
+                },
+                parts: Vec::new(),
+                native: RawValue::from_string("[]".to_owned()).unwrap(),
+                usage: Usage::default(),
+            };
+            session.append(&prompt).unwrap();
+            session.append(&answer).unwrap();
+            let limits = Limits {
+                turns: 1,
+                limit: 150_000,
+                idle_limit: 75_000,
+                cache_lifetime: provider.cache().duration(),
+            };
+            let (updates, shown) = mpsc::unbounded_channel();
+            let mut link = Link::new(
+                updates,
+                open(),
+                directory.path(),
+                session.id(),
+                &provider,
+                limits,
+                Effort::High,
+            );
+            link.sent.push(Sent {
+                model: "m".to_owned(),
+                effort: Some(Effort::High),
+                at: SystemTime::now() - Duration::from_secs(286),
+            });
+            link.refreshes.answered();
+            Self {
+                _directory: directory,
+                session,
+                link,
+                shown,
+            }
+        }
+    }
+
+    #[test]
+    fn a_refresh_starts_the_lifetime_of_the_cache_anew() {
+        let mut idle = Idle::new();
+        let tries = Tries::default();
+        let mut running = tries.start(idle.link.beside.id(), true, "m", None);
+        running.record.ended = Ok(Stop::Length);
+        drop(running);
+        let snapshot = idle.link.store.snapshot(idle.link.session).unwrap();
+        let by = snapshot.history.last().unwrap().id;
+        idle.link.refreshed(Ok(Refreshed {
+            by,
+            before: idle.link.sent[0].at,
+            tries: tries.into_vec(),
+        }));
+        assert!(idle.link.refresh_wait().unwrap() > Duration::from_mins(4));
+        assert!(idle.session.refreshed().unwrap().contains_key(&by));
+
+        // It is not due. One under way would leave no wait.
+        idle.link.refresh();
+        assert!(idle.link.refresh_wait().is_some());
+    }
+
+    #[tokio::test]
+    async fn after_a_refresh_that_failed_the_cache_is_left_to_expire() {
+        let mut idle = Idle::new();
+        assert_eq!(idle.link.refresh_wait(), Some(Duration::ZERO));
+        idle.link.refresh();
+        let refreshed = idle.link.refreshes.next().await.unwrap();
+        idle.link.refreshed(refreshed);
+        assert_eq!(idle.link.refresh_wait(), None);
+        assert_eq!(idle.session.refreshed().unwrap(), HashMap::new());
+    }
+
+    #[tokio::test]
+    async fn a_refresh_under_way_is_stopped_and_returned() {
+        let mut idle = Idle::new();
+        idle.link.refresh();
+        let stopped = idle.link.refreshes.stop().await.unwrap().unwrap();
+        assert_eq!(stopped.at(), None);
+    }
+
+    #[test]
+    fn the_cache_of_a_declined_prompt_is_not_refreshed() {
+        let mut idle = Idle::new();
+        idle.link.stopped(Outcome::Length);
+        assert_eq!(idle.link.refresh_wait(), Some(Duration::ZERO));
+        idle.link.stopped(Outcome::Refusal);
+        assert_eq!(idle.link.refresh_wait(), None);
+        for said in ["output limit", "declined"] {
+            let Ok(Update::Notice(notice)) = idle.shown.try_recv() else {
+                panic!("nothing is said");
+            };
+            assert!(notice.contains(said), "{notice}");
+        }
+    }
 
     #[test]
     fn what_was_loaded_is_said_by_kind_without_the_empty_ones() {

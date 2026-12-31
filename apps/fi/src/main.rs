@@ -663,7 +663,6 @@ async fn ask(target: Target) -> Result<ExitCode, FiError> {
             session,
             toolbox,
             limits,
-            cache,
             effort: kept.effort,
             loaded,
             go_on,
