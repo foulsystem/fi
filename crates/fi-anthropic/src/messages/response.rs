@@ -6,6 +6,7 @@
 
 use anthropic::{
     CallError, ErrorType, StreamError,
+    error::ErrorCode,
     types::beta::messages::{BetaContentBlock, BetaMessage, BetaStopDetails, BetaStopReason},
 };
 use fi_core::{
@@ -156,9 +157,8 @@ fn thousandths(share: &str) -> Option<u64> {
 pub(crate) fn failure(error: &AnthropicError) -> Failure {
     if let AnthropicError::Request(ref cause) = *error {
         match *cause {
-            CallError::Api(ref api) => {
-                named(api.error_type()).unwrap_or_else(|| Failure::Status(api.status().as_u16()))
-            }
+            CallError::Api(ref api) => named(api.error_code(), api.error_type())
+                .unwrap_or_else(|| Failure::Status(api.status().as_u16())),
             CallError::Timeout(_) => Failure::Timeout,
             CallError::Request(_)
             | CallError::Connection(_)
@@ -169,7 +169,7 @@ pub(crate) fn failure(error: &AnthropicError) -> Failure {
             }),
         }
     } else if let AnthropicError::Stream(StreamError::Event(ref event)) = *error {
-        named(event.error_type()).unwrap_or(Failure::Broken)
+        named(event.error_code(), event.error_type()).unwrap_or(Failure::Broken)
     } else if let AnthropicError::Stream(StreamError::Timeout(_)) = *error {
         Failure::Timeout
     } else {
@@ -177,9 +177,12 @@ pub(crate) fn failure(error: &AnthropicError) -> Failure {
     }
 }
 
-/// The type the API names, when it is a word.
-fn named(kind: Option<&ErrorType>) -> Option<Failure> {
-    ErrorName::parse(kind?.as_str()).map(Failure::Named)
+/// The code the API gives, which tells apart errors of one type, else the type. Either only when it
+/// is a word.
+fn named(code: Option<&ErrorCode>, kind: Option<&ErrorType>) -> Option<Failure> {
+    let name = |word: &str| ErrorName::parse(word).map(Failure::Named);
+    code.and_then(|code| name(code.as_str()))
+        .or_else(|| name(kind?.as_str()))
 }
 
 /// A missing or negative count is none.

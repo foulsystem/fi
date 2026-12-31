@@ -52,6 +52,15 @@ fn asks_to_wait(mock: &MockHttpClient, seconds: &str) {
     mock.push_response(response);
 }
 
+/// The body of a rate limit with this code.
+fn limit(code: &str) -> Value {
+    json!({"type": "error", "error": {
+        "type": "rate_limit_error",
+        "message": "access returns on the first",
+        "details": {"error_code": code},
+    }})
+}
+
 /// One turn of the mock. Returns it with where it puts its events.
 async fn turn(mock: &MockHttpClient) -> (Result<Turn, AnthropicError>, UnboundedReceiver<Event>) {
     let provider = Anthropic::new(mock.client(), DEFAULT_MODEL);
@@ -217,6 +226,44 @@ async fn a_wrong_request_is_not_sent_again() {
     assert!(matches!(turn.unwrap_err(), AnthropicError::Request(_)));
     assert_eq!(told(shown).1, [0_u64; 0]);
     assert_eq!(mock.requests().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_spend_limit_is_said_at_once() {
+    for code in [
+        "enforced_spend_limit_reached",
+        "contract_spend_limit_reached",
+    ] {
+        let refused = MockHttpClient::new();
+        refused.push_json(429_u16, limit(code));
+        let in_stream = MockHttpClient::new();
+        in_stream.push_events(started("Ha").into_iter().chain([("error", limit(code))]));
+        for mock in [refused, in_stream] {
+            let (turn, shown) = turn(&mock).await;
+
+            let chain = chain(&turn.unwrap_err());
+            assert!(chain.contains("access returns on the first"), "{chain}");
+            assert_eq!(told(shown).1, [0_u64; 0]);
+            assert_eq!(mock.requests().len(), 1);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_ramp_limit_is_waited_out() {
+    let mock = MockHttpClient::new();
+    let response = hyper::Response::builder()
+        .status(429_u16)
+        .header("content-type", "application/json")
+        .header("retry-after", "5")
+        .body(limit("ramp_limit_exceeded").to_string())
+        .unwrap();
+    mock.push_response(response);
+    mock.push_message_stream(text("msg_1"));
+    let (turn, shown) = turn(&mock).await;
+
+    done(&turn.unwrap());
+    assert_eq!(told(shown).1, [5]);
 }
 
 #[tokio::test(start_paused = true)]
