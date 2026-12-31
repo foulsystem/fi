@@ -4,6 +4,8 @@
 
 //! The entries of a session, and their JSON form.
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
@@ -30,6 +32,37 @@ pub enum Entry {
     Effort(Effort),
     /// Replaces every entry before it.
     Compaction(Compaction),
+    /// What became of a session that a call of this one started.
+    Report(Report),
+}
+
+/// The end of a child, a session that a call of its parent started, as the parent is told of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Report {
+    /// The number of the child.
+    pub session: i64,
+    /// The last entry of the child that this covers. The next report covers what comes after it.
+    pub entry: i64,
+    /// The first line of what it was asked.
+    pub task: String,
+    /// How it ended.
+    pub ended: Ended,
+    /// What it said last since the report before, if anything.
+    pub text: String,
+}
+
+/// How a child ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Ended {
+    /// It had nothing left to do.
+    Done,
+    /// The user or its parent stopped it.
+    Stopped,
+    /// It could not go on, for this reason.
+    Failed(String),
+    /// Its process ended first, or left no word of why it stopped.
+    Interrupted,
 }
 
 /// What a message or a tool result holds.
@@ -112,6 +145,31 @@ pub struct ProviderId(String);
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct CallId(String);
+
+impl Report {
+    /// Its first line: which child, how it ended, and its task.
+    #[must_use]
+    pub fn heading(&self) -> String {
+        let ended = match self.ended {
+            Ended::Done => "done",
+            Ended::Stopped => "stopped",
+            Ended::Failed(ref why) => &format!("failed ({why})"),
+            Ended::Interrupted => "interrupted",
+        };
+        format!("report of session {}, {ended}: {}", self.session, self.task)
+    }
+}
+
+/// What a model reads.
+impl fmt::Display for Report {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.heading())?;
+        if !self.text.is_empty() {
+            write!(formatter, "\n\n{}", self.text)?;
+        }
+        Ok(())
+    }
+}
 
 impl Effort {
     /// All of them, from the least.
@@ -203,7 +261,7 @@ impl Usage {
 
 #[cfg(test)]
 mod tests {
-    use super::{Effort, Entry, ProviderId};
+    use super::{Effort, Ended, Entry, ProviderId, Report};
 
     #[test]
     fn native_json_survives_storage_byte_for_byte() {
@@ -216,6 +274,28 @@ mod tests {
             let entry: Entry = serde_json::from_str(&body).unwrap();
             assert_eq!(serde_json::to_string(&entry).unwrap(), body);
         }
+    }
+
+    #[test]
+    fn a_report_is_read_as_its_heading_then_its_text() {
+        let mut report = Report {
+            session: 12,
+            entry: 345,
+            task: "Fix it".to_owned(),
+            ended: Ended::Failed("overloaded".to_owned()),
+            text: "Half done.".to_owned(),
+        };
+        assert_eq!(
+            report.to_string(),
+            "report of session 12, failed (overloaded): Fix it\n\nHalf done."
+        );
+        assert_eq!(
+            serde_json::to_string(&Entry::Report(report.clone())).unwrap(),
+            r#"{"report":{"session":12,"entry":345,"task":"Fix it","ended":{"failed":"overloaded"},"text":"Half done."}}"#
+        );
+        report.ended = Ended::Done;
+        report.text = String::new();
+        assert_eq!(report.to_string(), "report of session 12, done: Fix it");
     }
 
     #[test]

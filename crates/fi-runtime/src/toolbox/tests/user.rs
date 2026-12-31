@@ -69,7 +69,8 @@ fn messages(session: &Session) -> Vec<Vec<Content>> {
             Entry::Assistant { .. }
             | Entry::Results(_)
             | Entry::Effort(_)
-            | Entry::Compaction(_) => None,
+            | Entry::Compaction(_)
+            | Entry::Report(_) => None,
         })
         .collect()
 }
@@ -320,7 +321,8 @@ async fn a_compaction_drops_what_commands_of_the_user_gave() {
             | Entry::User(_)
             | Entry::Assistant { .. }
             | Entry::Results(_)
-            | Entry::Effort(_) => None,
+            | Entry::Effort(_)
+            | Entry::Report(_) => None,
         })
         .unwrap();
     assert!(view.contains("go"), "{view}");

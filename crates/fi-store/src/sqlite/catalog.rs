@@ -15,7 +15,9 @@ use fi_core::{Cost, Model, Money, Price, Quota};
 use serde_json::value::RawValue;
 
 use super::{
-    Database, millis,
+    Database,
+    children::BELOW,
+    millis,
     records::lasted,
     schema::{model, request},
     time, unsigned,
@@ -83,9 +85,10 @@ struct Cached {
 }
 
 /// What the requests of the session `?1` cost. Those without tokens are not in the view.
+/// Follows [`BELOW`]: what the children cost is part of the session's.
 const COST: &str = "
 select coalesce(sum(cost), 0) as spent, count(cost) as priced, count(*) - count(cost) as unpriced
-from request_cost where session = ?1
+from request_cost where session in (select id from below)
 ";
 
 /// The row of [`COST`].
@@ -174,7 +177,7 @@ impl Database {
     }
 
     pub(crate) fn cost(&self, session: i64) -> Result<Cost, StoreError> {
-        let row: Counted = sql_query(COST)
+        let row: Counted = sql_query(format!("{BELOW}{COST}"))
             .bind::<BigInt, _>(session)
             .get_result(&mut *self.0.get())
             .map_err(|source| StoreError::Cost(session, source.into()))?;

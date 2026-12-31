@@ -75,7 +75,10 @@ pub(crate) fn searched(entry: &Entry) -> Option<String> {
             })
             .collect::<Vec<_>>()
             .join("\n"),
-        Entry::Results(_) | Entry::Effort(_) | Entry::Compaction(_) => return None,
+        // The child of a report is found by what it wrote.
+        Entry::Results(_) | Entry::Effort(_) | Entry::Compaction(_) | Entry::Report(_) => {
+            return None;
+        }
     };
     (!text.is_empty()).then_some(text)
 }
@@ -105,6 +108,7 @@ fn estimate(entry: &Entry) -> Option<i64> {
             .sum::<Option<usize>>()?,
         Entry::Compaction(Compaction::View(ref view)) => view.len(),
         Entry::Compaction(Compaction::Native { ref native, .. }) => native.get().len(),
+        Entry::Report(ref report) => report.to_string().len(),
         Entry::Effort(_) => return None,
     };
     i64::try_from(estimated_tokens(bytes)).ok()

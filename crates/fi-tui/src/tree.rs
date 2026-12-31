@@ -54,6 +54,7 @@ enum Kind {
     Results,
     Effort,
     Compaction,
+    Report,
 }
 
 /// Which entries are shown.
@@ -73,7 +74,7 @@ impl Filter {
     fn shows(self, kind: &Kind) -> bool {
         match *kind {
             Kind::User(_) => true,
-            Kind::Answer | Kind::Compaction => self != Self::Users,
+            Kind::Answer | Kind::Compaction | Kind::Report => self != Self::Users,
             Kind::Results => matches!(self, Self::Default | Self::All),
             Kind::Silent | Kind::Effort => self == Self::All,
         }
@@ -352,9 +353,12 @@ impl Tree {
         }
         let (to, prompt) = match node.kind {
             Kind::User(ref text) => (node.follows, Some(text.clone())),
-            Kind::Answer | Kind::Silent | Kind::Results | Kind::Effort | Kind::Compaction => {
-                (Some(node.id), None)
-            }
+            Kind::Answer
+            | Kind::Silent
+            | Kind::Results
+            | Kind::Effort
+            | Kind::Compaction
+            | Kind::Report => (Some(node.id), None),
         };
         Some(Picked {
             command: Some(Command::Branch(to)),
@@ -492,5 +496,6 @@ fn described(entry: Entry, calls: &mut HashMap<CallId, String>) -> (Kind, String
         }
         Entry::Effort(effort) => (Kind::Effort, format!("effort: {}", effort.name())),
         Entry::Compaction(_) => (Kind::Compaction, "compaction".to_owned()),
+        Entry::Report(report) => (Kind::Report, short(&report.heading())),
     }
 }

@@ -20,6 +20,8 @@ use super::{
 };
 use crate::{Aside, StoreError};
 
+/// The purpose of the requests of the turns of a session.
+pub(super) const TURN: &str = "turn";
 /// The purpose of the requests that keep the cache.
 const REFRESH: &str = "refresh";
 
@@ -41,7 +43,7 @@ impl Journal {
                     .first(connection)?;
                 for (index, made) in tries.iter().enumerate() {
                     let entry = head.filter(|_| replying == Some(index));
-                    insert(connection, (self.session, entry, "turn"), commit, made)?;
+                    insert(connection, (self.session, entry, TURN), commit, made)?;
                 }
                 QueryResult::Ok(())
             })

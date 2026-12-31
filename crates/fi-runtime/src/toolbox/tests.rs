@@ -283,6 +283,7 @@ async fn recall_asks_the_fi_it_is_given_for_its_session() {
     let script = r#"#!/bin/sh
 echo '{}'
 echo "{\"id\":1,\"user\":[{\"text\":\"$*\"}]}"
+echo '{"id":2,"report":{"session":7,"entry":9,"task":"Look","ended":"done","text":"Found."}}'
 "#;
     fs::write(&fi, script).unwrap();
     fs::set_permissions(&fi, fs::Permissions::from_mode(0o700)).unwrap();
@@ -294,6 +295,11 @@ echo "{\"id\":1,\"user\":[{\"text\":\"$*\"}]}"
     assert_eq!(
         (failed, said.trim_end().to_owned()),
         (false, format!("#1 user\nentries {}", session.id()))
+    );
+    let (failed, said) = nu(&tools, "recall 2").await;
+    assert_eq!(
+        (failed, said.trim_end()),
+        (false, "#2 report\nsession 7: Look\nFound.")
     );
 }
 

@@ -17,7 +17,7 @@ use fi_core::{
     CallId, Compaction, Content, Effort, Entry, Event, Events, Journal as _, Part, Provider,
     ToolResult,
 };
-use fi_store::{Record, Session, StoreError};
+use fi_store::{Child, Record, Session, StoreError};
 use metrics::counter;
 use tracing::{field, info_span};
 
@@ -99,7 +99,7 @@ pub fn requested<S: BuildHasher>(
                 fast: usage.fast,
                 at: refreshed.get(&record.id).map_or(at, |&again| at.max(again)),
             })),
-            Entry::User(_) | Entry::Results(_) | Entry::Compaction(_) => {}
+            Entry::User(_) | Entry::Results(_) | Entry::Compaction(_) | Entry::Report(_) => {}
         }
         before = Some(record.created_at);
     }
@@ -242,7 +242,11 @@ fn store(
         .rev()
         .find_map(|record| match record.entry {
             Entry::Assistant { usage, .. } => Some(usage.context()),
-            Entry::User(_) | Entry::Results(_) | Entry::Effort(_) | Entry::Compaction(_) => None,
+            Entry::User(_)
+            | Entry::Results(_)
+            | Entry::Effort(_)
+            | Entry::Compaction(_)
+            | Entry::Report(_) => None,
         })
         .unwrap_or_default();
     let span = info_span!(
@@ -253,7 +257,7 @@ fn store(
         entries = history.len()
     );
     let _entered = span.enter();
-    let text = stored(history, limit);
+    let text = stored(history, &session.children()?, limit);
     let bytes = text.len();
     session.append(&Entry::Compaction(Compaction::View(text)))?;
     span.record("bytes", bytes);
@@ -268,11 +272,23 @@ fn store(
     Ok(())
 }
 
-/// What a compaction of `history`, a whole session, stores under `limit`.
-pub(crate) fn stored(history: &[Record], limit: u64) -> String {
+/// What a compaction of `history`, a whole session with these children, stores under `limit`.
+pub(crate) fn stored(history: &[Record], children: &[Child], limit: u64) -> String {
     // A limit in tokens, taken as bytes, leaves a view far enough below it.
     let max_bytes = usize::try_from(limit).map_or(MOST_BYTES, |limit| limit.min(MOST_BYTES));
-    format!("{HEADER}\n{}", view(history, max_bytes))
+    let mut text = HEADER.to_owned();
+    if !children.is_empty() {
+        // The results of the calls that started them had their numbers, and are removed.
+        let lines: Vec<String> = children
+            .iter()
+            .map(|child| format!("- session {}: {}\n", child.id, child.task))
+            .collect();
+        text.push_str("\nThis session started others:\n");
+        text.push_str(&lines.concat());
+    }
+    text.push('\n');
+    text.push_str(&view(history, max_bytes));
+    text
 }
 
 /// The text of `content`, or the type of a media.
@@ -297,12 +313,37 @@ fn sent(content: &[Content]) -> Vec<Cow<'_, str>> {
         .collect()
 }
 
+/// What is kept of each entry that is a report. As the output of a call, one that was read leaves
+/// only its heading.
+fn reports(history: &[Record]) -> Vec<Option<String>> {
+    let answered = history
+        .iter()
+        .rposition(|record| matches!(record.entry, Entry::Assistant { .. }));
+    history
+        .iter()
+        .enumerate()
+        .map(|(at, record)| match record.entry {
+            Entry::Report(ref report) if Some(at) > answered => Some(report.to_string()),
+            Entry::Report(ref report) => Some(report.heading()),
+            Entry::User(_)
+            | Entry::Assistant { .. }
+            | Entry::Results(_)
+            | Entry::Effort(_)
+            | Entry::Compaction(_) => None,
+        })
+        .collect()
+}
+
 /// The view of `history`, made of its entries and never of an earlier view.
 fn view(history: &[Record], max_bytes: usize) -> String {
-    // The results the model has not read, when the session ends with them.
-    let last = history
-        .iter()
-        .rfind(|record| !matches!(record.entry, Entry::Effort(_) | Entry::Compaction(_)));
+    // The results the model has not read, when the session ends with them, but for the reports that
+    // came after.
+    let last = history.iter().rfind(|record| {
+        !matches!(
+            record.entry,
+            Entry::Effort(_) | Entry::Compaction(_) | Entry::Report(_)
+        )
+    });
     let (unread_in, unread): (Option<i64>, Vec<(&CallId, Cow<'_, str>)>) = match last {
         Some(&Record {
             id,
@@ -331,12 +372,14 @@ fn view(history: &[Record], max_bytes: usize) -> String {
             Entry::Assistant { .. }
             | Entry::Results(_)
             | Entry::Effort(_)
-            | Entry::Compaction(_) => Vec::new(),
+            | Entry::Compaction(_)
+            | Entry::Report(_) => Vec::new(),
         })
         .collect();
+    let reports: Vec<Option<String>> = reports(history);
 
     let mut items: Vec<Item<'_>> = Vec::new();
-    for (at, (record, user)) in history.iter().zip(&users).enumerate() {
+    for (at, ((record, user), report)) in history.iter().zip(&users).zip(&reports).enumerate() {
         let id = record.id;
         match record.entry {
             Entry::User(_) => items.extend(user.iter().map(|text| Item {
@@ -385,6 +428,10 @@ fn view(history: &[Record], max_bytes: usize) -> String {
                     }
                 }
             }
+            Entry::Report(_) => items.extend(report.as_deref().map(|text| Item {
+                id,
+                kind: Kind::Output(text),
+            })),
             Entry::Results(_) | Entry::Effort(_) | Entry::Compaction(_) => {}
         }
     }

@@ -59,6 +59,7 @@ diesel::table! {
         tools -> Text,
         head -> Nullable<BigInt>,
         machine -> Nullable<BigInt>,
+        called_by -> Nullable<BigInt>,
     }
 }
 

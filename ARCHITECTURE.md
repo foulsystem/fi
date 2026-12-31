@@ -233,7 +233,7 @@ The `XDG_*` variables move them. fi creates its data and state directories with 
 
 **One process per session.** A prompt holds an exclusive lock on `lock` (`std::fs::File::try_lock`) from before it reads the context until its last append. A second process fails at once with `session 42 is in use`. The system releases the lock when a process dies, so `kill -9` leaves nothing to clean up. Reading with `fi entries` takes no lock, so that `recall` can run inside a prompt.
 
-**Deletion.** `fi rm <id>` takes the lock, deletes the session from the [store](#storage), and its directory last, so that an interrupted one can be run again. Nothing else deletes outputs, since stored entries name those files.
+**Deletion.** `fi rm <id>` takes the lock, and those of its children, then deletes the session from the [store](#storage), and its directory last, so that an interrupted one can be run again. Nothing else deletes outputs, since stored entries name those files.
 
 **API keys stay out of commands.** `fi` removes `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` from the environment it gives to Nushell, MCP servers and extensions. This prevents accidents, such as a command that prints its environment. It does not stop a hostile command, which runs as the user and can read `auth.json`.
 
@@ -337,7 +337,14 @@ pub enum Entry {
     Results(Vec<ToolResult>),
     Effort(Effort),
     Compaction(Compaction),
+    /// What became of a session that a call of this one started.
+    Report(Report),
 }
+
+/// `entry` is the last one of the child that this covers, and `text` what it said last.
+pub struct Report { pub session: i64, pub entry: i64, pub task: String, pub ended: Ended, pub text: String }
+
+pub enum Ended { Done, Stopped, Failed(String), Interrupted }
 
 pub enum Compaction {
     /// Text built by fi. Any provider can read it.
@@ -426,6 +433,7 @@ create table session (
   tools          text    not null,
   head           integer references entry(id),
   machine        integer references machine(id),  -- where it was stored first
+  called_by      integer references entry(id) on delete set null,  -- the entry with the call that started it
   unique (origin, imported_id)
 ) strict;
 
@@ -531,6 +539,7 @@ create index session_cwd on session(cwd, last_active_at);
 create index session_head on session(head);
 create index session_machine on session(machine);
 create index session_parent on session(parent);
+create index session_called_by on session(called_by);
 create index entry_session on entry(session);
 create index entry_parent on entry(parent);
 create index entry_git_commit on entry(git_commit);
@@ -559,6 +568,10 @@ where r.input is not null or r.reported_cost is not null;
 ```
 
 **Tree.** `head` is the active leaf, and branching means pointing `head` at an older entry. If that entry holds calls, they are answered as after a kill. Context is a recursive query from `head` through `parent`, stopping at the first `Compaction`. Compacted entries stay in the database.
+
+**Children.** A call can start another session, its child: `called_by` names the entry with that call. `parent` could not, since it also means a fork and does not say which branch made the call. Lists of sessions and `fi -c` leave children out, the cost of a session includes all those below it, and `fi rm` deletes them too.
+
+A parent is owed a `Report` for each child that is not in use and has entries after the last report about it. Both the call and that report count only when they are on the way from the head to the first entry, so each branch hears once of each end of its own children. All of it is computed from the store, so a crash neither loses a report nor repeats one. A child is `Done` when its model had nothing left to do and it is itself owed nothing. The store knows no other ending than `Interrupted`: only the process that ran the child can say that it was stopped or why it failed. Nothing in fi starts a child yet.
 
 **Projects.** A project is known by its places: the main directory of its repository, which all worktrees share, and its remote `origin` as `host/owner/repo`. The main directory is the parent of git's common directory when that is named `.git`, else the common directory itself, as for a submodule or a bare repository. Without git, the place is the working directory. When a session starts:
 
@@ -714,11 +727,12 @@ Built from the original entries every time, never from an earlier view, so repea
 - Every user message and all visible assistant text, verbatim, each with its entry number (`#1253`).
 - One line per tool call: name, shortened input, and whether it failed.
 - When compacting between tool calls, the results still to be read. An image among them is replaced by a line that says to call the tool again.
+- The reports of children: the first line only, once the model has answered them. The header lists the children, since the results that had their numbers are removed.
 
 Limit: 160 KiB, or `compaction.limit` taken as bytes when that is smaller, so that a low limit does not compact again at once. When not everything fits, room goes in this order, each from the newest back:
 
 1. The first user message, which is always there, then the last one.
-2. The results still to be read.
+2. The results still to be read, and the reports.
 3. The other user messages.
 4. Assistant text and tool calls.
 
