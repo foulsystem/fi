@@ -671,7 +671,7 @@ fn listing() -> String {
             json!({
                 "type": "model", "id": id, "display_name": name,
                 "created_at": "2026-01-01T00:00:00Z",
-                "max_input_tokens": 200_000_i32, "max_tokens": 128_000_i32,
+                "max_input_tokens": 100_000_i32, "max_tokens": 128_000_i32,
                 "lifecycle": "active",
                 "capabilities": capabilities,
             })
@@ -710,7 +710,7 @@ fn a_model_chosen_while_fi_works_answers_from_the_next_prompt_on() {
     // The first response took few tokens, which are said as one thousand.
     terminal.shows("Haiku from the next prompt on: it has to write about 1k tokens");
     // It has no cache yet, so the lower limit counts.
-    terminal.shows("/100k");
+    terminal.shows("/75k");
     fs::write(sandbox.work.join("release"), "").unwrap();
     let request = sandbox.api.request();
     assert_eq!(model(&request), "claude-opus-5-6");
@@ -720,7 +720,7 @@ fn a_model_chosen_while_fi_works_answers_from_the_next_prompt_on() {
     let request = ask(&sandbox, &mut terminal, "more", cached(&done(), 9000));
     assert_eq!(model(&request), "claude-haiku-5-5");
     // 90% of its window, which is under the configured limit.
-    terminal.shows("/180k");
+    terminal.shows("/90k");
     settle(&terminal);
     // Each has a cache of its own, which holds what it was last asked.
     for (name, said) in [
@@ -755,7 +755,7 @@ fn a_switch_to_a_model_without_a_cache_compacts_from_the_idle_limit() {
     settle(&terminal);
     // Its cache holds the context, so only the other limit counts.
     ask(&sandbox, &mut terminal, "on", cached(&done(), 30_000));
-    terminal.shows("/200k (auto) cache 5m");
+    terminal.shows("/150k (auto) cache 5m");
     settle(&terminal);
     assert!(!sandbox.entries().contains("\"compaction\""));
 
@@ -768,7 +768,7 @@ fn a_switch_to_a_model_without_a_cache_compacts_from_the_idle_limit() {
     terminal.shows("/20k (auto)");
     let request = ask(&sandbox, &mut terminal, "more", cached(&done(), 500));
     assert_eq!(model(&request), "claude-haiku-5-5");
-    terminal.shows("/180k (auto) cache 5m");
+    terminal.shows("/90k (auto) cache 5m");
     settle(&terminal);
     assert!(sandbox.entries().contains("\"compaction\""));
     terminal.type_in("\u{4}");
