@@ -178,6 +178,11 @@ impl App {
         self.transcript.push(Body::Notice(notice.into()));
     }
 
+    /// Shows what went wrong in the conversation.
+    pub(crate) fn fail(&mut self, error: String) {
+        self.transcript.push(Body::Error(error));
+    }
+
     /// Folds the turn, if it has something to hide.
     fn fold(&mut self, turn: &Turn, now: Instant) {
         let blocks = self.transcript.blocks();
@@ -224,7 +229,7 @@ impl App {
             }
             Update::Footer(footer) => self.footer = footer,
             Update::Notice(notice) => self.notice(notice),
-            Update::Error(error) => self.transcript.push(Body::Error(error)),
+            Update::Error(error) => self.fail(error),
             Update::Restore(text) => {
                 self.close_menu();
                 self.prompt.prepend(&clean(&text));
