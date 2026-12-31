@@ -10,7 +10,7 @@ use std::{fs, path::Path, process::Command, thread, time::Duration};
 use serde_json::{Value, json};
 
 use super::{
-    Sandbox, done, finish, grows, import, last_message, model, nu,
+    Sandbox, done, failed, finish, grows, import, last_message, model, nu,
     pty::{Terminal, wait_for},
     read_a, response, result, texts, thirty_lines,
 };
@@ -23,13 +23,6 @@ fn settle(terminal: &Terminal) {
     // What was just typed may not have been read yet.
     thread::sleep(Duration::from_millis(100));
     wait_for(|| terminal.quiet() > QUIET);
-}
-
-/// A response that fails.
-fn failed() -> String {
-    "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\
-     \"message\":\"boom\"}}\n\n"
-        .to_owned()
 }
 
 #[test]

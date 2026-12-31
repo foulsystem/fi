@@ -1,6 +1,9 @@
 # Settings of cargo-mutants, for `just mutants`.
 test_tool = "nextest"
 additional_cargo_args = ["--locked"]
+all_features = true
+# Built only without a feature.
+exclude_globs = ["apps/fi/src/subagents/absent.rs"]
 output = "target/mutants"
 # In seconds. A mutant that hangs its test counts as noticed.
 minimum_test_timeout = 60

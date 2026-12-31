@@ -158,6 +158,14 @@ mod tests {
                 r#"{"task": "a", "session": 3, "cwd": "b"}"#,
                 "session 3 keeps its directory",
             ),
+            (
+                r#"{"task": "a", "session": 3, "model": "m"}"#,
+                "session 3 keeps its directory",
+            ),
+            (
+                r#"{"task": "a", "session": 3, "effort": "low"}"#,
+                "session 3 keeps its directory",
+            ),
         ] {
             let refused = parsed(input).unwrap_err();
             assert!(refused.contains(why), "{input}: {refused}");

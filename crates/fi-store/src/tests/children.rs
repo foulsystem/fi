@@ -63,6 +63,7 @@ fn a_child_is_reported_each_time_it_ends_and_not_while_it_works() {
     assert_eq!(told(&scratch, &mut parent), [], "it is in use");
 
     let (id, entry) = (asked.id(), asked.head().unwrap().unwrap());
+    let known = scratch.store().report(parent.id(), id).unwrap();
     drop(asked);
     let report = Report {
         session: id,
@@ -71,8 +72,10 @@ fn a_child_is_reported_each_time_it_ends_and_not_while_it_works() {
         ended: Ended::Done,
         text: "Found.".to_owned(),
     };
+    assert_eq!(known.as_ref(), Some(&report), "the caller knows it ended");
     assert_eq!(told(&scratch, &mut parent), slice::from_ref(&report));
     assert_eq!(told(&scratch, &mut parent), []);
+    assert_eq!(scratch.store().report(parent.id(), id).unwrap(), None);
 
     let mut resumed = scratch.resume(id).unwrap();
     resumed.append(&text("more")).unwrap();

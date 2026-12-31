@@ -36,7 +36,7 @@ pub(crate) fn headers(session: Uuid) -> [(&'static str, String); 7] {
         ("user-agent", user_agent()),
         ("x-app", "cli".to_owned()),
         ("x-claude-code-session-id", session.to_string()),
-        // fi has no subagent and no auxiliary call.
+        // Children too: each is a session, and this only says that it is no auxiliary call.
         ("x-claude-code-request-class", "main".to_owned()),
         ("x-claude-1p-request-class", "main".to_owned()),
     ]

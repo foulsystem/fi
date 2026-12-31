@@ -135,6 +135,21 @@ fn a_try_says_which_fi_made_it() {
 }
 
 #[test]
+fn a_session_knows_the_model_it_last_asked_for() {
+    let scratch = Scratch::new("asked-model");
+    let mut session = scratch.session();
+    assert_eq!(session.asked_model().unwrap(), None);
+    for model in ["a", "b"] {
+        let asked = Try {
+            model: model.to_owned(),
+            ..made(Ok(Stop::Done))
+        };
+        session.tries(&[asked], false).unwrap();
+        assert_eq!(session.asked_model().unwrap().as_deref(), Some(model));
+    }
+}
+
+#[test]
 fn without_a_reply_no_try_has_an_entry() {
     let scratch = Scratch::new("tries-alone");
     let mut session = scratch.session();

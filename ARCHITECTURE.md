@@ -931,14 +931,14 @@ An extension is a struct of optional functions. fi skips those that are `None`:
 
 A child is a session that works for another one, its parent. `fi-subagents` runs them, above `fi-runtime`, which does not know of it: its `delegate` is a tool of an [extension](#extensions). The Cargo feature `subagents` builds it in, and `extensions/subagents.toml` turns it on. Both are off by default. The UI does not have it yet, whatever the setting. What is [stored](#storage) does not depend on either, so every fi opens a session that has children.
 
-**`delegate`** starts a child for a `task` and returns its number at once. With `session`, the task goes to a child of the caller instead, while it works or after it ended. The rest is optional: `cwd`, `model` and `effort`, by default those of the parent. A child is never in fast mode, and never asks about trust: what is undecided is not used, and the result of the call says so.
+**`delegate`** starts a child for a `task` and returns its number at once. With `session`, the task goes to a child of the caller instead, while it works or after it ended. The rest is optional: `cwd`, `model` and `effort`, by default those of the parent. A child is never in fast mode, and never asks about trust: it has what its root has, also for this time. What is undecided is not used, and the result of the call says so.
 
 **Contract.** An `Agent` opens a child, new or stored, and a `Child` works on a message until nothing is left to do. Each step is stored before the next, and after a cancel nothing is left running. `Local` runs a child as a session of fi. The same tests check it and a second, minimal agent. An implementation runs one child and nothing more: the rest is common to all.
 
 **One task runs all children**, at every level, and the tool asks it over a channel, so nothing is behind a lock:
 
 - A child ends when its model is done and none of its own children is left. Until then their reports wake it. Any other ending stops the children below it.
-- Its report wakes the parent only while the prompt of the parent runs. After a cancel or an error it goes with the next message, so that nothing restarts what was stopped.
+- Its report wakes the parent only while the prompt of the parent runs. After a cancel or an error it goes with the next message, so that nothing restarts what was stopped. `fi -c` without a prompt goes on with the reports that wait.
 - At most 16 children of one root are unfinished at once, those that wait for their own included. One more is refused, not queued, so nothing can deadlock, and a chain that only delegates ends too.
 - `fi "…"` returns once no child is left. A signal stops them all, and waits for their commands to end.
 

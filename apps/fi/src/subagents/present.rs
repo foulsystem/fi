@@ -42,7 +42,11 @@ pub(crate) fn run(
 ) -> Result<(), FiError> {
     let store = open_store(&place.data)?;
     let seed = Arc::new(Seed {
-        place: place.moved(place.cwd.clone())?,
+        place: Place {
+            // An answer for this time holds for the children too.
+            trust: place.trust.clone(),
+            ..place.moved(place.cwd.clone())?
+        },
         provider,
         configured,
         limits,
@@ -81,7 +85,7 @@ impl Seed {
         }
         let limits = capped(self.limits, &store, &kept.model)?;
         let place = self.place.moved(new.cwd)?;
-        let (trust, untrusted) = trusted(&place)?;
+        let (trust, untrusted) = self.trusted(&place)?;
         let workspace = place.workspace();
         let (session, loaded) = place
             .start(store, &workspace, &trust, kept.effort, Some(new.call))
@@ -136,6 +140,27 @@ impl Seed {
         provider.set_fast(false);
         provider
     }
+
+    /// What the user trusts, and what is not used in `place` since they have not decided about it: a
+    /// child asks nothing.
+    fn trusted(&self, place: &Place) -> Result<(Trust, Option<String>), Failed> {
+        let path = place.user.join(trust::FILE);
+        let home = config::home();
+        let mut trust: Trust = match self.place.trust {
+            Some(ref trust) => trust.clone(),
+            None => trust::load(&path, home.as_deref())?,
+        };
+        let skills = skill_places(&place.user);
+        let Some(undecided) = fi_runtime::undecided(&place.cwd, &skills, &trust) else {
+            return Ok((trust, None));
+        };
+        let mut said: Vec<u8> = Vec::new();
+        let nobody = None::<io::Empty>;
+        let home: Option<&Path> = home.as_deref();
+        trust::settle(&mut trust, &undecided, &path, home, nobody, &mut said)?;
+        let said = String::from_utf8_lossy(&said).trim_end().to_owned();
+        Ok((trust, Some(said)))
+    }
 }
 
 /// Refuses a `model` that is not in the catalog, when there is one: its names are all that the model
@@ -148,22 +173,4 @@ fn known(store: &Store, model: &str) -> Result<(), Failed> {
     let names: Vec<&str> = models.iter().map(|listed| listed.id.as_str()).collect();
     let why = format!("no model {model}: there are {}", names.join(", "));
     Err(Refused(why).into())
-}
-
-/// What the user trusts, and what is not used in `place` since they have not decided about it: a
-/// child asks nothing.
-fn trusted(place: &Place) -> Result<(Trust, Option<String>), Failed> {
-    let path = place.user.join(trust::FILE);
-    let home = config::home();
-    let mut trust: Trust = trust::load(&path, home.as_deref())?;
-    let skills = skill_places(&place.user);
-    let Some(undecided) = fi_runtime::undecided(&place.cwd, &skills, &trust) else {
-        return Ok((trust, None));
-    };
-    let mut said: Vec<u8> = Vec::new();
-    let nobody = None::<io::Empty>;
-    let home: Option<&Path> = home.as_deref();
-    trust::settle(&mut trust, &undecided, &path, home, nobody, &mut said)?;
-    let said = String::from_utf8_lossy(&said).trim_end().to_owned();
-    Ok((trust, Some(said)))
 }

@@ -41,13 +41,13 @@ pub enum TrustError {
 }
 
 /// What the user decided about directories and all that is below them.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Trust {
     entries: Vec<(Pattern, bool)>,
 }
 
 /// The directories an entry names, by their real paths.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum Pattern {
     Plain(PathBuf),
     Wildcard(GlobMatcher),

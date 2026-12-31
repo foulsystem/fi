@@ -15,6 +15,7 @@ use crate::contract::{Agent, BoxFuture, Child, Open, Opened, Refused};
 
 /// Runs children as sessions of fi. It reads no configuration: `make` opens the session, with all
 /// that a prompt needs.
+#[derive(Debug)]
 pub struct Local<M> {
     make: M,
 }
@@ -23,12 +24,6 @@ impl<M> Local<M> {
     /// Children that `make` opens.
     pub const fn new(make: M) -> Self {
         Self { make }
-    }
-}
-
-impl<M> fmt::Debug for Local<M> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.debug_struct("Local").finish_non_exhaustive()
     }
 }
 
@@ -53,7 +48,7 @@ impl<M, F, P> Agent for Local<M>
 where
     M: Fn(Open) -> F + Send + Sync,
     F: Future<Output = Result<Made<P>, Refused>> + Send + 'static,
-    P: Provider + Send + Sync + 'static,
+    P: Provider + fmt::Debug + Send + Sync + 'static,
 {
     fn open(&self, open: Open) -> BoxFuture<'_, Result<Opened, Refused>> {
         let made = (self.make)(open);
@@ -68,7 +63,7 @@ where
     }
 }
 
-impl<P: Provider + Send + Sync> Child for Made<P> {
+impl<P: Provider + fmt::Debug + Send + Sync> Child for Made<P> {
     fn session(&self) -> i64 {
         self.session.id()
     }

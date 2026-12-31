@@ -571,6 +571,11 @@ impl Place {
         Ok((Adoption { system, specs }, loaded))
     }
 
+    /// Whether `session` was not told of all that its children did, as when fi ended before them.
+    fn owes(&self, session: &Session) -> Result<bool, FiError> {
+        Ok(self.subagents.is_some() && !open_store(&self.data)?.owed(session.id())?.is_empty())
+    }
+
     fn toolbox(
         &self,
         session: &Session,
@@ -868,7 +873,9 @@ async fn carry_on(
 ) -> Result<bool, FiError> {
     let from = stored.from;
     let go_on = match fi_runtime::resume(session, from, stored.effort) {
-        Err(ResumeError::Nothing) if stored.asked_next => {
+        Err(ResumeError::Nothing)
+            if stored.asked_next || (from.is_none() && place.owes(session)?) =>
+        {
             if from.is_some() {
                 session.branch(from)?;
             }
