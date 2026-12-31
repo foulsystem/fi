@@ -440,12 +440,16 @@ impl App {
             Event::Refused {
                 category,
                 explanation,
+                busy,
             } => {
                 let category = category.as_deref().unwrap_or("no category");
                 self.notice(match explanation {
                     Some(explanation) => format!("declined ({category}): {explanation}"),
                     None => format!("declined ({category})"),
                 });
+                if let Some(busy) = busy {
+                    self.notice(format!("{busy} would go on, but is too busy"));
+                }
             }
         }
     }

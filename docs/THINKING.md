@@ -346,6 +346,7 @@ Decided on 2026-12-31, from the [documentation](https://platform.claude.com/docs
 - **On every request, with a key or a login.** The API then sends later turns straight to the model that answered, for about an hour. Tried live with a login: it takes the field on Opus 5.6 and Sonnet 5.6, after a change of effort, on a refresh, and on Opus 4.8, which has no fallback models. The cache is still read.
 - **What it does not do.** On Opus 5.6 and Sonnet 5.6, refusals in `general_harms` and `reasoning_extraction` never fall back. The first turn of another model writes the prompt to its own cache, less what the API credits.
 - **Whether a refusal is billed** is in no field. fi follows the [pricing page](https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback/pricing): always after some output, else by category. That list can change.
+- **A declined prompt stays in the context**, though the API may then decline every later one: it can come after many calls whose work is worth keeping. fi says how to go back or change the model instead.
 
 ## Lines already shown
 
@@ -890,7 +891,7 @@ Asked by you on 2026-12-28. The repository of Claude Code (`83819c4`) holds its 
 | Skills with Windows line endings lost their header (2.1.333) | in the tests of step 9 |
 | A session killed in the middle of a call ran it again | the call gets `interrupted, outcome unknown` |
 
-The SDK is the one fi uses, 0.5.0, the latest. A stream that sends nothing for 5 minutes fails, by its documentation. A refusal comes with a category and an explanation, which fi does not show yet.
+The SDK is the one fi uses, 0.5.0, the latest. A stream that sends nothing for 5 minutes fails, by its documentation. A refusal comes with a category and an explanation, which fi shows.
 
 **Effort.** Anthropic recommends starting with `medium` on Opus 5.6, which is also the default of the API and of Claude Code. fi asked for `high` and now asks for `medium`, as you decided. The comparison checks that the quality holds.
 

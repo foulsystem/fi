@@ -61,12 +61,16 @@ impl Screen {
             Event::Refused {
                 category,
                 explanation,
+                busy,
             } => {
                 self.end_line()?;
                 let category = category.as_deref().unwrap_or("no category");
                 match explanation {
                     Some(explanation) => eprintln!("declined ({category}): {explanation}"),
                     None => eprintln!("declined ({category})"),
+                }
+                if let Some(busy) = busy {
+                    eprintln!("{busy} would go on, but is too busy");
                 }
             }
         }

@@ -712,6 +712,7 @@ async fn a_refusal_is_told_and_left_out_of_later_requests() {
                 if let Event::Refused {
                     ref category,
                     ref explanation,
+                    busy: None,
                 } = *event
                 {
                     Some((category.clone(), explanation.clone()))

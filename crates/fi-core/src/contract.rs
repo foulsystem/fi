@@ -228,6 +228,8 @@ pub enum Event {
         category: Option<String>,
         /// Its explanation, which is not stable text.
         explanation: Option<String>,
+        /// The model that would have gone on, had it not been too busy.
+        busy: Option<String>,
     },
 }
 
