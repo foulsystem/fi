@@ -68,25 +68,28 @@ const FI: &str = env!("CARGO_PKG_VERSION");
 const START: &str = "pragma busy_timeout = 30000";
 
 /// From the head of a session back to its last compaction, oldest first.
+///
+/// The path holds no body, here and in [`HISTORY`]: SQLite would copy each one into the path, then
+/// again to sort them.
 const CONTEXT: &str = "
-with recursive path(id, parent, kind, body) as (
-  select e.id, e.parent, e.kind, e.body from session s join entry e on e.id = s.head where s.id = $1
+with recursive path(id, parent, kind) as (
+  select e.id, e.parent, e.kind from session s join entry e on e.id = s.head where s.id = $1
   union all
-  select e.id, e.parent, e.kind, e.body from path p join entry e on e.id = p.parent where p.kind <> 'compaction'
-) select kind, body from path order by id
+  select e.id, e.parent, e.kind from path p join entry e on e.id = p.parent where p.kind <> 'compaction'
+) select kind, body from entry where id in (select id from path) order by id
 ";
 
 /// From an entry of a session, or from its head, back to its first, or to the one after `?3`.
 /// Oldest first.
 const HISTORY: &str = "
-with recursive path(id, parent, created_at, kind, body) as (
-  select e.id, e.parent, e.created_at, e.kind, e.body from session s
+with recursive path(id, parent) as (
+  select e.id, e.parent from session s
   join entry e on e.id = coalesce(?2, s.head) and e.session = s.id
   where s.id = ?1 and e.id > coalesce(?3, 0)
   union all
-  select e.id, e.parent, e.created_at, e.kind, e.body from path p join entry e on e.id = p.parent
+  select e.id, e.parent from path p join entry e on e.id = p.parent
   where e.id > coalesce(?3, 0)
-) select id, parent, created_at, kind, body from path order by id
+) select id, parent, created_at, kind, body from entry where id in (select id from path) order by id
 ";
 
 /// Every entry of a session.

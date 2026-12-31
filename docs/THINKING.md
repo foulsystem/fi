@@ -585,6 +585,35 @@ Measured on 2026-12-28 on a database of 490 MB, 200 sessions of 600 entries: del
 
 **Deleted text stays in the file without `VACUUM`.** `secure_delete` overwrites what is deleted, but not the copies that SQLite leaves in its pages when it moves entries. On 300 random databases, 258 still held text of the deleted session; with `secure_delete` on from the start, 2; with `VACUUM`, none. It takes 1.8 s on 490 MB, and other processes wait meanwhile, so fi waits up to 30 s for the database instead of 5.
 
+## Speed of the database
+
+You asked on 2026-12-31 to optimise SQLite and the code around it. Measured through fi's own code, built for release, on a copy of your database: 656 MB, 553 sessions, 242,494 entries, SQLite 3.54.1 as linked. Each figure is a median.
+
+**The path holds no body.** The recursive queries of the context and of the history carried the body of each entry along the path. SQLite copied it into the table of the recursion, then again to sort the rows. They now collect ids, and read the bodies by id afterwards. Both gave the same rows in the same order for all 553 sessions, with and without a first or a last entry: 3,138 comparisons.
+
+| Read | Before | After |
+|---|---|---|
+| Context of a session never compacted: 12,435 entries, 30 MB | 71.8 ms | 36.5 ms |
+| Its whole history | 72.8 ms | 36.6 ms |
+| History of a session compacted often: 894 entries on its path, 20 MB | 50.0 ms | 14.8 ms |
+| Context of that session: 24 entries | 0.32 ms | 0.24 ms |
+
+Of the 36.5 ms that are left, SQLite takes 10, parsing the JSON 18, and writing the kind before each body, to parse it, 3.6.
+
+**Nothing else was worth its cost.** Each was tried alone, on the same copy:
+
+| Change | Gain | Why not |
+|---|---|---|
+| `synchronous = normal` | an append 77 → 52 µs, a turn of 20 calls and its 83 commits 6.1 → 5.0 ms | a power cut can lose the last commits, for 1 ms before a request that takes seconds |
+| `mmap_size` of 2 GB | the history of 30 MB 37 → 32 ms | an error of the disk becomes a signal that ends fi |
+| `cache_size` of 64 MB | the same history 37 → 34 ms | each connection may keep that much, and each child has one |
+| `analyze`, 50 ms | the cost 0.69 → 0.47 ms, the sessions below 0.25 → 0.05 ms, nothing else | the plans would depend on what each database holds |
+| `vacuum`, 1.4 s | none: no page is free, and a vacuumed copy is as large | of the 591 MB of entries, 80 MB are unused inside pages, before and after |
+| An index on the session and kind of entries | what the cache holds of the long session, 3.8 ms, asked when the model changes | a second index to write at each append |
+| An entry parsed without the copy of its body | 3.6 of 36.5 ms | a deserializer written by hand |
+
+The other reads take less than 1 ms: opening the database 0.1 to 0.4, the cost and the quota of the footer 0.7 each, a search 0.3 to 0.6, the sessions below 0.25, a log from its last entry on 0.02. The children of the long session take 6.6 ms, read when it is compacted or shown from outside.
+
 ## pi extensions
 
 You asked on 2026-12-27 to support as much of pi's ecosystem as possible. The earlier plan ran tools only and came last.
