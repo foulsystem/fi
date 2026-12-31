@@ -1006,6 +1006,8 @@ fi runs commands with the user's rights and does not ask. Isolation belongs to a
 
 It looks and behaves like pi in fullscreen: the conversation scrolls, the prompt and the footer stay in place, with pi's keys and the colours of its dark theme. `fi-tui` only draws and reads keys. Two channels connect it to `fi`, and it knows no session, provider or file. When it ends, the conversation is printed to the normal screen.
 
+fi takes the mouse, so the terminal has no selection of its own. A drag copies when the button is released, and Cmd+C copies it again where the terminal passes that key on. Ctrl+Z stops fi until `fg`; the commands it runs go on, as each has its own process group.
+
 The footer shows what the session cost: `$0.42`, `$0.42+` when the price of some requests is not known, or `$?` when that of none is. ` (sub)` follows with a login: the subscription pays, so the amount is what the API would charge.
 
 As in pi, a new session says which files of instructions, skills and extensions it loaded, and a call that opens a `SKILL.md` or instructions has the title `[skill] <name>` or `[context] <path>`. Both are only shown, not stored. A `nu` command keeps its title after that of the skill, which is guessed from its text.

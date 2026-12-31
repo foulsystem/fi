@@ -50,6 +50,8 @@ pub(crate) enum Effect {
     Copy(String),
     /// Open the editor on the text.
     Edit(String),
+    /// Stop fi until the shell continues it.
+    Suspend,
 }
 
 /// A part of the conversation that the mouse marks.
@@ -571,6 +573,16 @@ impl App {
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let cleared = self.cleared.take();
         let escaped = self.escaped.take();
+        if key.code == KeyCode::Char('z') && control {
+            return vec![Effect::Suspend];
+        }
+        // A shortcut that the terminal has no use for is not text.
+        if matches!(key.code, KeyCode::Char(_)) && key.modifiers.contains(KeyModifiers::SUPER) {
+            return match key.code {
+                KeyCode::Char('c') => self.copy_selection(now),
+                _ => Vec::new(),
+            };
+        }
         if self.review.is_some() {
             self.review_key(key);
             return Vec::new();
@@ -861,6 +873,19 @@ impl App {
         vec![Effect::Command(Command::Effort(effort))]
     }
 
+    /// Copies what the mouse marks. Without text, the clipboard keeps what it has.
+    fn copy_selection(&mut self, now: Instant) -> Vec<Effect> {
+        let Some(selection) = self.selection.filter(|selection| !selection.is_empty()) else {
+            return Vec::new();
+        };
+        let (from, to) = selection.ends();
+        let text = self.transcript.text(from, to, now);
+        if text.is_empty() {
+            return Vec::new();
+        }
+        vec![Effect::Copy(text)]
+    }
+
     fn copy_answer(&mut self) -> Vec<Effect> {
         let mut blocks = self.transcript.blocks().iter().rev();
         let answer = blocks.find_map(|block| match block.body {
@@ -1040,9 +1065,7 @@ impl App {
                 if let Some(selection) = self.selection.as_mut() {
                     selection.dragged = false;
                 }
-                let (from, to) = selection.ends();
-                let text = self.transcript.text(from, to, now);
-                return vec![Effect::Copy(text)];
+                return self.copy_selection(now);
             }
             MouseEventKind::Down(_)
             | MouseEventKind::Drag(_)
