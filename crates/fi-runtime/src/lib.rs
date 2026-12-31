@@ -31,7 +31,9 @@ use fi_extension::Extensions;
 use fi_store::{Record, Session, Store, StoreError};
 use tracing::{Instrument as _, field, info_span};
 
-pub use compact::{Limits, Sent, compact, context_tokens, last_sent, requested};
+pub use compact::{
+    Answered, Limits, Sent, compact, context_tokens, last_answered, last_sent, requested,
+};
 pub use extended::Extended;
 pub use fi_nu::{Cell, NuError, Table, TableError};
 pub use git::{Changed, Hunk, Kind, Line, Review, ReviewError, Sign, Workspace, remote_of};

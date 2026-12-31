@@ -755,7 +755,7 @@ fn a_switch_to_a_model_without_a_cache_compacts_from_the_idle_limit() {
     settle(&terminal);
     // Its cache holds the context, so only the other limit counts.
     ask(&sandbox, &mut terminal, "on", cached(&done(), 30_000));
-    terminal.shows("/200k (auto) cache 60m");
+    terminal.shows("/200k (auto) cache 5m");
     settle(&terminal);
     assert!(!sandbox.entries().contains("\"compaction\""));
 
@@ -768,7 +768,7 @@ fn a_switch_to_a_model_without_a_cache_compacts_from_the_idle_limit() {
     terminal.shows("/20k (auto)");
     let request = ask(&sandbox, &mut terminal, "more", cached(&done(), 500));
     assert_eq!(model(&request), "claude-haiku-5-5");
-    terminal.shows("/180k (auto) cache 60m");
+    terminal.shows("/180k (auto) cache 5m");
     settle(&terminal);
     assert!(sandbox.entries().contains("\"compaction\""));
     terminal.type_in("\u{4}");

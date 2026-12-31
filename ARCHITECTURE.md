@@ -165,7 +165,7 @@ idle_limit = 100000          # tokens, for a model whose cache is cold
 skip_shown = true            # leave out the lines the model has already seen
 
 [anthropic]
-cache = "1h"                 # or "5m", cheaper for short sessions
+cache = "5m"                 # or "1h". Without it, 5m in the UI and 1h with one prompt per process
 
 [log]
 level = "info"
@@ -247,7 +247,7 @@ Everything goes to one JSON Lines file per day (UTC), `~/.local/state/fi/log/`, 
 
 | Metric | Labels |
 |---|---|
-| `fi_tokens_total` | `model`, `kind` (`input`, `output`, `cache_read`, `cache_write`), `purpose` (`turn`, `btw`, `web`, `compaction`) |
+| `fi_tokens_total` | `model`, `kind` (`input`, `output`, `cache_read`, `cache_write`), `purpose` (`turn`, `btw`, `refresh`, `web`, `compaction`) |
 | `fi_turn_seconds`, `fi_first_token_seconds` | `model` |
 | `fi_tool_seconds`, `fi_tool_output_bytes` | `tool` |
 | `fi_tool_calls_total` | `tool`, `failed` |
@@ -448,7 +448,8 @@ create table entry (
 create table request (
   id                integer primary key,
   session           integer not null references session(id),
-  entry             integer references entry(id),  -- the response, null when there is none
+  entry             integer references entry(id),  -- the response, null when there is none; for a
+                                                   -- refresh, that of the request it repeats
   purpose           text    not null,              -- as the label of the metric
   provider          text    not null,
   subscription      integer not null,              -- 1 when sent with a login
@@ -616,7 +617,8 @@ All of this section lives in `fi-anthropic`. No other crate knows a Claude heade
 Reading a token from the cache costs 5% of its price on Opus and Sonnet 5.6, so nearly all of a long session's input should be read from it. A request can only read what an earlier one sent, byte for byte, from the start.
 
 - **Three breakpoints.** The top-level `cache_control` moves forward with the conversation. One after the tools is shared by all sessions of a model, and one after the system prompt by those with the same prompt, so a new or a compacted session does not write them again.
-- **Kept for 1 hour** (`anthropic.cache`). Writing costs 2x instead of 1.25x, but waiting for the user or for a long command does not lose the cache.
+- **Kept for 5 minutes in the UI, and refreshed.** Writing for 5 minutes costs 1.25x instead of 2x for 1 hour. 15 seconds before the cache is lost, while a command runs or the user thinks, fi sends the last request again with `max_tokens: 0`: that reads the cache and gives no response. After 6 of them, about 33 minutes, or one that failed, the cache is left to expire. Opening a session refreshes nothing until its first response. Each refresh is a row of `request` that names the response whose request it repeats, so a compaction and a branch leave it behind.
+- **Kept for 1 hour otherwise**: the tools and the system prompt, always, and the conversation with one prompt per process, where nothing is left to refresh it. `anthropic.cache` sets the lifetime of the conversation for both; `"1h"` refreshes nothing. fi counts with the lifetime of the process that runs, so a session that goes from one kind to the other may compact from the wrong limit once.
 - **Nothing varies during a session** except `messages` and `diagnostics`: same model, `max_tokens`, betas, effort at the top level, `system` and `tools`. The system prompt holds no date. The exception is a change of effort on a model that only takes it at the top level.
 - **Every request names the previous response** in `diagnostics`. When Anthropic answers that the start of the request changed, fi prints it. Since fi is append-only, that is a bug, except after a change of model.
 - **Every prompt ends with its token counts**, cached ones apart.
@@ -674,7 +676,7 @@ Runs after `Results` or before a new `User`, when the last response's input + ca
 | `vcc` (default) | fi builds a view from the stored entries: no model call, any provider |
 | `provider` | the provider writes a summary; for Anthropic, beta `compact-2026-09-04`. Needs a `compact` method on `Provider`, added in step 16 |
 
-**After a pause, or for another model.** Each model has its own cache. When a new prompt goes to a model whose cache has expired, or that got no request since the last compaction, the whole context must be written again at full price. fi then compacts from `compaction.idle_limit` instead, because the smaller view is what gets written. The lifetime counts from the start of the last request to that model, not from its end. On a model that only takes the effort at the top level, a request at another effort does not count either: `Provider::cache_needs_same_effort` says so.
+**After a pause, or for another model.** Each model has its own cache. When a new prompt goes to a model whose cache has expired, or that got no request since the last compaction, the whole context must be written again at full price. fi then compacts from `compaction.idle_limit` instead, because the smaller view is what gets written. The lifetime counts from the start of the last request to that model, or of its last refresh, not from its end. On a model that only takes the effort at the top level, a request at another effort does not count either: `Provider::cache_needs_same_effort` says so.
 
 An `Effort` entry with the current effort follows every compaction, since the context starts there.
 

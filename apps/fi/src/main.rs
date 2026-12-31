@@ -32,7 +32,7 @@ use clap::{
     CommandFactory as _, Parser, Subcommand, builder::NonEmptyStringValueParser, error::ErrorKind,
 };
 use fi::log::{self, Level, Log, LogError};
-use fi_anthropic::{Anthropic, AnthropicError, Login, LoginError, Method};
+use fi_anthropic::{Anthropic, AnthropicError, CacheLifetime, Login, LoginError, Method};
 use fi_core::{
     Catalog as _, Effort, Entry, Event, Journal as _, LoopError, Outcome, Provider as _, ToolSpec,
 };
@@ -596,12 +596,11 @@ async fn ask(target: Target) -> Result<ExitCode, FiError> {
     };
     let data = data_dir()?;
     // Before the store, so that a missing credential leaves no empty session.
-    let (provider, credential) = provider(
+    let (mut provider, credential) = provider(
         Login::at(&data),
         config.anthropic.credential,
         config.model.clone(),
     )?;
-    let mut provider = provider.with_cache(config.anthropic.cache);
     // A prompt is worth answering without its log.
     let log: Option<Log> = start_log(level)
         .inspect_err(|error| explain("warning", error))
@@ -644,20 +643,18 @@ async fn ask(target: Target) -> Result<ExitCode, FiError> {
     loaded.iter().for_each(warn_left_out);
     let toolbox = place.toolbox(&session, workspace, resumed)?;
     let ui = prompt.is_none() && terminals();
+    let cache = cache(&config, ui);
+    provider = provider.with_cache(cache);
     // Whether a resumed session has something to go on with. Last of what can fail before the
     // loop, since it is the first to write in the session.
-    let go_on = if resumed {
-        let stored = Stored {
-            adoption,
-            from,
-            effort: prompt.is_some().then_some(kept.effort),
-            ui,
-        };
-        carry_on(&place, &mut session, &toolbox, stored).await?
-    } else {
-        false
+    let stored = Stored {
+        adoption,
+        from,
+        effort: prompt.is_some().then_some(kept.effort),
+        ui,
     };
-    let limits = limits(&config);
+    let go_on = resumed && carry_on(&place, &mut session, &toolbox, stored).await?;
+    let limits = limits(&config, cache);
     let ended = if ui {
         let start = Interactive {
             place,
@@ -666,6 +663,7 @@ async fn ask(target: Target) -> Result<ExitCode, FiError> {
             session,
             toolbox,
             limits,
+            cache,
             effort: kept.effort,
             loaded,
             go_on,
@@ -729,13 +727,23 @@ fn specs() -> Result<Vec<ToolSpec>, FiError> {
         .map_err(FiError::Specs)
 }
 
-/// The limits of a prompt, as `config` says them.
-fn limits(config: &Config) -> Limits {
+/// How long a conversation is kept in the cache, as `config` says or else for the way fi is used:
+/// without the `ui`, nothing runs after the answer that could refresh a short one.
+fn cache(config: &Config, ui: bool) -> CacheLifetime {
+    config.anthropic.cache.unwrap_or(if ui {
+        CacheLifetime::FiveMinutes
+    } else {
+        CacheLifetime::OneHour
+    })
+}
+
+/// The limits of a prompt, as `config` says them, with a conversation kept in the cache for `cache`.
+fn limits(config: &Config, cache: CacheLifetime) -> Limits {
     Limits {
         turns: config.max_turns.get(),
         limit: config.compaction.limit.0,
         idle_limit: config.compaction.idle_limit.0,
-        cache_lifetime: config.anthropic.cache.duration(),
+        cache_lifetime: cache.duration(),
     }
 }
 

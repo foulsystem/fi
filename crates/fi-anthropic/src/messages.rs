@@ -12,14 +12,17 @@ mod retry;
 use std::time::Instant;
 
 use anthropic::{
-    StreamError,
+    Call, CallError, StreamError,
     types::beta::messages::{
         BetaContentBlockDelta, BetaMessage, BetaMessageStreamEvent, BetaStopReason,
         MessageCreateParams,
     },
 };
-use fi_core::{Event, Events, Failure, Provider, ProviderId, Request, ToolSpec, Try, Turn};
-use metrics::histogram;
+use fi_core::{
+    Effort, Event, Events, Failure, Provider, ProviderId, Request, Running, Stop, ToolSpec, Tries,
+    Try, Turn,
+};
+use metrics::{counter, histogram};
 use tokio::time::sleep;
 use tracing::{info, warn};
 use uuid::Uuid;
@@ -54,18 +57,12 @@ impl Provider for Anthropic {
         let mut retried: u32 = 0;
         let message = loop {
             let sent = {
-                // Both credentials are one provider, told apart by `subscription`.
-                let subscription = self.subscription();
-                let mut running =
-                    tries.start(ProviderId::new(ID), subscription, &self.model, effort);
+                let mut running = self.start(tries, effort);
                 let sent = self
                     .message(params.clone(), session, events, &mut running.record)
                     .await;
                 running.record.ended = match sent {
-                    Ok(ref message) => {
-                        response::stop(message.stop_reason.as_ref().map(BetaStopReason::as_str))
-                            .or(Err(Failure::Broken))
-                    }
+                    Ok(ref message) => ended(message),
                     Err(ref error) => Err(response::failure(error)),
                 };
                 sent
@@ -85,6 +82,71 @@ impl Provider for Anthropic {
 }
 
 impl Anthropic {
+    /// Keeps the prompt of `request`, which was sent before, in the cache for another lifetime. It
+    /// is sent again without asking for a response, which costs what reading the cache does. One
+    /// try: by the time of another, the cache may be lost, and would be written anew.
+    ///
+    /// # Errors
+    ///
+    /// When the request cannot be made, or fails.
+    pub async fn refresh(&self, request: Request<'_>) -> Result<(), AnthropicError> {
+        let session = request.preamble.session;
+        let mut running = self.start(request.tries, request::effort(&self.model, request.entries));
+        let record = &mut running.record;
+        let mut params = request::params(self.credential, &self.model, self.cache, request)?;
+        params.max_tokens = 0;
+        // The API refuses to stream a response without tokens.
+        let call = self.client.beta().messages().create(params);
+        let answered = self.signed(call, session).with_response().await;
+        let answer = answered.map_err(|error| {
+            let error = failed(error, record);
+            record.ended = Err(response::failure(&error));
+            error
+        })?;
+        let header = |name: &'static str| answer.headers().get(name)?.to_str().ok();
+        record.request_id = header("request-id").map(str::to_owned);
+        record.quota = response::quota(header);
+        response::announced(record, answer.body(), self.cache);
+        record.ended = ended(answer.body());
+        info!(request_id = record.request_id.as_deref(), "cache refreshed");
+        let used = record.tokens.unwrap_or_default();
+        for (kind, tokens) in [
+            ("input", used.input),
+            ("output", used.output),
+            ("cache_read", used.cache_read),
+            (
+                "cache_write",
+                used.cache_write_5m.saturating_add(used.cache_write_1h),
+            ),
+        ] {
+            counter!("fi_tokens_total", "model" => self.model.clone(), "kind" => kind, "purpose" => "refresh")
+                .increment(tokens);
+        }
+        Ok(())
+    }
+
+    /// Starts the record of a request.
+    fn start<'a>(&self, tries: &'a Tries, effort: Option<Effort>) -> Running<'a> {
+        // Both credentials are one provider, told apart by `subscription`.
+        tries.start(
+            ProviderId::new(ID),
+            self.subscription(),
+            &self.model,
+            effort,
+        )
+    }
+
+    /// `call` with the headers of the credential, and without the retries of the SDK.
+    fn signed<T>(&self, call: Call<T>, session: Uuid) -> Call<T> {
+        let mut call = call.max_retries(0);
+        if let Credential::Login = self.credential {
+            for (name, value) in claude_code::headers(session) {
+                call = call.header(name, value);
+            }
+        }
+        call
+    }
+
     /// One try: sends the request and reads the whole response. Puts in `record` what it learns
     /// on the way.
     async fn message(
@@ -95,25 +157,13 @@ impl Anthropic {
         record: &mut Try,
     ) -> Result<BetaMessage, AnthropicError> {
         // fi retries the whole turn itself: the SDK does not retry a response that broke off.
-        let mut call = self
-            .client
-            .beta()
-            .messages()
-            .create_stream(params)
-            .max_retries(0);
-        if let Credential::Login = self.credential {
-            for (name, value) in claude_code::headers(session) {
-                call = call.header(name, value);
-            }
-        }
+        let call = self.client.beta().messages().create_stream(params);
+        let call = self.signed(call, session);
         let mut start: Option<Instant> = Some(Instant::now());
-        let mut stream = call.accumulate().await.map_err(|error| {
-            let status: Option<u16> = error.status().map(|status| status.as_u16());
-            // Never the text of an error: the API may quote the request in it.
-            warn!(request_id = error.request_id(), status, "request failed");
-            record.request_id = error.request_id().map(str::to_owned);
-            AnthropicError::Request(error)
-        })?;
+        let mut stream = call
+            .accumulate()
+            .await
+            .map_err(|error| failed(error, record))?;
         info!(request_id = stream.request_id(), "response");
         let request_id: Option<String> = stream.request_id().map(str::to_owned);
         record.request_id.clone_from(&request_id);
@@ -152,6 +202,21 @@ impl Anthropic {
         response::announced(record, &message, self.cache);
         Ok(message)
     }
+}
+
+/// Logs that a request failed with `error`, and puts in `record` what the API calls it.
+fn failed(error: CallError, record: &mut Try) -> AnthropicError {
+    let status: Option<u16> = error.status().map(|status| status.as_u16());
+    // Never the text of an error: the API may quote the request in it.
+    warn!(request_id = error.request_id(), status, "request failed");
+    record.request_id = error.request_id().map(str::to_owned);
+    AnthropicError::Request(error)
+}
+
+/// Why `message` ended.
+fn ended(message: &BetaMessage) -> Result<Stop, Failure> {
+    response::stop(message.stop_reason.as_ref().map(BetaStopReason::as_str))
+        .or(Err(Failure::Broken))
 }
 
 /// The piece of readable thinking the event brings, if it brings one.

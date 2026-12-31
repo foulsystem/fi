@@ -47,6 +47,16 @@ impl CacheLifetime {
             Self::FiveMinutes => Duration::from_mins(5),
         }
     }
+
+    /// How long after a request [`Anthropic::refresh`] is worth its price, just before the cache is
+    /// lost. Never for the hour, which outlasts nearly every pause.
+    #[must_use]
+    pub fn refresh_after(self) -> Option<Duration> {
+        match self {
+            Self::OneHour => None,
+            Self::FiveMinutes => Some(Duration::from_secs(285)),
+        }
+    }
 }
 
 /// What the requests are sent with, which decides what they look like.
@@ -175,7 +185,8 @@ impl Anthropic {
         }
     }
 
-    /// Keeps the prompt cache of the requests for `lifetime` instead of one hour.
+    /// Keeps the conversation in the prompt cache for `lifetime` instead of one hour. The tools and
+    /// the system prompt, which other sessions share, stay for one hour.
     #[must_use]
     pub fn with_cache(mut self, lifetime: CacheLifetime) -> Self {
         self.cache = lifetime;

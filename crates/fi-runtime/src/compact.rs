@@ -6,6 +6,8 @@
 
 use std::{
     borrow::Cow,
+    collections::HashMap,
+    hash::BuildHasher,
     mem,
     time::{Duration, SystemTime},
 };
@@ -69,13 +71,17 @@ pub struct Sent {
     pub model: String,
     /// The effort it was asked for, if one was.
     pub effort: Option<Effort>,
-    /// When it started, from which the cache lasts.
+    /// When it started, or was last refreshed, from which the cache lasts.
     pub at: SystemTime,
 }
 
-/// The requests with the context of `history`, oldest first.
+/// The requests with the context of `history`, oldest first. `refreshed` says when the cache of one
+/// was last refreshed, by the number of the entry that answers it.
 #[must_use]
-pub fn requested(history: &[Record]) -> Vec<Sent> {
+pub fn requested<S: BuildHasher>(
+    history: &[Record],
+    refreshed: &HashMap<i64, SystemTime, S>,
+) -> Vec<Sent> {
     let mut sent = Vec::new();
     let mut effort = None;
     let mut before = None;
@@ -86,7 +92,7 @@ pub fn requested(history: &[Record]) -> Vec<Sent> {
             Entry::Assistant { ref origin, .. } => sent.extend(before.map(|at| Sent {
                 model: origin.model.clone(),
                 effort,
-                at,
+                at: refreshed.get(&record.id).map_or(at, |&again| at.max(again)),
             })),
             Entry::User(_) | Entry::Results(_) | Entry::Compaction(_) => {}
         }
@@ -107,6 +113,35 @@ pub fn last_sent(
         .rev()
         .find(|sent| sent.model == provider.model() && (any_effort || sent.effort == effort))
         .map(|sent| sent.at)
+}
+
+/// A request that was answered, to send it again.
+#[derive(Debug)]
+pub struct Answered {
+    /// The number of the entry that answers it.
+    pub by: i64,
+    /// The conversation it was sent with.
+    pub entries: Vec<Entry>,
+}
+
+/// The last request with the context of `history`, when it was `provider` that answered it.
+pub fn last_answered(history: &[Record], provider: &impl Provider) -> Option<Answered> {
+    let context = context(history);
+    let mut last = None;
+    for (index, record) in context.iter().enumerate() {
+        if let Entry::Assistant { ref origin, .. } = record.entry {
+            last = Some((index, record.id, origin));
+        }
+    }
+    let (index, by, origin) = last?;
+    if origin.provider != provider.id() || origin.model != provider.model() {
+        return None;
+    }
+    let before = context.iter().take(index);
+    Some(Answered {
+        by,
+        entries: before.map(|record| record.entry.clone()).collect(),
+    })
 }
 
 /// The tokens of the context of `history` at its last response. None without one.
@@ -141,7 +176,8 @@ pub(crate) fn when_passed(
     events: &Events,
 ) -> Result<(), StoreError> {
     let history = session.history(None)?;
-    let sent = last_sent(&requested(&history), provider, last_effort(&history));
+    let sent = requested(&history, &session.refreshed()?);
+    let sent = last_sent(&sent, provider, last_effort(&history));
     if context_tokens(&history).is_some_and(|tokens| limits.passed(tokens, sent, SystemTime::now()))
     {
         store(session, toolbox, &history, limits.limit, events)?;
