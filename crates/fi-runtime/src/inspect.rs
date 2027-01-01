@@ -102,6 +102,7 @@ pub fn filled(
     let tools: usize = preamble
         .tools
         .iter()
+        .filter(|tool| !tool.deferred)
         .map(|tool| tool.name.len() + tool.description.len() + tool.input.get().len())
         .sum();
     let piece = |name: &str, bytes: usize, entry| Piece {

@@ -25,6 +25,7 @@ fn spec(name: &str) -> ToolSpec {
         name: name.to_owned(),
         description: "provided".to_owned(),
         input: RawValue::from_string(r#"{"type":"object"}"#.to_owned()).unwrap(),
+        deferred: false,
     }
 }
 

@@ -229,7 +229,7 @@ The `XDG_*` variables move them. fi creates its data and state directories with 
 
 Everything goes to one JSON Lines file per day (UTC), `~/.local/state/fi/log/`, kept for 14 days. Several fi processes share it. Nushell reads it as a table with `open --raw <file> | from json --objects`.
 
-**Spans**, through `tracing`: `prompt` > `turn` or `tool`, plus `compaction` and `login_refresh`, and later `mcp_connect`. Each is written once, when it ends, with its duration and fields, and names the spans around it. A `prompt` has the number of its session. A `turn` has the model, stop reason and token counts; a `tool` has its name, whether it failed, and its output size. `fi-anthropic` adds a line with Anthropic's request id, inside the `turn`.
+**Spans**, through `tracing`: `prompt` > `turn` or `tool`, plus `compaction` and `login_refresh`, and later `mcp_connect`. Each is written once, when it ends, with its duration and fields, and names the spans around it. A `prompt` has the number of its session. A `turn` has the model, stop reason and token counts; a `tool` has its name, or `deferred` for those a server names, whether it failed, and its output size. `fi-anthropic` adds a line with Anthropic's request id, inside the `turn`.
 
 **Metrics**, through `metrics`:
 
@@ -617,7 +617,8 @@ All of this section lives in `fi-anthropic`. No other crate knows a Claude heade
 - [Refusals](docs/THINKING.md#another-model-after-a-refusal): every request has `fallbacks: "default"`, beta `server-side-fallback-2026-07-01`. When a model declines, the API asks another one within the same request, and `Event::Fallback` says so. The text already shown stays. The calls of the model that declined are not run, and its calls and thinking are not sent back. When no other model takes over, the turn ends as a refusal, and fi says how to go on: the prompt stays in the context, and with it the API may decline every later one.
 - Web, *not built yet*: `web_search` and `web_fetch` are ordinary tools of fi. `fi-anthropic` implements them with a side request to `web.model`, which calls Anthropic's own web tool. See [Tools](#tools).
 - Tool input is streamed as it is written (`eager_input_streaming`), as pi does. The API then no longer checks that it is valid JSON; the SDK hands over broken input as `{"INVALID_JSON": "…"}`, which the tool refuses like any wrong argument.
-- Many tools, *not built yet*: when some tools are marked `deferred`, `fi-anthropic` sends them with `defer_loading` and adds Anthropic's tool search tool. Claude then sees a definition only after searching for it.
+- Many tools: those marked `deferred` are sent last, with `defer_loading`, after Anthropic's BM25 tool search tool. Claude then sees a definition only after searching for it. No tool is deferred until [`fi-mcp`](#mcp) is built.
+- [Searches that did not run](docs/THINKING.md#mcp): a response can end with a search beside calls of fi. The API runs it at the start of the next response, and refuses the request when anything but the results of those calls follows, such as a prompt after a cancel. `fi-anthropic` then leaves the search out.
 
 ### Prompt cache
 

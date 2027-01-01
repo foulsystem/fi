@@ -109,11 +109,18 @@ fn row<'a>(filled: &'a Filled, name: &str) -> &'a Share {
 
 #[test]
 fn each_thing_in_the_context_has_a_row_and_the_largest_comes_first() {
-    let tools = [ToolSpec {
+    let nu_spec = ToolSpec {
         name: "nu".to_owned(),
         description: "d".repeat(108),
         input: raw("{}"),
-    }];
+        deferred: false,
+    };
+    // Not in the context, so not in the row.
+    let deferred = ToolSpec {
+        deferred: true,
+        ..nu_spec.clone()
+    };
+    let tools = [nu_spec, deferred];
     let media = Content::Media {
         mime: "image/png".to_owned(),
         data: "A".repeat(5_000),

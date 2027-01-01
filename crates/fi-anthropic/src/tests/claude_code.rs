@@ -47,6 +47,7 @@ fn tools() -> Echo {
             name: "read".to_owned(),
             description: "Reads.".to_owned(),
             input: raw(r#"{"type":"object"}"#),
+            deferred: false,
         },
     );
     tools
@@ -332,6 +333,7 @@ async fn every_tool_of_fi_streams_its_input_and_keeps_its_name() {
                 name: name.to_owned(),
                 description: String::new(),
                 input: raw(r#"{"type":"object"}"#),
+                deferred: false,
             })
             .into(),
     );

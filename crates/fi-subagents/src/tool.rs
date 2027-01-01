@@ -82,6 +82,7 @@ pub(crate) fn spec() -> Result<ToolSpec, serde_json::Error> {
         name: "delegate".to_owned(),
         description: DESCRIPTION.to_owned(),
         input: to_raw_value(&input)?,
+        deferred: false,
     })
 }
 
