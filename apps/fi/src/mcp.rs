@@ -14,9 +14,9 @@ use fi_core::ToolSpec;
 use fi_store::Session;
 
 #[cfg(not(feature = "mcp"))]
-pub(crate) use absent::{Listed, McpError, Servers, new};
+pub(crate) use absent::{Command, Listed, McpError, Servers, new, run};
 #[cfg(feature = "mcp")]
-pub(crate) use present::{Listed, McpError, Servers, new};
+pub(crate) use present::{Command, Listed, McpError, Servers, new, run};
 
 /// The name of the file, in the user's directory.
 const FILE: &str = "mcp.toml";

@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 use tracing::{Instrument as _, field, info_span};
 
 use crate::login::file::{Locked, Tokens};
-pub use crate::login::sign_in::Method;
+pub use crate::login::{callback::Callback, sign_in::Method};
 
 const TOKEN_URL: &str = "https://platform.claude.com/v1/oauth/token";
 /// The public client of Claude Code.
@@ -116,6 +116,9 @@ pub enum LoginError {
     /// No port of this machine could be listened on.
     #[error("cannot listen for the callback of the sign-in")]
     Listen(#[source] io::Error),
+    /// The one port that a callback may use is taken.
+    #[error("cannot listen on port {port} of this machine, which the login needs", port = callback::PORT)]
+    Port(#[source] io::Error),
     /// The server of the callback stopped.
     #[error("cannot accept the callback of the sign-in")]
     Serve(#[source] io::Error),

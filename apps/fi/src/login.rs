@@ -41,7 +41,7 @@ pub(crate) fn sign_out(login: &Login) -> Result<(), LoginError> {
 }
 
 /// Shows the URL of the sign-in and reads the line that the user pastes.
-async fn paste(url: String) -> Option<String> {
+pub(crate) async fn paste(url: String) -> Option<String> {
     eprintln!("{url}");
     let (send, line) = oneshot::channel();
     // A thread of its own: the runtime would wait at its end for a task blocked on stdin.

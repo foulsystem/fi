@@ -56,7 +56,7 @@ Dependencies with a constraint that `Cargo.toml` does not explain:
 - `anthropic`: official SDK ([source](https://github.com/anthropics/anthropic-sdk-rust)), pinned to `=0.5.0` because pre-1.0 minors can break. `default-features = false` with `rustls`, which leaves out Managed Agents.
 - `nu-cmd-lang`, `nu-command`, `nu-engine`, `nu-parser`, `nu-protocol`, `nuon`: all pinned to the same `=0.118.0`, without default features. Turn `os` on again in every crate that has it, or the build fails; add `sqlite` to `nu-command`.
 - `diesel` 2.4 for the store, because [PostgreSQL will come](docs/THINKING.md#diesel). It shares SQLite, `libsqlite3-sys` 0.40, bundled, with the `rusqlite` of `nu-command`: Cargo refuses two versions that link SQLite, so an update of Nushell may have to wait for Diesel.
-- `rmcp`: the official MCP SDK ([source](https://github.com/modelcontextprotocol/rust-sdk)), pinned to `=3.17.1`, client features only. It shares `reqwest` with `anthropic`.
+- `rmcp`: the official MCP SDK ([source](https://github.com/modelcontextprotocol/rust-sdk)), pinned to `=3.17.1`, client features only, with `auth` for logins. It shares `reqwest` with `anthropic`.
 - `agent-client-protocol`, *not built yet*: the official ACP SDK ([source](https://github.com/agentclientprotocol/rust-sdk)), pinned to `=5.10.0`, with the `stdio` feature.
 
 Targets: `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `aarch64-apple-darwin`. Linux binaries are static and position-independent, and [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild) links them with zig, from any host. All use mimalloc. In CI each target builds on a runner of its own architecture, which can start the binary. No Windows.
@@ -215,12 +215,12 @@ The places, in order:
 | Path | Holds |
 |---|---|
 | `~/.config/fi/` | `config.toml`, `trust.json`, `mcp.toml`, `SYSTEM.md`, `APPEND_SYSTEM.md`, `AGENTS.md`, `skills/`, and `extensions/<name>.toml` |
-| `~/.local/share/fi/` | `fi.db`, `auth.json`, MCP tokens |
+| `~/.local/share/fi/` | `fi.db`, `auth.json`, and `mcp/<server>.json`, the login to an MCP server |
 | `~/.local/share/fi/sessions/<id>/` | `lock`, `snapshot/` for the review, and one file per tool call with its full output |
 | `~/.local/state/fi/log/` | logs |
 | `~/.local/state/fi/mcp/<server>.log` | what a local MCP server wrote to stderr since its last start |
 
-The `XDG_*` variables move them. fi creates its data and state directories with mode 0700, because the database and the saved outputs hold whatever the commands printed. It warns when other users can read an `mcp.toml` that holds a value of `env` or `headers`. The MCP tokens are *not built yet*.
+The `XDG_*` variables move them. fi creates its data and state directories with mode 0700, because the database and the saved outputs hold whatever the commands printed. It warns when other users can read an `mcp.toml` that holds a value of `env` or `headers`, or a `client_secret`.
 
 **One process per session.** A prompt holds an exclusive lock on `lock` (`std::fs::File::try_lock`) from before it reads the context until its last append. A second process fails at once with `session 42 is in use`. The system releases the lock when a process dies, so `kill -9` leaves nothing to clean up. Reading with `fi entries` takes no lock, so that `recall` can run inside a prompt.
 
@@ -848,7 +848,7 @@ A guide for writing `.nu` scripts is a skill, not part of this text: it is neede
   headers = { Authorization = { env = "NOTION_AUTH" } }
   ```
 
-  A value of `env` or `headers` is a string, or names a variable of fi that holds all of it. Nothing is replaced inside a string. fi shows none of these values, nor the URL, in its errors or its log.
+  A value of `env` or `headers`, or `client_secret`, is a string, or names a variable of fi that holds all of it. Nothing is replaced inside a string. fi shows none of these values, nor the URL, in its errors or its log.
 - **Names:** `mcp__<server>__<tool>`, as in pi and Claude Code. The name of a server has `a-z`, `0-9` and `-` only: without `_`, a name splits in one way, and Claude's API takes no dot. A tool that Claude's API would refuse is left out, and fi says so.
 - **Loading:** every tool is `deferred`. A provider without tool search would send all definitions. One line of the system prompt names the servers, or [Claude often does not search](docs/THINKING.md#mcp).
 - **Start:** a new session connects to all servers at once and waits 15 s at most. One that fails is reported, and the session goes on without it. `/new` tries only those again.
@@ -857,7 +857,11 @@ A guide for writing `.nu` scripts is a skill, not part of this text: it is neede
 - **Local servers** get the variables of commands and their own `env`. They end with fi, with the processes they started.
 - **Calls** have 10 minutes. A cancel tells the server to stop. A server that has ended starts again at the next call; the call it ended in is not repeated, since it may have had an effect.
 - **Results:** text and images become `Content`; anything else becomes text. The [output limit](#tools) applies.
-- **Login**, *not built yet*: OAuth through `rmcp`'s `auth` feature, with tokens beside `auth.json`. Until then, a remote server works without a login or with a token in `headers`.
+- **Login:** `fi mcp login <server>` opens no prompt, and a prompt opens no login: a server that wants one is left out, or its call fails, with this command in the text. So is a call that lacks a scope, with `--scope`. OAuth itself is `rmcp`'s.
+  - fi is known to an authorization server by the `client_id` and `client_secret` of `mcp.toml`; else by the URL of [`docs/client.json`](docs/client.json), where the server takes such a URL; else by registering. GitHub Pages serves that document. **Its URL is the identity of fi:** with another, every user logs in again.
+  - The browser comes back to port 53692, as in the [login to Claude](#claude). That document names the port, so the login fails when it is taken. Pasting the redirect URL also works.
+  - A login is a file of mode 0600 with the URL of its server. It is not used for another URL, another `client_id` or another authorization server. A refresh holds a lock beside it, so two processes never send the same refresh token.
+  - `fi mcp logout <server>` removes the file, and does not tell the server.
 
 Only tools are supported. fi declines a server that asks for input or for the model, and leaves out prompts, resources and the instructions of a server, which are text of a third party. `just conformance` runs the official suite for clients.
 
@@ -1031,14 +1035,14 @@ Going back in the tree does not change files: it could overwrite what the user d
 
 ## Build order
 
-Steps 1 to 10 are done, and so are [subagents](#subagents), which had no number, and step 12 without its login. `git log -S'<words>' -- ARCHITECTURE.md` finds their checks.
+Steps 1 to 10 are done, and so are [subagents](#subagents), which had no number, and step 12 but for its check. `git log -S'<words>' -- ARCHITECTURE.md` finds their checks.
 
 Each step is done when its check passes. API tests use the SDK's mock client. A crate is created by the step that first needs it, never empty.
 
 **Pause here.** fi does about six real tasks, with your settings and login. Each ends with a report of what was decided, what was rejected and what was not checked, which you compare with the diff and the session. What got in the way becomes a fix. Then decide which of the next steps are still wanted.
 
 11. **Web tools.** Checks: live, a question that needs a search is answered with its source; a long page is cut and its full copy is readable; the side request's tokens appear under `purpose = "web"`; both work with `web.model` set to Haiku 5.5 and to Sonnet 5.6.
-12. **The login of `fi-mcp`.** Check: a remote server works after an OAuth login.
+12. **The login of `fi-mcp`**, built. Check, still to do: a remote server works after an OAuth login.
 13. **`fi-acp`.** Checks: in Zed, a prompt streams text and tool calls, cancel stops a running command, and a session started on the command line loads; two sessions run at once and cancelling one leaves the other running; every line on stdout is valid JSON-RPC, even when a command prints.
 14. **`fi export`.** Check: an exported session opens in pi 1.12.
 15. **`fi-piext`.** One row of its table at a time, starting with tools, then events, commands and dialogs. Checks: `git-clone` from pi-ext clones a repository, and cancelling it leaves no process; an extension that blocks a `tool_call` stops the command; the most downloaded extensions are run in a container, and the result of each is recorded in THINKING.md; without an installed extension, Bun is not started.

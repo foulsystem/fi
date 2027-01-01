@@ -80,6 +80,15 @@ impl fmt::Debug for Value {
     }
 }
 
+/// How the authorization server of a server knows fi, when the user registered it there.
+#[derive(Debug, Clone)]
+pub struct Client {
+    /// Its `client_id`, which is no secret.
+    pub id: String,
+    /// Its `client_secret`, if it got one.
+    pub secret: Option<Value>,
+}
+
 /// How to reach a server.
 #[derive(Debug, Clone)]
 pub struct Server(pub(crate) Kind);
@@ -94,6 +103,7 @@ pub(crate) enum Kind {
     Remote {
         url: Uri,
         headers: Vec<(HeaderName, Value)>,
+        client: Option<Client>,
     },
 }
 
@@ -105,12 +115,17 @@ impl Server {
         Self(Kind::Local { command, args, env })
     }
 
-    /// A server at `url`, which gets `headers` with every request.
+    /// A server at `url`, which gets `headers` with every request. A login to it is as `client`, or
+    /// fi registers itself.
     ///
     /// # Errors
     ///
     /// When the URL is not one of HTTP, or a header is not valid.
-    pub fn remote(url: &str, headers: Vec<(String, Value)>) -> Result<Self, ServerError> {
+    pub fn remote(
+        url: &str,
+        headers: Vec<(String, Value)>,
+        client: Option<Client>,
+    ) -> Result<Self, ServerError> {
         let url: Uri = url
             .parse()
             .ok()
@@ -134,7 +149,11 @@ impl Server {
                 Ok((header, value))
             })
             .collect::<Result<_, _>>()?;
-        Ok(Self(Kind::Remote { url, headers }))
+        Ok(Self(Kind::Remote {
+            url,
+            headers,
+            client,
+        }))
     }
 }
 
@@ -155,10 +174,12 @@ impl fmt::Debug for Kind {
             Self::Remote {
                 ref url,
                 ref headers,
+                ref client,
             } => formatter
                 .debug_struct("Remote")
                 .field("host", &url.host())
                 .field("headers", headers)
+                .field("client", client)
                 .finish_non_exhaustive(),
         }
     }

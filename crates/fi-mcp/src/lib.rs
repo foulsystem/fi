@@ -7,12 +7,14 @@
 //! [`Servers`] starts a local server or reaches a remote one when its tools are listed or called.
 
 mod definition;
+mod login;
 mod schema;
 mod server;
 mod servers;
 
 pub use crate::{
-    server::{Name, Server, ServerError, Value},
+    login::{App, FileError, Login, LoginError, logout},
+    server::{Client, Name, Server, ServerError, Value},
     servers::{Host, Listed, Servers},
 };
 
