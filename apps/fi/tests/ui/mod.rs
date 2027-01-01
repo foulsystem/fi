@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use super::{
     Sandbox, done, failed, finish, grows, import, last_message, model, nu,
-    pty::{Terminal, wait_for},
+    pty::{ENTERED, Terminal, wait_for},
     read_a, response, result, texts, thirty_lines,
 };
 
@@ -507,6 +507,27 @@ fn a_new_session_takes_what_the_user_trusts() {
     .unwrap();
     terminal.type_in("/new\r");
     terminal.shows("session 3");
+    terminal.type_in("hi\r");
+    let request = sandbox.api.request();
+    assert!(request.contains("the project's prompt"), "{request}");
+    sandbox.api.reply(done());
+    settle(&terminal);
+    terminal.type_in("\u{4}");
+    assert_eq!(terminal.end().0, Some(0_i32));
+    sandbox.remove();
+}
+
+#[test]
+fn a_new_session_keeps_a_trust_that_is_not_saved() {
+    let sandbox = Sandbox::new("ui-trust-once");
+    fs::create_dir(sandbox.work.join(".fi")).unwrap();
+    fs::write(sandbox.work.join(".fi/SYSTEM.md"), "the project's prompt").unwrap();
+    let mut terminal = Terminal::spawn(sandbox.fi(&[]));
+    wait_for(|| terminal.said().contains("Trust it?"));
+    terminal.type_in("o\r");
+    wait_for(|| terminal.said().contains(ENTERED));
+    terminal.type_in("/new\r");
+    terminal.shows("session 2");
     terminal.type_in("hi\r");
     let request = sandbox.api.request();
     assert!(request.contains("the project's prompt"), "{request}");

@@ -355,6 +355,8 @@ mod tests {
                 "{shown}"
             );
             assert!(!shown.contains(MARKER), "{shown}");
+            let dot = text.contains("[grep.app]");
+            assert_eq!(shown.contains("has no dot"), dot, "{shown}");
         }
     }
 
