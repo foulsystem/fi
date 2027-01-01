@@ -1,6 +1,6 @@
 # Why fi is shaped this way
 
-Evidence behind [ARCHITECTURE.md](../ARCHITECTURE.md), gathered 2026-12-27 from source code and throwaway spikes on macOS. Where this disagrees with `architecture_notes_minimalistic_rust_nushell_coding_agent.md`, this is newer.
+Evidence behind [ARCHITECTURE.md](../ARCHITECTURE.md), gathered since 2026-12-27 from source code, throwaway spikes on macOS and the sessions of pi and fi.
 
 ## Where the code goes in existing agents
 
@@ -53,7 +53,6 @@ The price is build size and upgrade work, not behaviour. `fi-nu` is the only cra
 | `try` catches a cancellation and the next statement runs | interrupt and kill again every 20 ms until the call returns |
 | `exec` replaces the whole program, and a test run still reports success | hide it, with `exit` and `clear` |
 | `print` is in `nu-cli`, so it is missing | define it; write to the log directly, not to `stack.stdout()`, which loses `print` inside `catch` |
-| `rusqlite` 0.44 does not build beside `nu-command` 0.118 | use 0.43 |
 | `EngineState::merge_env` changes the directory of the whole process | do not call it: `fi acp` runs several sessions at once |
 | `http get` is missing without the `network` feature | leave it out; `^curl` works |
 
@@ -77,7 +76,7 @@ Yes for the models fi targets. Read the table with these limits:
 - Runtime errors include ordinary failures, such as a missing file.
 - Any call made with real bash lowers the rates.
 - 930 failures are left out: the rtk extension had put a bash `export` before the command, so the model did not cause them.
-- pi's tool comes with a long guide. fi's is shorter and untested, so its rates may be higher. The pause after step 9 compares them.
+- pi's tool comes with a long guide. fi's is shorter and untested, so its rates may be higher. The [pause](../ARCHITECTURE.md#build-order) compares them.
 
 **The guide is built from these errors**, not from a general introduction. The most frequent ones a guide can prevent:
 
@@ -391,7 +390,7 @@ From 117,000 Claude requests of your pi sessions: 40% of the cost is reading the
 
 | Idea | Saving | Verdict |
 |---|---|---|
-| Ask for independent calls in one response | up to 9% of the total | one line of the prompt, in step 6. 86% of the turns with tools made one call, and each request reads 114k tokens again on average |
+| Ask for independent calls in one response | up to 9% of the total | done, one line of the prompt. 86% of the turns with tools made one call, and each request reads 114k tokens again on average |
 | Lower effort | not measured; thinking is 35% of the output | compared at the pause |
 | Compact at 100k tokens instead of 200k | 21% of the input, without what must be read again | no: what is read again takes half of it. 150k instead, see [when to compact](#prompt-cache) |
 | 5-minute cache, refreshed up to 6 times | 13% of the input if fi keeps running, about 1% with one prompt per process | done in the UI |
@@ -530,7 +529,7 @@ Three consequences:
 
 No crate is published until someone outside fi wants one: publishing means keeping an API stable.
 
-**`fi-runtime`**, your suggestion, holds what the command line and the TUI would otherwise both need: prompt, tools, recall and compaction. `fi` keeps arguments, paths, provider choice and printing. Another program can embed a full session without fi's command line.
+**`fi-runtime`**, your suggestion, holds what the command line and the UI would otherwise both need: prompt, tools, recall and compaction. `fi` keeps arguments, paths, provider choice and printing. Another program can embed a full session without fi's command line.
 
 ## Hooks of an extension
 
@@ -656,7 +655,7 @@ You asked on 2026-12-28 whether almost everything could be a plugin loaded from 
 - Each provider written in Rust would carry its own `tokio`, TLS and HTTP client in fi's process.
 - A process can be in any language, and is cancelled by killing it. `fi-piext` already plans JSON lines.
 
-Neither needs unloading: each prompt is a new fi process, so a new file is found at the next one. Only `fi acp` and a TUI would have to restart.
+Neither needs unloading: a prompt of the command line is a new fi process, so it finds a new file. Only the UI and `fi acp` would have to restart.
 
 **Speed does not decide.** Small test programs on macOS arm64, medians, the machine also busy with other work:
 
@@ -728,7 +727,7 @@ Checked on 2026-12-28 against Anthropic's documentation and SDK 0.5.0.
 
 | Feature | Verdict |
 |---|---|
-| [Fine-grained tool streaming](https://platform.claude.com/docs/en/agents-and-tools/tool-use/fine-grained-tool-streaming) | **yes, in step 6**, with `write` and `edit`. pi sends it, and a TUI can show a file while it is written |
+| [Fine-grained tool streaming](https://platform.claude.com/docs/en/agents-and-tools/tool-use/fine-grained-tool-streaming) | **yes**, with `write` and `edit`. pi sends it, and the UI can show a file while it is written |
 | [Resumable Messages](https://platform.claude.com/docs/en/build-with-claude/resumption) | not now. They continue a response cut by `max_tokens`: 1 of 119,261 Claude responses in the local pi sessions, at pi's limit of 32,000 tokens, and fi asks for 128,000. They do not help with a lost connection, since the token comes at the end of a response. The SDK can do it with `beta_max_resumes`, but its `usage` is then the total of all requests, which would trigger compaction too early |
 | [Advisor](https://platform.claude.com/docs/en/agents-and-tools/tool-use/advisor-tool) | not now. A cheaper model asks a stronger one for advice. The advice is short, but the advisor also reads the whole conversation at its own price: about 0.40 dollars per call for 100,000 tokens with Opus 5.6, uncached. fi already runs on Opus by default. To test at the pause, with Sonnet 5.6 as the model |
 | [Task budget](https://platform.claude.com/docs/en/build-with-claude/task-budgets) | not now. It tells Claude how many tokens are left, as a hint. `max_turns` is the limit that holds. After a compaction by fi, the remaining budget has to be sent again, which changes the prompt |
@@ -745,27 +744,68 @@ Checked on 2026-12-31. The numbers are of fi's own 637 requests, all with a logi
 | The other headers and `cc_*` keys of Claude Code 2.1.358, from `claude-telemetry-audit` | no. Requests are accepted without them. They report on the user (`x-claude-code-prompt-id`, `-prev-tool-durations`, `-sandy-plover`: the tools used) or vouch for the history (`-own-history`), and none changes the answer as far as the audit shows | a login is refused without them |
 | Random delays between retries | **yes**, since a session can have [children](../ARCHITECTURE.md#subagents): they are refused together. Up to half is added and nothing taken off, as the API may have asked for the delay | - |
 
-## Shell state and subagents
+## Shell state
 
 **Calls in the same response cannot disturb each other**, because fi runs them in order. Running them in parallel would need a copy of the shell for each, and a rule for merging their changes.
 
-**[Subagents](../ARCHITECTURE.md#subagents)** need no process: each is a second session with its own `Nu` and journal, which `fi-acp` needs anyway to run several sessions at once. Nushell's engine is already cheap to clone.
+## Subagents
 
-### Ideas for after the pause
+You asked for [them](../ARCHITECTURE.md#subagents) on 2026-12-31, in a crate that can be left out, behind a contract that allows more than one implementation.
 
-Notes of 2026-12-28. Nothing here is decided, and the build order does not change.
+**What pi's sessions show:** 1,979 calls of `acp_delegate` in 98 of 516 sessions. Times are medians and 90th percentiles.
+
+| Measured | Value | So |
+|---|---|---|
+| Time to the report | worker 35 and 178 min, reviewer 9 and 18, researcher 7 and 14 | a call that blocks is no option |
+| `acp_delegate_wait` | 976 calls, 643 timed out, about 61 hours of waiting | no tool to wait: the report wakes the parent |
+| Children at once | at most 4 in 79 of the 98 sessions, 13 at the highest | 16 unfinished ones, a constant |
+| Time limit | about 44 of the 139 failures are the limit itself | none: `max_turns` bounds a child |
+| `resumeFrom`, `model` | 236 and 1,207 calls | `session` and `model` are arguments |
+| Worktree named in the task | about 7 of 10 workers | `cwd` is an argument, and the model makes the worktree |
+| Cost of the delegates | about $3,400, against $5,200 for the sessions that started them | the cost of a session includes its children |
+
+The reasons of failures come from matching words, so they are approximate.
+
+**Live**, on 2026-12-31 with a login and Opus 5.6, each once, headless. Costs are at API prices:
+
+| Task | Children off | On, left to choose | On, told to delegate |
+|---|---|---|---|
+| Review three pull requests | 16.3 min, $9.61, 8 findings | 14.4 min, $6.96, 4 findings | 14.5 min, $7.37, 12 findings |
+| Fix what mutation testing found | 3.1 min, $0.53 | 3.4 min, $0.58 | 4.1 min, $0.71 |
+
+- **Left to choose, the model never delegated**, so the middle column is a second run without children, and shows how far two runs differ.
+- **Told to, it found more in the review** in about the same time. The small fix took longer and cost more.
+- One run each proves little. Hence off by default.
+
+**Not measured:** `delegate` in the UI with a real model, and how much of the parent's cache is lost while it waits. The [refresh](#prompt-cache) lasts about 33 minutes, which covers most reviewers and about half of the workers of pi.
+
+**Rejected:**
+
+| Option | Why |
+|---|---|
+| `^fi "…"` from `nu`, which works without any code | the call holds the shell until the child ends, and the child is not linked: no cost, no report, no way to steer |
+| A process for each child, as pi does | more to supervise and a protocol to write, for an isolation nothing asked for. Reconsider it if a child brings down fi |
+| Nushell's `job spawn` | a thread for each job, and results as text through mailboxes |
+| `CancellationToken`, `DashMap`, a semaphore around requests | for a tree with many owners. One task owns all children, so the `JoinSet`, `watch` and `mpsc` of `tokio` do |
+| [kameo](https://github.com/tqwewe/kameo) 0.22.2, [ractor](https://github.com/slawlor/ractor) (read at `b7098b7`) | one owner, a mailbox and the end of a child as a message are here already. What they add is supervision that restarts, which would pay again and repeat what was done. Going on from the entries is the parent's choice |
+| A report as a `User` entry with a marked text | a compaction, the tree and the UI would take it for words of the user. The price: a fi from before `Report` cannot open the session |
+| Several tasks in one call that waits for all | the slowest holds back the others and the user |
+| A child that starts from the context of its parent | no measured need. It could read the parent's cache, so look again for short questions |
+| Roles | those of pi differ by a short prompt, and the tasks already say what matters. "Read-only" cannot be enforced, since `nu` can write |
+| Fast mode inherited | twice the price, and nobody waits for each token of a child |
+| A limit on what children cost together | none ran away yet |
+| A module of `fi-runtime` | it could not be left out of the build |
+| The feature around the entry and the column too | the data outlives the build that wrote it |
+| Plugins as dynamic libraries or WASM, or a protocol of fi's own | [a process](#plugins-considered) needs neither, and ACP already has sessions, prompts, cancel and progress. A program that speaks it would be the next `Agent`, after `fi-acp` |
+
+### Later: children in a cluster
+
+Notes of 2026-12-28. Nothing here is decided. Kubernetes comes later, by your choice.
 
 | Use | Splits well? | What it needs |
 |---|---|---|
-| Debug a network from metrics, traces, logs and profiles | best: each source is read apart, nothing is written | read-only children that return findings |
-| Build fi faster | in part: steps 11 to 15 are mostly one crate each, but share `apps/fi`, `Cargo.lock` and the documents | a worktree for each child, a commit as result, `just check` |
+| Debug a network from metrics, traces, logs and profiles | best: each source is read apart, nothing is written | read-only children that return findings, with their source, query and time range so that the parent can check them |
 | Watch a Kubernetes cluster | not needed: a schedule or an alert starts one agent | read-only rights, changes as pull requests |
-
-- **Children.** One tool starts a session. The whole tree shares its limits: depth, agents at once, tokens. A child returns findings, with their source, query and time range so that the parent can check them, or a commit in its own worktree. Read-only children come first, since there is nothing to merge.
-- **Task tree.** A table: parent, starting commit, result, outcome of the check. Git holds the content and already is a Merkle tree, so no library.
-- **Test.** The same real incidents and tasks with one session and with children, compared on success, cost and time.
-
-**[ractor](https://github.com/slawlor/ractor)** (read at `b7098b7`) supervises actors in memory. fi's state is on disk and a session resumes in a new process, so `tokio` is enough to start, watch and cancel children. Its README says that `ractor_cluster` "shouldn't be considered production ready". Reconsider it if agents have to send each other messages while they work.
 
 **[kagent](https://github.com/kagent-dev/kagent)** (read at v1.1.0), three ways, from the least work:
 
@@ -926,7 +966,7 @@ Asked by you on 2026-12-28. The repository of Claude Code (`83819c4`) holds its 
 | SIGTERM left the running command alive (2.1.212) | the same, also when the terminal closed: fixed |
 | After a compaction, the model went on with its old task and not with the new prompt (2.1.347) | not seen, but the header could be read that way: reworded |
 | Idle compaction repeated after every pause and freed almost nothing (2.1.353) | possible only with an `idle_limit` close to the size of the view, about 50,000 tokens. Costs no model call |
-| Skills with Windows line endings lost their header (2.1.333) | in the tests of step 9 |
+| Skills with Windows line endings lost their header (2.1.333) | not shared: a test covers it |
 | A session killed in the middle of a call ran it again | the call gets `interrupted, outcome unknown` |
 
 The SDK is the one fi uses, 0.5.0, the latest. A stream that sends nothing for 5 minutes fails, by its documentation. A refusal comes with a category and an explanation, which fi shows.
@@ -946,7 +986,7 @@ The SDK is the one fi uses, 0.5.0, the latest. A stream that sends nothing for 5
 | `edit` that ignores typographic quotes, dashes and trailing spaces when nothing matches exactly | decide after the ten-task comparison. pi does it too, and 390 edits (3.5%) still missed. fi is exact, and shows the closest lines |
 | `edit` that says the new text is already in the file | no: at most 9 of the 390 |
 | `read` that suggests names for a missing file | no: 108 reads (0.7%) |
-| Commands that go on in the background after their timeout | later, with `fi acp` or `fi-tui`: a process has to stay to report the end |
+| Commands that go on in the background after their timeout | later, in the UI or `fi acp`: a process has to stay to report the end |
 | Compact when the API refuses a request as too long | later: only for a model whose window is smaller than `compaction.limit` |
 | Summary written ahead of time | no: fi's view needs no model call |
 | Retry for an hour when the network is down | no: fi stops after 2 to 3 minutes, and `fi -c` resumes |
@@ -958,12 +998,12 @@ The SDK is the one fi uses, 0.5.0, the latest. A stream that sends nothing for 5
 |---|---|
 | Hash-anchored edits | extra tokens on every line read; exact unique match works in pi |
 | Command gating by syntax tree | not a security boundary; a container is |
-| [cargo-hack](https://github.com/taiki-e/cargo-hack) in CI | it tests combinations of Cargo features, and no crate of fi has any. Add it with the first optional feature |
+| [cargo-hack](https://github.com/taiki-e/cargo-hack) in CI | it tests combinations of Cargo features, and fi has one, `subagents`: `just check` lints and tests `fi` with and without it. Add it with the second |
 | Snapshot of the files before each turn, to undo with the conversation | fast enough with a separate git index: 0.04 s on fi, 0.05 s on Nushell's 2,640 files (0.4 s the first time). But it misses ignored files and anything outside the repository, and restoring would overwrite what the user changed meanwhile. `fi-tui` uses such an index to show what changed, and restores nothing |
-| The same with [jj](https://github.com/jj-vcs/jj), asked on 2026-12-28 | later, with `fi-tui`, and only where the user already uses jj. Its operation log does most of the work: fi would store the operation id with an entry, and `jj op restore` brings the files and commits back. Tested with jj 0.48 on a Git repository: 0.05 s a snapshot on Nushell's repository. It was not exact: an ignored file kept the agent's change, a 2 MB file was deleted because jj does not snapshot new files above 1 MiB, what was staged was no longer staged, and Git was left on a detached HEAD. `jj git init` also changes the repository, so fi must never run it by itself |
+| The same with [jj](https://github.com/jj-vcs/jj), asked on 2026-12-28 | later, and only where the user already uses jj. Its operation log does most of the work: fi would store the operation id with an entry, and `jj op restore` brings the files and commits back. Tested with jj 0.48 on a Git repository: 0.05 s a snapshot on Nushell's repository. It was not exact: an ignored file kept the agent's change, a 2 MB file was deleted because jj does not snapshot new files above 1 MiB, what was staged was no longer staged, and Git was left on a detached HEAD. `jj git init` also changes the repository, so fi must never run it by itself |
 | `trust` as a list in `config.toml` | replaced on 2026-12-28 by `trust.json` and a question, as in pi, see [Configuration](../ARCHITECTURE.md#configuration). A list needs an edit by hand for each new project, and cannot say no to one below a trusted directory |
 | zstd and MessagePack payloads | plain JSON can be queried by hand, see [Other projects reviewed](#other-projects-reviewed) |
-| Full-text index for recall | a regex over one session's entries is enough; add an index when it is slow |
+| Full-text index for `recall` in one session | a regex over its entries is enough. `recall --all` and `fi search` have [one](#database) |
 | `.nu` modules as tools | the model can already `use` a module inside `nu` |
 | Rewriting earlier messages from a pi extension | breaks append-only, see [pi extensions](#pi-extensions) |
 | Four manual cache breakpoints | automatic caching handles an append-only history |
