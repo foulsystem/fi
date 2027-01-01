@@ -25,6 +25,7 @@ use pty::{LIMIT, wait_for};
 use serde_json::{Value, json, value::RawValue};
 
 mod import;
+mod mcp;
 #[path = "../../../crates/fi-tui/tests/pty/mod.rs"]
 mod pty;
 mod subagents;

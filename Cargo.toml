@@ -19,6 +19,7 @@ fi-anthropic = { path = "crates/fi-anthropic" }
 fi-compaction = { path = "crates/fi-compaction" }
 fi-core = { path = "crates/fi-core" }
 fi-extension = { path = "crates/fi-extension" }
+fi-mcp = { path = "crates/fi-mcp" }
 fi-nu = { path = "crates/fi-nu" }
 fi-pi = { path = "crates/fi-pi" }
 fi-runtime = { path = "crates/fi-runtime" }
@@ -31,6 +32,7 @@ futures-core = { version = "0.3", default-features = false }
 git2 = { version = "0.21", default-features = false, features = ["vendored-libgit2"] }
 globset = { version = "0.4.22", default-features = false }
 getrandom = { version = "0.4", default-features = false }
+http = "1"
 http-body-util = { version = "0.1", default-features = false }
 xxhash-rust = { version = "0.8", default-features = false, features = ["xxh64"] }
 gungraun = "0.20.1"
@@ -53,6 +55,12 @@ libsqlite3-sys = { version = "0.40.0", features = ["bundled"] }
 pulldown-cmark = { version = "0.13", default-features = false }
 ratatui = { version = "=0.30.2", default-features = false, features = ["crossterm"] }
 ratatui-textarea = { version = "=0.9.5", default-features = false, features = ["crossterm"] }
+rmcp = { version = "=3.17.1", default-features = false, features = [
+    "client",
+    "reqwest",
+    "transport-child-process",
+    "transport-streamable-http-client-reqwest",
+] }
 rustix = { version = "1", default-features = false, features = ["process", "std"] }
 serde-saphyr = { version = "3.2.0", default-features = false, features = [
     "deserialize",

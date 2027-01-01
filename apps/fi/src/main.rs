@@ -10,6 +10,7 @@ mod config;
 mod import;
 mod interactive;
 mod login;
+mod mcp;
 mod models;
 mod screen;
 mod subagents;
@@ -37,7 +38,7 @@ use fi_anthropic::{Anthropic, AnthropicError, CacheLifetime, Login, LoginError, 
 use fi_core::{
     Catalog as _, Effort, Entry, Event, Journal as _, LoopError, Outcome, Provider as _, ToolSpec,
 };
-use fi_extension::{Extensions, rtk};
+use fi_extension::{Extension, Extensions, rtk};
 use fi_runtime::{
     Extended, LeftOut, Limits, Loaded, NewSession, NuError, Queue, ResumeError, StartError,
     SystemError, ToolList, Toolbox, Trust, User, Workspace,
@@ -53,6 +54,7 @@ use crate::{
     config::{Config, ConfigError, CredentialChoice},
     import::{ImportArgs, ImportError},
     interactive::Interactive,
+    mcp::{Listed, McpError, Servers},
     screen::Screen,
     subagents::Subagents,
     trust::TrustFileError,
@@ -206,6 +208,8 @@ enum FiError {
     Home(&'static str),
     #[error(transparent)]
     Config(#[from] ConfigError),
+    #[error(transparent)]
+    Mcp(#[from] McpError),
     #[error(transparent)]
     Trust(#[from] TrustFileError),
     #[error("cannot ask whether to trust the project")]
@@ -466,6 +470,8 @@ struct Place {
     rtk: bool,
     /// What gives sessions the tool `delegate`, when they have it.
     subagents: Option<Subagents>,
+    /// Those of `mcp.toml`, which every session of this process shares.
+    mcp: Option<Servers>,
     /// Those of `cwd`.
     extensions: Arc<Extensions>,
     skip_shown: bool,
@@ -479,17 +485,19 @@ impl Place {
         Workspace::new(&self.cwd, self.env.clone())
     }
 
-    /// The same in `cwd`, where the trust is not read yet.
-    fn moved(&self, cwd: PathBuf) -> Result<Self, FiError> {
+    /// The same in `cwd`, where the trust is not read yet, for a session with the MCP tools `specs`.
+    fn moved(&self, cwd: PathBuf, specs: Vec<ToolSpec>) -> Result<Self, FiError> {
         let subagents = self.subagents.clone();
+        let mcp = self.mcp.as_ref().map(|servers| servers.extension(specs));
         Ok(Self {
             data: self.data.clone(),
             user: self.user.clone(),
             fi: self.fi.clone(),
             env: self.env.clone(),
             rtk: self.rtk,
-            extensions: extensions(&cwd, &self.env, self.rtk, subagents.as_ref())?,
+            extensions: extensions(&cwd, &self.env, self.rtk, subagents.as_ref(), mcp)?,
             subagents,
+            mcp: self.mcp.clone(),
             skip_shown: self.skip_shown,
             trust: None,
             cwd,
@@ -596,8 +604,27 @@ impl Place {
 /// Answers a prompt, or goes on without one, in the session of `target`. Without a prompt and
 /// with a terminal, the UI asks.
 async fn ask(target: Target) -> Result<ExitCode, FiError> {
-    // First, so that a broken file leaves no session and sends no request.
     let user = xdg_dir("XDG_CONFIG_HOME", ".config")?;
+    let here: PathBuf = env::current_dir().map_err(FiError::Cwd)?;
+    let env = tool_env(env::vars_os());
+    let mcp = mcp::new(&user, &here, &env)?;
+    let ended = serve(target, user, here, env, mcp.clone()).await;
+    // Also when it failed: they may have started.
+    if let Some(mcp) = mcp {
+        mcp.close().await;
+    }
+    ended
+}
+
+/// Does what [`ask`] says from the directory `here`, with the variables `env` for commands.
+async fn serve(
+    target: Target,
+    user: PathBuf,
+    here: PathBuf,
+    env: Vec<(String, String)>,
+    mcp: Option<Servers>,
+) -> Result<ExitCode, FiError> {
+    // First, so that a broken file leaves no session and sends no request.
     let config: Config = config::read(&user.join("config.toml"))?;
     let rtk = enabled(&user, "rtk", true)?;
     let delegate = enabled(&user, "subagents", false)?;
@@ -622,16 +649,16 @@ async fn ask(target: Target) -> Result<ExitCode, FiError> {
         .inspect_err(|error| explain("warning", error))
         .ok();
     let store = open_store(&data)?;
-    let here: PathBuf = env::current_dir().map_err(FiError::Cwd)?;
     let (opened, from, prompt) = open(store, target, &here)?;
-    let cwd: PathBuf = match opened {
-        Opened::New(_) => here.clone(),
-        Opened::Stored(ref session) => directory(session)?,
+    let (cwd, kept_tools) = match opened {
+        Opened::New(_) => (here.clone(), None),
+        Opened::Stored(ref session) => (directory(session)?, mcp::stored(session)),
     };
-    let env = tool_env(env::vars_os());
     let ui = prompt.is_none() && terminals();
     let (subagents, runner) = subagents::new(delegate);
-    let extensions = extensions(&cwd, &env, rtk, subagents.as_ref())?;
+    let Listed { specs, left } = mcp::tools(mcp.as_ref(), kept_tools).await;
+    let given = mcp.as_ref().map(|servers| servers.extension(specs));
+    let extensions = extensions(&cwd, &env, rtk, subagents.as_ref(), given)?;
     let resumed = matches!(opened, Opened::Stored(_));
     let mut place = Place {
         data,
@@ -641,6 +668,7 @@ async fn ask(target: Target) -> Result<ExitCode, FiError> {
         env,
         rtk,
         subagents,
+        mcp,
         extensions,
         skip_shown: config.read.skip_shown,
         trust,
@@ -660,8 +688,8 @@ async fn ask(target: Target) -> Result<ExitCode, FiError> {
     provider.set_model(kept.model);
     eprintln!("session {}, {credential}{apart}", session.id());
     loaded.iter().for_each(warn_left_out);
-    for clash in tools(&place.extensions)?.clashes {
-        eprintln!("{clash}");
+    for line in left.iter().chain(&tools(&place.extensions)?.clashes) {
+        eprintln!("{line}");
     }
     let toolbox = place.toolbox(&session, workspace, resumed)?;
     let cache = cache(&config, ui);
@@ -689,6 +717,7 @@ async fn ask(target: Target) -> Result<ExitCode, FiError> {
             limits,
             effort: kept.effort,
             loaded,
+            left,
             go_on,
         };
         // On the heap: with the loop in it, it is large.
@@ -741,6 +770,7 @@ fn extensions(
     env: &[(String, String)],
     rtk: bool,
     subagents: Option<&Subagents>,
+    mcp: Option<Extension>,
 ) -> Result<Arc<Extensions>, FiError> {
     let mut extensions = Extensions::default();
     if rtk {
@@ -750,6 +780,8 @@ fn extensions(
         let delegate = subagents.extension().map_err(io::Error::from);
         extensions.0.push(delegate.map_err(FiError::Specs)?);
     }
+    // Last, and only when a server gave tools.
+    extensions.0.extend(mcp.filter(|mcp| !mcp.tools.is_empty()));
     Ok(Arc::new(extensions))
 }
 

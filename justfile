@@ -34,20 +34,22 @@ fmt:
 fmt-check:
     cargo fmt --all --check
 
-# Lint every target, `fi` with its feature too, and the fuzz crate, which is a workspace of its own.
+# Lint every target, `fi` with each of its features and with both, and the fuzz crate, which is a workspace of its own.
 clippy:
     cargo lint
-    cargo clippy -q -p fi --all-targets --features subagents --locked --message-format=short -- -D warnings
+    for features in mcp subagents mcp,subagents; do \
+        cargo clippy -q -p fi --all-targets --features $features --locked --message-format=short -- -D warnings || exit 1; \
+    done
     cargo clippy -q --manifest-path fuzz/Cargo.toml --target-dir target --locked --message-format=short -- -D warnings
 
 # Fail on lifetime bounds (`'b: 'a`) and `for<'a>`, which no lint covers.
 lifetimes:
     ! grep -rnE --include='*.rs' "for<'|'[a-z_]+: *'" apps crates
 
-# Run every test, and those of `fi` with its feature too.
+# Run every test, and those of `fi` with its features too.
 test:
     cargo tests
-    cargo tests --features fi/subagents -E 'package(=fi)'
+    cargo tests --features fi/mcp,fi/subagents -E 'package(=fi)'
 
 # Run the tests of the crates with uncommitted changes, and of the crates that use them.
 test-changed: (_test-since "HEAD")
@@ -73,7 +75,7 @@ _test-since *rev:
     if [[ -z "$filter" ]]; then echo "No crate changed: nothing to test."; exit 0; fi
     echo "Tests of: $filter"
     cargo tests --no-tests pass -E "$filter"
-    cargo tests --no-tests pass --features fi/subagents -E "($filter) & package(=fi)"
+    cargo tests --no-tests pass --features fi/mcp,fi/subagents -E "($filter) & package(=fi)"
 
 # Check licences, bans and sources. Advisories have their own workflow: a new one must not fail an unrelated change.
 deny *checks="licenses bans sources":
@@ -82,6 +84,22 @@ deny *checks="licenses bans sources":
 # Run the tests that call the real API, with the login of fi when there is one. They cost money, so `check` leaves them out.
 live:
     FI_DATA="${XDG_DATA_HOME:-$HOME/.local/share}/fi" cargo tests --run-ignored only
+
+# Run the official conformance suite of MCP against `fi-mcp`. It needs Node and the network. Left out: what asks the
+# client for input, which fi declines, and the logins, which it does not have.
+conformance:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo build --locked -p fi-mcp --example conformance
+    suite() {
+        npx -y @modelcontextprotocol/conformance@0.2.0 client --spec-version "$1" --scenario "$2" \
+            --command "cargo run -q --locked -p fi-mcp --example conformance --"
+    }
+    suite 2025-11-25 tools_call
+    for scenario in tools_call request-metadata http-standard-headers http-custom-headers http-invalid-tool-headers \
+        json-schema-ref-no-deref; do
+        suite 2026-07-28 "$scenario"
+    done
 
 # Build the static release binary of a Linux target, from any host, with cargo-zigbuild and zig. Homebrew has both.
 # `rustup run` and RUSTC, since the first cargo on the PATH may be Homebrew's, which only builds for the host. sccache is

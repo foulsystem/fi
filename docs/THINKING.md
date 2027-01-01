@@ -666,6 +666,12 @@ The official Rust SDK fits. A test program with `rmcp` 3.17.0 listed the 16 tool
 - The next request and another session read the cache. After a compaction, which drops what was found, Claude searches again.
 - **A search beside an ordinary call does not run in that response.** One of the ten questions did this each time. The API runs the search at the start of the next response, which the [documentation](https://platform.claude.com/docs/en/agents-and-tools/tool-use/server-tools) describes. When a prompt follows instead, it answers 400, and would for every later request of the session.
 
+**Built on 2027-01-01**, without the login. Measured on macOS, arm64:
+
+- A new session starts in 0.46 s with `server-everything` through `npx`, and in 0.03 s without a server. The first of five starts took 0.75 s, with the package already in the cache of `npx`. So there is no list of tools on disk to avoid the wait: it could be out of date.
+- The feature adds 21 packages to `Cargo.lock`, of which 10 are for Windows only, and 4.3 MB to a release binary of 57 MB.
+- **`rmcp` is connected to without a `tracing` subscriber.** Its tasks keep the span they start in, so `mcp_connect`, and the `prompt` around it, ended with the server instead of with the connection.
+
 ## Plugins, considered
 
 You asked on 2026-12-28 whether almost everything could be a plugin loaded from `~/.config/fi/plugins/`, so that the core stays small and people build on it. **Not decided, and not a step of the build order.** What follows is where the discussion ended.

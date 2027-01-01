@@ -43,7 +43,7 @@ fn news(request: &str) -> Vec<String> {
 
 /// Answers the requests of the root with `root`, and those of its children with `children`, each in
 /// order, and returns both. Which comes first is not known.
-fn answer(sandbox: &Sandbox, root: &[String], children: &[String]) -> [Vec<String>; 2] {
+pub(crate) fn answer(sandbox: &Sandbox, root: &[String], children: &[String]) -> [Vec<String>; 2] {
     let mut asked = [Vec::new(), Vec::new()];
     for _ in 0..root.len() + children.len() {
         let request = sandbox.api.request();

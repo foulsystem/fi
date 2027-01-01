@@ -158,6 +158,8 @@ pub fn start(directory: &Path, level: Level) -> Result<Log, LogError> {
         })?;
     let filter = Targets::new()
         .with_default(LevelFilter::WARN)
+        // It quotes what a server sent.
+        .with_target("rmcp", LevelFilter::OFF)
         .with_target("fi::", level)
         .with_target("fi_", level);
     let lines = fmt::layer()
