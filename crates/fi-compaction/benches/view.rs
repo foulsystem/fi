@@ -41,7 +41,7 @@ fn said(count: usize, max_bytes: usize) -> (Vec<Item<'static>>, usize) {
 
 #[library_benchmark(setup = said)]
 #[bench::items_5000_room_for_all(5000, 1 << 20_u32)]
-#[bench::items_5000_160_kib(5000, 160 * 1024)]
+#[bench::items_5000_100_kib(5000, 100 * 1024)]
 fn rendered((items, max_bytes): (Vec<Item<'static>>, usize)) -> (String, Vec<Item<'static>>) {
     let text = view(black_box(&items), max_bytes);
     (text, items)

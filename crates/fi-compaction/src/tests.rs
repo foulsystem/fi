@@ -49,6 +49,27 @@ fn a_call_is_one_line_cut_after_200_bytes() {
 }
 
 #[test]
+fn only_the_last_100_calls_are_shown_and_all_that_was_said() {
+    let inputs: Vec<String> = (1_u8..=102).map(|id| format!("<{id}>")).collect();
+    let mut items = vec![item(0, Kind::Assistant("I look."))];
+    for (id, input) in (1..).zip(&inputs) {
+        items.push(item(id, call("nu", input, false)));
+    }
+    items.push(item(103, Kind::Assistant("done")));
+    let shown = view(&items, 1 << 20);
+    assert!(
+        shown
+            .starts_with("#0 assistant\nI look.\n\n[left out: #1 to #2]\n\n#3 assistant\nnu <3>\n"),
+        "{shown}"
+    );
+    assert_eq!(shown.matches("nu <").count(), 100);
+    assert!(
+        shown.ends_with("nu <102>\n\n#103 assistant\ndone\n"),
+        "{shown}"
+    );
+}
+
+#[test]
 fn a_long_text_loses_its_middle() {
     let text = format!("{}{}{}", "a".repeat(512), "é".repeat(1000), "z".repeat(512));
     assert_eq!(
