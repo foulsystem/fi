@@ -713,11 +713,11 @@ Built from the original entries every time, never from an earlier view, so repea
 
 - A header: tool output and reasoning were removed, the rest is verbatim, earlier claims need checking against the files, and `recall` finds what is missing. It says when to use `recall`: before relying on a detail that the view does not show. Models rarely do it unasked. It also says that what the user asked for still applies, unless a later message changes it.
 - Every user message and all visible assistant text, verbatim, each with its entry number (`#1253`).
-- One line per tool call: name, shortened input, and whether it failed.
+- One line for each of the last 100 tool calls: name, shortened input, and whether it failed. Older ones are left out, whatever the size of the view: [Compaction](docs/THINKING.md#compaction-vcc-by-default).
 - When compacting between tool calls, the results still to be read. An image among them is replaced by a line that says to call the tool again.
 - The reports of children: the first line only, once the model has answered them. The header lists the children, since the results that had their numbers are removed.
 
-Limit: 160 KiB, or `compaction.limit` taken as bytes when that is smaller, so that a low limit does not compact again at once. When not everything fits, room goes in this order, each from the newest back:
+Limit: 100 KiB, or `compaction.limit` taken as bytes when that is smaller, so that a low limit does not compact again at once. When not everything fits, room goes in this order, each from the newest back:
 
 1. The first user message, which is always there, then the last one.
 2. The results still to be read, and the reports.

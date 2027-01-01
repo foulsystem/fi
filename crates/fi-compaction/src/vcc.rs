@@ -2,8 +2,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Everything that was said, verbatim, and one line per call. What the user said is kept first,
-//! and the oldest of the rest is left out first.
+//! Everything that was said, verbatim, and one line for each of the latest calls. What the user
+//! said is kept first, and the oldest of the rest is left out first.
 
 use std::{borrow::Cow, collections::BTreeSet};
 
@@ -11,6 +11,10 @@ use crate::{Item, Kind};
 
 /// How much is shown of the name of a call, and of its input.
 const CALL_BYTES: usize = 200;
+
+/// How many calls are shown, the latest ones. Older ones are rarely of use again, and in a long
+/// session they would take the room of what was said.
+const MOST_CALLS: usize = 100;
 
 /// An item as it is shown.
 struct Block<'a> {
@@ -44,7 +48,7 @@ impl<'a> Block<'a> {
     }
 }
 
-/// Renders `items` in order. When they take more than `max_bytes`, room goes to the first message
+/// Renders `items` in order, without the calls before the last [`MOST_CALLS`]. When they take more than `max_bytes`, room goes to the first message
 /// of the user, the last one, the outputs, the other messages of the user, then the rest, each
 /// from the newest back. It stops at the first that does not fit. The first message of the user is
 /// always there. A `max_bytes` of at least 4 KiB is never passed.
@@ -87,15 +91,22 @@ pub fn view(items: &[Item<'_>], max_bytes: usize) -> String {
     view
 }
 
-/// The indexes of `items`, each with its rank, in the order in which they get room.
+/// The indexes of the `items` that may be shown, each with its rank, in the order in which they get
+/// room.
 fn by_rank(items: &[Item<'_>]) -> Vec<(u8, usize)> {
     let is_user = |item: &Item<'_>| matches!(item.kind, Kind::User(_));
     let first = items.iter().position(is_user);
     let last = items.iter().rposition(is_user);
+    let mut calls: usize = 0;
     let mut ranked: Vec<(u8, usize)> = items
         .iter()
         .enumerate()
         .rev()
+        .filter(|&(_, item)| {
+            let is_call = matches!(item.kind, Kind::Call { .. });
+            calls += usize::from(is_call);
+            !is_call || calls <= MOST_CALLS
+        })
         .map(|(at, item)| {
             let rank = match item.kind {
                 Kind::User(_) if first == Some(at) => 0,

@@ -228,6 +228,20 @@ It shares an idea with pi-vcc, not code or format, and it is not published until
 
 An estimate before that gave 44 sessions that lose messages of the user, when room was given from the newest entry back whatever its kind. That is why what the user said gets room first.
 
+**Only the last 100 calls**, and 100 KiB instead of 160, since 2027-01-01. In long sessions the lines of old calls took most of the view: 77% in the 52nd compaction of one session, which left out 140 of the 240 texts of the model. The same compactions rendered again, with the tokens of the context after them (0.51 for each byte of a call, 0.39 for the rest, within 2,500 of what 76 real ones took):
+
+| Calls | Limit | Tokens, middle case | Most | Texts kept in the last one |
+|---|---|---|---|---|
+| all | 160 KiB | 74,000 | 76,000 | 100 of 240 |
+| 200 | 100 KiB | 45,000 | 48,000 | 227 of 240 |
+| **100** | **100 KiB** | 37,000 | 45,000 | 240 of 240 |
+| 50 | 100 KiB | 33,000 | 44,000 | 240 of 240 |
+
+- **What old calls are good for:** the files they name. Of the files named again later, 92% were in the last 100 calls, and 96% in the last 200. `recall` finds the others.
+- **Cost:** the input of that session, replayed, costs 33% less, and still 19% less if each compaction makes the model read 20,000 tokens more. Three shorter sessions gain less than 8%, as their views were small already, and lose it if the model reads 10,000 tokens more.
+- **What it loses:** of 542 sessions, 4 lose messages of the user instead of 3.
+- **Not measured:** whether the model works as well from the smaller view.
+
 **PENpi-bench.** [It](https://github.com/penfieldlabs/PENpi-bench) (read at `75029d9`) asks for exact facts after the context was cut, 20 sessions for each agent. PENpi drops old messages without a summary and lets the model search them; pi summarises:
 
 | | Facts recalled | Cost |
@@ -288,7 +302,7 @@ Compacting from 100k after a pause saves 13% for 15% more compactions, so it is 
 | 150k | 75k | 6% less | 4% less | 5 |
 | 100k | 50k | 11% to 12% less | 5% to 6% less | 18 |
 
-The requests that read again are not counted, so the gap between the two is smaller still. fi compacts from 150k, or 75k after a pause. The view takes at most 160 KiB, which was thought to be about 50,000 tokens. It is more: after the 51 compactions of one long session, the context was 74,000 tokens in the middle case and 77,000 at most. So after a pause such a session can be compacted again for nothing.
+The requests that read again are not counted, so the gap between the two is smaller still. fi compacts from 150k, or 75k after a pause. The context after a compaction is [at most about 45,000 tokens](#compaction-vcc-by-default), well below both.
 
 **Why one breakpoint is enough inside a session.** Anthropic looks back 20 blocks for an earlier entry, and a run of tool calls or of results counts as one block. A turn adds two or three.
 
@@ -965,7 +979,7 @@ Asked by you on 2026-12-28. The repository of Claude Code (`83819c4`) holds its 
 |---|---|
 | SIGTERM left the running command alive (2.1.212) | the same, also when the terminal closed: fixed |
 | After a compaction, the model went on with its old task and not with the new prompt (2.1.347) | not seen, but the header could be read that way: reworded |
-| Idle compaction repeated after every pause and freed almost nothing (2.1.353) | possible in long sessions, whose [view](#prompt-cache) is about as large as `idle_limit`. Costs no model call, but the context is written again |
+| Idle compaction repeated after every pause and freed almost nothing (2.1.353) | was possible in long sessions, whose view was about as large as `idle_limit`: [made smaller](#compaction-vcc-by-default) |
 | Skills with Windows line endings lost their header (2.1.333) | not shared: a test covers it |
 | A session killed in the middle of a call ran it again | the call gets `interrupted, outcome unknown` |
 

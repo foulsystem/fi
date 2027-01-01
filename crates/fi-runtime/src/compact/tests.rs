@@ -507,17 +507,17 @@ fn view_of(entry: &Entry) -> &str {
 }
 
 #[test]
-fn a_view_fills_160_kib_when_the_limit_is_above() {
+fn a_view_fills_100_kib_when_the_limit_is_above() {
     let (mut session, tools, dir) = scratch("most");
-    // Four fit, with their headings.
-    let long = "x".repeat(40_000);
+    // Five fit, with their headings.
+    let long = "x".repeat(20_000);
     for _ in 0..10_u8 {
         session.append(&Entry::User(vec![text(&long)])).unwrap();
     }
     let (events, _shown) = mpsc::unbounded_channel();
     super::now(&mut session, &tools, 200_000, &events).unwrap();
     let context = session.context().unwrap();
-    assert_eq!(view_of(&context[0]).matches(&long).count(), 4);
+    assert_eq!(view_of(&context[0]).matches(&long).count(), 5);
     fs::remove_dir_all(&dir).unwrap();
 }
 

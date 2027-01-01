@@ -26,8 +26,8 @@ use crate::{inspect::context, toolbox::Toolbox};
 #[cfg(test)]
 mod tests;
 
-/// The most bytes of the view.
-const MOST_BYTES: usize = 160 * 1024;
+/// The most bytes of the view, about 40,000 tokens.
+const MOST_BYTES: usize = 100 * 1024;
 
 /// What the model reads before the view.
 const HEADER: &str = "\
