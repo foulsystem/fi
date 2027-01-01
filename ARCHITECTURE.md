@@ -848,8 +848,8 @@ A guide for writing `.nu` scripts is a skill, not part of this text: it is neede
   headers = { Authorization = { env = "NOTION_AUTH" } }
   ```
 
-  A value of `env` or `headers` is a string, or names a variable of fi that holds all of it. Nothing is replaced inside a string. fi shows none of these values in its errors or its log.
-- **Names:** `mcp__<server>__<tool>`, as in pi and Claude Code. The name of a server has no `_`, so a name splits in one way only. A tool that Claude's API would refuse is left out, and fi says so.
+  A value of `env` or `headers` is a string, or names a variable of fi that holds all of it. Nothing is replaced inside a string. fi shows none of these values, nor the URL, in its errors or its log.
+- **Names:** `mcp__<server>__<tool>`, as in pi and Claude Code. The name of a server has `a-z`, `0-9` and `-` only: without `_`, a name splits in one way, and Claude's API takes no dot. A tool that Claude's API would refuse is left out, and fi says so.
 - **Loading:** every tool is `deferred`. A provider without tool search would send all definitions. One line of the system prompt names the servers, or [Claude often does not search](docs/THINKING.md#mcp).
 - **Start:** a new session connects to all servers at once and waits 15 s at most. One that fails is reported, and the session goes on without it. `/new` tries only those again.
 - **Resume:** a session [keeps the tools it started with](#append-only), so a new server is for new sessions. A resumed session starts a server at the first call of one of its tools. A call to a tool that is gone fails, and the model reads why.

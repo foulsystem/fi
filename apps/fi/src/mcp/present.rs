@@ -136,12 +136,14 @@ fn read(path: &Path) -> Result<Described, McpError> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Described::default()),
         Err(error) => return Err(failed(error)),
     };
-    let entries: BTreeMap<String, Entry> =
-        toml::from_str(&text).map_err(|error| McpError::Parse {
+    let entries: BTreeMap<String, Entry> = toml::from_str(&text).map_err(|error| {
+        let line = line(&text, &error);
+        McpError::Parse {
             path: path.to_owned(),
-            line: line(&text, &error),
-            why: why(&error),
-        })?;
+            line,
+            why: why(&error, text.lines().nth(line - 1).unwrap_or_default()),
+        }
+    })?;
     let literal = entries.values().any(|entry| {
         let values = entry.env.iter().chain(&entry.headers);
         values
@@ -201,9 +203,13 @@ fn line(text: &str, error: &toml::de::Error) -> usize {
     before.filter(|byte| *byte == b'\n').count() + 1
 }
 
-/// What is wrong, without the string that serde quotes when it expected something else.
-fn why(error: &toml::de::Error) -> String {
+/// What is wrong in `line`, without the string that serde quotes when it expected something else.
+fn why(error: &toml::de::Error, line: &str) -> String {
     let message = error.message();
+    // `[grep.app]`, from someone who names a server after its site.
+    if message.starts_with("unknown field ") && line.trim_start().starts_with('[') {
+        return format!("{message}. The name of a server has no dot");
+    }
     match message.rsplit_once(", expected ") {
         Some((found, expected)) if found.starts_with("invalid type: string ") => {
             format!("invalid type: string, expected {expected}")
@@ -288,6 +294,14 @@ mod tests {
         let secret = format!("'{MARKER}'");
         for (text, said) in [
             ("[a]\ncomand = 'x'", "line 2: unknown field `comand`"),
+            (
+                "[a]\nurl = 'http://a'\n[grep.app]\nurl = 'http://b'",
+                "line 3: unknown field `app`, expected one of `command`, `args`, `env`, `url`, `headers`. The name of a server has no dot",
+            ),
+            (
+                "['grep.app']\nurl = 'http://a'",
+                "\"grep.app\" is not a name",
+            ),
             ("[a]", "\"a\" takes `command`"),
             ("[a]\ncommand = 'x'\nurl = 'http://a'", "\"a\" takes"),
             ("[a]\ncommand = 'x'\nheaders = {}", "\"a\" takes"),

@@ -55,6 +55,8 @@ libsqlite3-sys = { version = "0.40.0", features = ["bundled"] }
 pulldown-cmark = { version = "0.13", default-features = false }
 ratatui = { version = "=0.30.2", default-features = false, features = ["crossterm"] }
 ratatui-textarea = { version = "=0.9.5", default-features = false, features = ["crossterm"] }
+# The same as in `rmcp`, whose errors hold its errors.
+reqwest = { version = "0.13.2", default-features = false }
 rmcp = { version = "=3.17.1", default-features = false, features = [
     "client",
     "reqwest",
