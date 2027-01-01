@@ -19,7 +19,7 @@ use std::{
 use fi_core::Entry;
 use serde::Deserialize;
 
-pub use crate::login::{Login, LoginError, Method};
+pub use crate::login::{Callback, Login, LoginError, Method};
 
 /// The model asked when none is chosen.
 pub const DEFAULT_MODEL: &str = "claude-opus-5-6";

@@ -1,0 +1,10 @@
+{
+  "client_id": "https://foulsystem.github.io/fi/client.json",
+  "client_name": "fi",
+  "client_uri": "https://github.com/foulsystem/fi",
+  "application_type": "native",
+  "redirect_uris": ["http://localhost:53692/callback"],
+  "grant_types": ["authorization_code", "refresh_token"],
+  "response_types": ["code"],
+  "token_endpoint_auth_method": "none"
+}

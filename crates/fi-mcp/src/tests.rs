@@ -21,6 +21,8 @@ use serde_json::value::RawValue;
 use tempfile::TempDir;
 use tokio::{sync::watch, time};
 
+mod login;
+
 use crate::{Host, Listed, Name, Server, Servers, Value};
 
 /// What a secret of the user has in it.
@@ -53,6 +55,7 @@ impl Scratch {
             }),
             directory: self.0.path().to_owned(),
             logs: self.path("logs"),
+            logins: self.path("logins"),
         }
     }
 
@@ -406,7 +409,10 @@ async fn a_variable_that_is_missing_leaves_out_its_server() {
         [
             ("a", named("a", "NONE")),
             ("b", named("b", "EMPTY")),
-            ("c", Server::remote("http://127.0.0.1:1", lines).unwrap()),
+            (
+                "c",
+                Server::remote("http://127.0.0.1:1", lines, None).unwrap(),
+            ),
             ("d", scratch.server("d", "")),
         ],
         LIMIT,
@@ -424,56 +430,67 @@ async fn a_variable_that_is_missing_leaves_out_its_server() {
     servers.close().await;
 }
 
-/// Answers each request of an old server over HTTP with a fixed result, and sends its headers to
-/// `got` first.
+/// Reads the head of a request, in lower case, and its body.
+fn request(stream: &TcpStream) -> (String, String) {
+    let mut reader = BufReader::new(stream);
+    let mut head = String::new();
+    while !head.ends_with("\r\n\r\n") {
+        assert_ne!(reader.read_line(&mut head).unwrap(), 0);
+    }
+    head.make_ascii_lowercase();
+    let length = head
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length: "))
+        .map_or(0, |length| length.parse().unwrap());
+    let mut body = vec![0_u8; length];
+    reader.read_exact(&mut body).unwrap();
+    (head, String::from_utf8(body).unwrap())
+}
+
+/// The status and the body that an old server answers to a request, always the same.
+fn answer(head: &str, body: &str) -> (i32, String) {
+    let body: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+    let id = &body["id"];
+    if id.is_null() {
+        let status = if head.starts_with("post") {
+            202_i32
+        } else {
+            405_i32
+        };
+        return (status, String::new());
+    }
+    let result = match body["method"].as_str() {
+        Some("initialize") => {
+            r#""result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"t","version":"1"}}"#
+        }
+        Some("tools/list") => {
+            r#""result":{"tools":[{"name":"hello","inputSchema":{"type":"object"}}]}"#
+        }
+        Some("tools/call") => r#""result":{"content":[{"type":"text","text":"hello"}]}"#,
+        _ => r#""error":{"code":-32601,"message":"no"}"#,
+    };
+    (200, format!(r#"{{"jsonrpc":"2.0","id":{id},{result}}}"#))
+}
+
+/// `headers` are whole lines.
+fn reply(mut stream: &TcpStream, status: i32, headers: &str, body: &str) {
+    write!(
+        stream,
+        "HTTP/1.1 {status} x\r\n{headers}content-type: application/json\r\ncontent-length: {}\r\n\
+         connection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+}
+
+/// Is an old server over HTTP, and sends the head of each request to `got` before it answers.
 fn http(listener: &TcpListener, got: &mpsc::Sender<String>) {
     for stream in listener.incoming() {
-        let mut stream: TcpStream = stream.unwrap();
-        let mut reader = BufReader::new(stream.try_clone().unwrap());
-        let mut head = String::new();
-        while !head.ends_with("\r\n\r\n") {
-            assert_ne!(reader.read_line(&mut head).unwrap(), 0);
-        }
-        head.make_ascii_lowercase();
-        let length = head
-            .lines()
-            .find_map(|line| line.strip_prefix("content-length: "))
-            .map_or(0, |length| length.parse().unwrap());
-        let mut body = vec![0_u8; length];
-        reader.read_exact(&mut body).unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
-        let id = &body["id"];
-        let result = match body["method"].as_str() {
-            Some("initialize") => {
-                r#""result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"t","version":"1"}}"#
-            }
-            Some("tools/list") => {
-                r#""result":{"tools":[{"name":"hello","inputSchema":{"type":"object"}}]}"#
-            }
-            Some("tools/call") => r#""result":{"content":[{"type":"text","text":"hello"}]}"#,
-            _ => r#""error":{"code":-32601,"message":"no"}"#,
-        };
-        let (status, body) = if id.is_null() {
-            let status = if head.starts_with("post") {
-                202_i32
-            } else {
-                405_i32
-            };
-            (status, String::new())
-        } else {
-            (
-                200_i32,
-                format!(r#"{{"jsonrpc":"2.0","id":{id},{result}}}"#),
-            )
-        };
+        let stream: TcpStream = stream.unwrap();
+        let (head, body) = request(&stream);
+        let (status, body) = answer(&head, &body);
         got.send(head).unwrap();
-        write!(
-            stream,
-            "HTTP/1.1 {status} x\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
-             connection: close\r\n\r\n{body}",
-            body.len()
-        )
-        .unwrap();
+        reply(&stream, status, "", &body);
     }
 }
 
@@ -489,7 +506,7 @@ async fn a_remote_server_gets_the_headers_with_every_request() {
         ),
         ("X-Key".to_owned(), Value::Literal(format!("{MARKER}2"))),
     ];
-    let server = Server::remote(&url, headers).unwrap();
+    let server = Server::remote(&url, headers, None).unwrap();
     let (sender, got) = mpsc::channel();
     // Nothing waits for it: it ends with the test.
     thread::spawn(move || http(&listener, &sender));
@@ -545,11 +562,11 @@ async fn a_remote_server_that_cannot_be_used_says_why_and_no_url() {
         .unwrap();
     for (address, expected) in [
         (closed, "Connection refused"),
-        (status("401"), "it wants a login"),
+        (status("401"), "it needs a login: fi mcp login a"),
         (status("404"), "404"),
     ] {
         let url = format!("http://{address}/mcp?key={MARKER}");
-        let server = Server::remote(&url, Vec::new()).unwrap();
+        let server = Server::remote(&url, Vec::new(), None).unwrap();
         let servers = scratch.servers([("a", server)], LIMIT);
         let listed = servers.list().await;
         let called = call(&servers, "mcp__a__hello").await;
@@ -568,7 +585,7 @@ fn neither_an_error_nor_a_debug_shows_a_value() {
     let secret = || Value::Literal(MARKER.to_owned());
     let local = scratch.with("a", MARKER, vec![("KEY".to_owned(), secret())]);
     let url = format!("https://example.com/{MARKER}?k={MARKER}");
-    let remote = Server::remote(&url, vec![("X-Key".to_owned(), secret())]).unwrap();
+    let remote = Server::remote(&url, vec![("X-Key".to_owned(), secret())], None).unwrap();
     let servers = scratch.servers([("a", local), ("b", remote)], LIMIT);
     let shown = format!("{servers:?}");
     assert!(!shown.contains(MARKER), "{shown}");
@@ -582,7 +599,7 @@ fn neither_an_error_nor_a_debug_shows_a_value() {
         ("http://a", "x", "s3cret\n"),
     ] {
         let value = Value::Literal(value.to_owned());
-        let error = Server::remote(url, vec![(header.to_owned(), value)]).unwrap_err();
+        let error = Server::remote(url, vec![(header.to_owned(), value)], None).unwrap_err();
         let shown = format!("{error} {error:?}");
         assert!(!shown.contains(MARKER), "{shown}");
     }

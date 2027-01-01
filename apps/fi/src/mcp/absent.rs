@@ -6,11 +6,16 @@
 
 use std::{future::Ready, path::Path};
 
+use clap::Subcommand;
 use fi_core::ToolSpec;
 use fi_extension::Extension;
 
 use super::FILE;
 use crate::FiError;
+
+/// The commands of MCP: none.
+#[derive(Debug, Subcommand)]
+pub(crate) enum Command {}
 
 #[derive(Debug, Clone)]
 pub(crate) enum Servers {}
@@ -36,6 +41,14 @@ impl Servers {
     pub(crate) fn close(&self) -> Ready<()> {
         match *self {}
     }
+}
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "the same signature as with the feature"
+)]
+pub(crate) fn run(command: Command) -> Ready<Result<(), FiError>> {
+    match command {}
 }
 
 #[expect(

@@ -86,7 +86,7 @@ live:
     FI_DATA="${XDG_DATA_HOME:-$HOME/.local/share}/fi" cargo tests --run-ignored only
 
 # Run the official conformance suite of MCP against `fi-mcp`. It needs Node and the network. Left out: what asks the
-# client for input, which fi declines, and the logins, which it does not have.
+# client for input, which fi declines, and the extensions for logins without a user.
 conformance:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -97,7 +97,13 @@ conformance:
     }
     suite 2025-11-25 tools_call
     for scenario in tools_call request-metadata http-standard-headers http-custom-headers http-invalid-tool-headers \
-        json-schema-ref-no-deref; do
+        json-schema-ref-no-deref \
+        auth/{metadata-default,metadata-var1,metadata-var2,metadata-var3,metadata-issuer-mismatch} \
+        auth/{basic-cimd,pre-registration,resource-mismatch,authorization-server-migration} \
+        auth/{scope-from-www-authenticate,scope-from-scopes-supported,scope-omitted-when-undefined} \
+        auth/{scope-step-up,scope-retry-limit,offline-access-scope,offline-access-not-supported} \
+        auth/token-endpoint-auth-{basic,post,none} \
+        auth/iss-{supported,not-advertised,supported-missing,wrong-issuer,unexpected,normalized}; do
         suite 2026-07-28 "$scenario"
     done
 

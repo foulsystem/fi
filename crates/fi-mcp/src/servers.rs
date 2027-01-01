@@ -18,7 +18,8 @@ use std::{
 
 use fi_core::{Cancel, Content, Effect, ToolOutput, ToolSpec};
 use fi_extension::{Extension, Tool, ToolCall, hook};
-use http::{HeaderName, HeaderValue, Uri};
+use http::{HeaderName, HeaderValue, Uri, header::AUTHORIZATION};
+use reqwest::redirect::Policy;
 use rmcp::{
     Peer, RoleClient, ServiceError,
     model::{
@@ -28,6 +29,7 @@ use rmcp::{
     service::{ClientInitializeError, ClientLifecycleMode, ClientServiceExt as _, RunningService},
     transport::{
         StreamableHttpClientTransport, TokioChildProcess,
+        auth::AuthClient,
         streamable_http_client::{StreamableHttpClientTransportConfig, StreamableHttpError},
     },
 };
@@ -36,7 +38,11 @@ use tracing::{
     Instrument as _, field, info_span, instrument::WithSubscriber as _, subscriber::NoSubscriber,
 };
 
-use crate::{Name, Server, Value, definition, server::Kind};
+use crate::{
+    App, Login, LoginError, Name, Server, Value, definition,
+    login::{Registered, Store, needed, said},
+    server::{Client, Kind},
+};
 
 /// How long a server has to connect and to list its tools. `rmcp` waits 10 s for a server of before
 /// 2026-07-28 that ignores its first request, and only then speaks the older protocol.
@@ -60,6 +66,8 @@ pub struct Host {
     pub directory: PathBuf,
     /// Where the standard error of each local server goes, as `<server>.log`. Created with the first.
     pub logs: PathBuf,
+    /// Where the login to each remote server is kept, as `<server>.json`. Created with the first.
+    pub logins: PathBuf,
 }
 
 impl fmt::Debug for Host {
@@ -68,6 +76,7 @@ impl fmt::Debug for Host {
             .debug_struct("Host")
             .field("directory", &self.directory)
             .field("logs", &self.logs)
+            .field("logins", &self.logins)
             .finish_non_exhaustive()
     }
 }
@@ -97,6 +106,11 @@ enum ConnectError {
     Initialize(#[source] Box<ClientInitializeError>),
     #[error("cannot list its tools")]
     List(#[source] ServiceError),
+    /// The kept login is of no use.
+    #[error("{0}")]
+    Login(String),
+    #[error("cannot make an HTTP client")]
+    Http(#[source] reqwest::Error),
 }
 
 /// The servers of a process, which all its sessions share.
@@ -192,6 +206,24 @@ impl Servers {
         }
     }
 
+    /// Starts a login to the server `name` as `app`, for `scopes` and those of the last login, or for
+    /// what the server asks when `scopes` is empty.
+    ///
+    /// # Errors
+    ///
+    /// When the server takes no login, or its authorization server none of fi.
+    pub async fn login(
+        &self,
+        name: &str,
+        scopes: &[String],
+        app: App,
+    ) -> Result<Login, LoginError> {
+        match self.0.get(name) {
+            Some(one) => one.login(scopes, app).await,
+            None => Err(LoginError::NoServer(name.to_owned())),
+        }
+    }
+
     /// Disconnects from every server, and waits for the local ones to end.
     pub async fn close(&self) {
         let mut tasks: JoinSet<()> = JoinSet::new();
@@ -204,7 +236,7 @@ impl Servers {
     }
 }
 
-type Client = RunningService<RoleClient, ClientConfig>;
+type Connection = RunningService<RoleClient, ClientConfig>;
 
 struct One {
     name: Name,
@@ -217,9 +249,11 @@ struct One {
 
 #[derive(Default)]
 struct State {
-    client: Option<Client>,
+    client: Option<Connection>,
     /// What the client listed. Without it, the client is not one to call.
     listed: Option<Listed>,
+    /// The `client_id` of the login that it connected with.
+    login: Option<String>,
 }
 
 impl fmt::Debug for One {
@@ -298,7 +332,9 @@ impl One {
 
     async fn peer(&self) -> Result<Peer<RoleClient>, ConnectError> {
         let mut state = self.state.lock().await;
-        match state.peer() {
+        // `rmcp` reads the tokens for each request, but a connection stays with its client.
+        let login = self.store().and_then(|store| store.client_id());
+        match state.peer().filter(|_| state.login == login) {
             Some(peer) => Ok(peer),
             None => self.connect(&mut state).await,
         }
@@ -328,15 +364,7 @@ impl One {
 
     async fn open(&self, state: &mut State) -> Result<Peer<RoleClient>, ConnectError> {
         state.close().await;
-        let version = ClientLifecycleMode::Auto {
-            preferred_versions: vec![ProtocolVersion::LATEST],
-            legacy_version: None,
-        };
-        // Without a capability, a server can ask nothing of the user or the model.
-        let fi = ClientConfig::new(
-            ClientCapabilities::default(),
-            Implementation::new("fi", env!("CARGO_PKG_VERSION")),
-        );
+        let (fi, version) = introduction();
         let client = match self.server {
             Kind::Local {
                 ref command,
@@ -349,9 +377,26 @@ impl One {
             Kind::Remote {
                 ref url,
                 ref headers,
+                ref client,
             } => {
-                let server = StreamableHttpClientTransport::from_config(self.reach(url, headers)?);
-                fi.serve_with_lifecycle(server, version).await
+                let config = self.reach(url, headers)?;
+                let mut manager = None;
+                if let Some(store) = self.store() {
+                    state.login = store.client_id();
+                    let client = self.registered(client.as_ref())?;
+                    manager = store
+                        .manager(client)
+                        .await
+                        .map_err(|error| ConnectError::Login(said(&error, &self.name)))?;
+                }
+                if let Some(manager) = manager {
+                    let client = AuthClient::new(follower()?, manager);
+                    let server = StreamableHttpClientTransport::with_client(client, config);
+                    fi.serve_with_lifecycle(server, version).await
+                } else {
+                    let server = StreamableHttpClientTransport::from_config(config);
+                    fi.serve_with_lifecycle(server, version).await
+                }
             }
         }
         .map_err(|error| ConnectError::Initialize(Box::new(error)))?;
@@ -448,6 +493,76 @@ impl One {
         Ok(StreamableHttpClientTransportConfig::with_uri(url.to_string()).custom_headers(sent))
     }
 
+    /// Where its login is kept. None for a server that takes none: a local one, or one that gets its
+    /// `Authorization` from the user.
+    fn store(&self) -> Option<Store> {
+        match self.server {
+            Kind::Remote {
+                ref url,
+                ref headers,
+                ..
+            } if headers.iter().all(|header| header.0 != AUTHORIZATION) => {
+                Some(Store::new(&self.host.logins, &self.name, url))
+            }
+            Kind::Local { .. } | Kind::Remote { .. } => None,
+        }
+    }
+
+    fn registered(&self, client: Option<&Client>) -> Result<Option<Registered>, ConnectError> {
+        let Some(client) = client else {
+            return Ok(None);
+        };
+        let secret = client.secret.as_ref().map(|secret| self.value(secret));
+        Ok(Some(Registered {
+            id: client.id.clone(),
+            secret: secret.transpose()?,
+        }))
+    }
+
+    async fn login(&self, scopes: &[String], app: App) -> Result<Login, LoginError> {
+        let Kind::Remote {
+            ref url,
+            ref headers,
+            ref client,
+        } = self.server
+        else {
+            return Err(LoginError::Local(self.name.clone()));
+        };
+        let Some(store) = self.store() else {
+            return Err(LoginError::Headers(self.name.clone()));
+        };
+        let failed = |error: ConnectError| LoginError::Failed {
+            name: self.name.clone(),
+            why: self.explain(&error),
+        };
+        let client = self.registered(client.as_ref()).map_err(failed)?;
+
+        // What it answers without a login says where to get one.
+        let (fi, version) = introduction();
+        let config = self.reach(url, headers).map_err(failed)?;
+        let server = StreamableHttpClientTransport::from_config(config);
+        let connected = fi.serve_with_lifecycle(server, version);
+        let error = match time::timeout(self.limit, connected).await {
+            Ok(Ok(mut connection)) => {
+                // Only a panic of its task is an error.
+                drop(connection.close().await);
+                None
+            }
+            Ok(Err(error)) => Some(error),
+            Err(_) => return Err(failed(ConnectError::Timeout(self.limit))),
+        };
+        let challenge = error.as_ref().and_then(|error| error.auth_challenge());
+        let challenge = challenge.map(ToOwned::to_owned);
+        let login = Login::start(&self.name, store, challenge, client, scopes, app).await;
+        match (login, error) {
+            // It may be down.
+            (Err(LoginError::NotAsked(_)), Some(error)) => {
+                Err(failed(ConnectError::Initialize(Box::new(error))))
+            }
+            (login, _) => login,
+        }
+    }
+
     fn value(&self, value: &Value) -> Result<String, ConnectError> {
         match *value {
             Value::Literal(ref text) => Ok(text.clone()),
@@ -459,12 +574,7 @@ impl One {
 
     /// An error and its causes, in one line, and where the server may say more.
     fn explain(&self, error: &(dyn Error + 'static)) -> String {
-        let mut said = printable(&causes(error).join(": "));
-        // A server can answer with a whole page.
-        if let Some((end, _)) = said.char_indices().nth(MOST_SAID) {
-            said.truncate(end);
-            said.push('…');
-        }
+        let said = short(&self.causes(error).join(": "));
         let log = self.log_path();
         if matches!(self.server, Kind::Local { .. })
             && log.metadata().is_ok_and(|log| log.len() > 0)
@@ -473,65 +583,132 @@ impl One {
         }
         said
     }
-}
 
-/// What `error` and its causes say. The texts of `rmcp` about its transport name Rust types, and
-/// quote the URL, which can hold a secret, so what the transport says replaces them.
-fn causes(error: &(dyn Error + 'static)) -> Vec<String> {
-    let mut said = Vec::new();
-    let mut next = Some(error);
-    while let Some(error) = next {
-        let initialize = error
-            .downcast_ref::<Box<ClientInitializeError>>()
-            .map(|error| &**error)
-            .or_else(|| error.downcast_ref());
-        if let Some(error) = initialize
-            && let ClientInitializeError::LegacyFallbackFailed { ref fallback, .. } = *error
-        {
-            next = Some(&**fallback);
-            continue;
+    /// What `error` and its causes say. The texts of `rmcp` about its transport name Rust types, and
+    /// quote the URL, which can hold a secret, so what the transport says replaces them.
+    fn causes(&self, error: &(dyn Error + 'static)) -> Vec<String> {
+        let mut said = Vec::new();
+        let mut next = Some(error);
+        while let Some(error) = next {
+            let initialize = error
+                .downcast_ref::<Box<ClientInitializeError>>()
+                .map(|error| &**error)
+                .or_else(|| error.downcast_ref());
+            if let Some(error) = initialize
+                && let ClientInitializeError::LegacyFallbackFailed { ref fallback, .. } = *error
+            {
+                next = Some(&**fallback);
+                continue;
+            }
+            if let Some(error) = initialize
+                && let ClientInitializeError::TransportError { ref error, .. } = *error
+            {
+                said.extend(self.transport(&*error.error));
+                break;
+            }
+            if let Some(error) = error.downcast_ref()
+                && let ServiceError::TransportSend(ref error) = *error
+            {
+                said.extend(self.transport(&*error.error));
+                break;
+            }
+            said.push(error.to_string());
+            next = error.source();
         }
-        if let Some(error) = initialize
-            && let ClientInitializeError::TransportError { ref error, .. } = *error
-        {
-            said.extend(transport(&*error.error));
-            break;
-        }
-        if let Some(error) = error.downcast_ref()
-            && let ServiceError::TransportSend(ref error) = *error
-        {
-            said.extend(transport(&*error.error));
-            break;
-        }
-        said.push(error.to_string());
-        next = error.source();
+        said
     }
-    said
-}
 
-fn transport(error: &(dyn Error + 'static)) -> Vec<String> {
-    let http = error.downcast_ref::<StreamableHttpError<reqwest::Error>>();
-    if let Some(http) = http
-        && let StreamableHttpError::Client(ref error) = *http
-    {
-        let text = error.to_string();
-        let text = match error.url() {
-            Some(url) => text.replace(&format!(" for url ({url})"), ""),
-            None => text,
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "every other error says what it is"
+    )]
+    fn transport(&self, error: &(dyn Error + 'static)) -> Vec<String> {
+        let Some(http) = error.downcast_ref::<StreamableHttpError<reqwest::Error>>() else {
+            return vec![error.to_string()];
         };
-        let causes = iter::successors(error.source(), |cause| (*cause).source());
-        return iter::once(text)
-            .chain(causes.map(ToString::to_string))
-            .collect();
+        let text = match *http {
+            StreamableHttpError::Client(ref error) => return request(error),
+            StreamableHttpError::AuthRequired(_) if self.store().is_some() => needed(&self.name),
+            StreamableHttpError::AuthRequired(_) => {
+                "it refuses the `Authorization` of `headers`".to_owned()
+            }
+            StreamableHttpError::InsufficientScope(ref error) => {
+                let scopes = error.required_scope.as_deref().map(scopes);
+                let scopes = scopes.filter(|scopes| !scopes.is_empty());
+                match (scopes, self.store()) {
+                    (Some(scopes), Some(_)) => format!(
+                        "the login does not allow it: fi mcp login {} --scope {}",
+                        self.name,
+                        scopes.join(" --scope ")
+                    ),
+                    (Some(scopes), None) => format!(
+                        "the `Authorization` of `headers` lacks the scope {}",
+                        scopes.join(" ")
+                    ),
+                    (None, _) => "it does not allow it".to_owned(),
+                }
+            }
+            StreamableHttpError::Auth(ref error) => said(error, &self.name),
+            ref http => http.to_string(),
+        };
+        vec![text]
     }
-    if http.is_some_and(|http| matches!(*http, StreamableHttpError::AuthRequired(_))) {
-        return vec![LOGIN.to_owned()];
-    }
-    vec![error.to_string()]
 }
 
-/// What a server that answers 401 wants.
-const LOGIN: &str = "it wants a login, which fi cannot do yet, or a token in `headers`";
+/// How fi presents itself. Without a capability, a server can ask nothing of the user or the model.
+fn introduction() -> (ClientConfig, ClientLifecycleMode) {
+    let fi = ClientConfig::new(
+        ClientCapabilities::default(),
+        Implementation::new("fi", env!("CARGO_PKG_VERSION")),
+    );
+    let version = ClientLifecycleMode::Auto {
+        preferred_versions: vec![ProtocolVersion::LATEST],
+        legacy_version: None,
+    };
+    (fi, version)
+}
+
+/// The HTTP client of a connection with a login, like the one `rmcp` makes without, which it keeps
+/// private: a redirect to another origin would take the headers of the user there.
+fn follower() -> Result<reqwest::Client, ConnectError> {
+    let follow = Policy::custom(|attempt| {
+        let same =
+            (attempt.previous().last()).is_some_and(|from| from.origin() == attempt.url().origin());
+        if same && matches!(attempt.status().as_u16(), 307 | 308) && attempt.previous().len() < 10 {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    });
+    let client = reqwest::Client::builder()
+        .pool_max_idle_per_host(0)
+        .redirect(follow)
+        .build();
+    client.map_err(ConnectError::Http)
+}
+
+/// What a request that failed says, and why, without its URL.
+pub(crate) fn request(error: &(dyn Error + 'static)) -> Vec<String> {
+    let mut text = error.to_string();
+    let url = error.downcast_ref().and_then(reqwest::Error::url);
+    if let Some(url) = url {
+        text = text.replace(&format!(" for url ({url})"), "");
+    }
+    let causes = iter::successors(error.source(), |cause| (*cause).source());
+    iter::once(text)
+        .chain(causes.map(ToString::to_string))
+        .collect()
+}
+
+/// The scopes in `asked`, which a server wrote and the user gives to a shell: only those that mean
+/// nothing to it.
+fn scopes(asked: &str) -> Vec<&str> {
+    let plain = |one: char| one.is_ascii_alphanumeric() || ":/._-".contains(one);
+    asked
+        .split_whitespace()
+        .filter(|scope| !scope.starts_with('-') && scope.chars().all(plain))
+        .collect()
+}
 
 /// The output of a cancelled call.
 const CANCELLED: &str = "cancelled by user";
@@ -542,6 +719,16 @@ fn failed(why: String, effect: Effect) -> ToolOutput {
         failed: true,
         effect,
     }
+}
+
+/// [`printable`], and short: a server can answer with a whole page.
+pub(crate) fn short(text: &str) -> String {
+    let mut text = printable(text);
+    if let Some((end, _)) = text.char_indices().nth(MOST_SAID) {
+        text.truncate(end);
+        text.push('…');
+    }
+    text
 }
 
 /// `text` on one line, without what could drive a terminal: it may come from a server.

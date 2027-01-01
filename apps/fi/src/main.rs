@@ -126,6 +126,8 @@ enum Command {
     },
     /// List the models and their prices.
     Models,
+    #[command(flatten)]
+    Mcp(mcp::Command),
 }
 
 /// What `fi search` searches for.
@@ -319,6 +321,7 @@ async fn run(args: Args) -> Result<ExitCode, FiError> {
             let (provider, _) = provider(Login::at(&data), config.anthropic.credential, model)?;
             models::list(&open_store(&data)?, &provider).await?;
         }
+        Some(Command::Mcp(command)) => mcp::run(command).await?,
         None => {
             let target = match (args.session, args.latest, args.prompt) {
                 (Some(id), _, prompt) => Target::Numbered {

@@ -31,8 +31,41 @@ use crate::login::LoginError;
 /// The only path that is answered.
 pub(super) const PATH: &str = "/callback";
 
-/// How a callback ends the sign-in: with a code, or with why it was refused.
+/// How a callback ends the sign-in: with a query that has a code, or with why it was refused.
 type Outcome = Result<String, String>;
+
+/// Where the browser of this machine is sent back to, unless the port is taken.
+pub(super) const PORT: u16 = 53692;
+
+/// The callback of a login to something else than Claude.
+#[derive(Debug)]
+pub struct Callback(TcpListener);
+
+impl Callback {
+    /// The URL to send the browser back to.
+    pub const REDIRECT: &str = "http://localhost:53692/callback";
+
+    /// Listens on the port of [`Callback::REDIRECT`] only: an authorization server may know fi by
+    /// that URL.
+    ///
+    /// # Errors
+    ///
+    /// When the port is taken.
+    pub async fn listen() -> Result<Self, LoginError> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, PORT)).await;
+        listener.map(Self).map_err(LoginError::Port)
+    }
+
+    /// Waits until the browser comes back with `state`, and returns the URL it was sent to.
+    ///
+    /// # Errors
+    ///
+    /// When the login was refused.
+    pub async fn wait(self, state: &str) -> Result<String, LoginError> {
+        let query = wait(self.0, state).await?;
+        Ok(format!("{}?{query}", Self::REDIRECT))
+    }
+}
 
 /// Listens on `port` of this machine, or on a free one when that is taken.
 pub(super) async fn listen(port: u16) -> Result<TcpListener, LoginError> {
@@ -44,7 +77,8 @@ pub(super) async fn listen(port: u16) -> Result<TcpListener, LoginError> {
         .map_err(LoginError::Listen)
 }
 
-/// Answers on `listener` until a callback with `state` brings a code or an error.
+/// Answers on `listener` until a callback with `state` brings a code, and returns its query, or an
+/// error.
 pub(super) async fn wait(listener: TcpListener, state: &str) -> Result<String, LoginError> {
     let state: Arc<str> = state.into();
     // At once: a browser may open a connection that it sends nothing on.
@@ -99,13 +133,15 @@ fn judge(request: &Request<Incoming>, state: &str) -> (StatusCode, &'static str,
     }
     if let Some(error) = param(query, "error") {
         let why = param(query, "error_description").unwrap_or(error);
+        // Shown in a terminal.
+        let why = why.replace(char::is_control, " ");
         let text = "Sign-in failed. You can close this window.";
         return (StatusCode::BAD_REQUEST, text, Some(Err(why)));
     }
     match param(query, "code") {
-        Some(code) => {
+        Some(_) => {
             let text = "fi has the code. You can close this window.";
-            (StatusCode::OK, text, Some(Ok(code)))
+            (StatusCode::OK, text, Some(Ok(query.to_owned())))
         }
         None => (StatusCode::BAD_REQUEST, "Sign-in failed: no code.", None),
     }
@@ -126,4 +162,25 @@ fn page(status: StatusCode, text: &'static str) -> Response<Full<Bytes>> {
     let plain = HeaderValue::from_static("text/plain; charset=utf-8");
     response.headers_mut().insert(CONTENT_TYPE, plain);
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::{io::AsyncWriteExt as _, net::TcpStream};
+
+    use super::{Callback, Ipv4Addr, PATH, PORT, TcpListener};
+
+    #[tokio::test]
+    async fn a_callback_returns_the_whole_url() {
+        assert_eq!(Callback::REDIRECT, format!("http://localhost:{PORT}{PATH}"));
+        // Any free port: fi may be signing in on this machine.
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut browser = TcpStream::connect(address).await.unwrap();
+        let query = "code=c&state=s&iss=https%3A%2F%2Fa";
+        let request = format!("GET {PATH}?{query} HTTP/1.1\r\nhost: localhost\r\n\r\n");
+        browser.write_all(request.as_bytes()).await.unwrap();
+        let url = Callback(listener).wait("s").await.unwrap();
+        assert_eq!(url, format!("{}?{query}", Callback::REDIRECT));
+    }
 }

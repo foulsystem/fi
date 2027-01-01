@@ -170,6 +170,35 @@ fn no_server_is_left_after_a_signal_or_a_failed_start() {
 }
 
 #[test]
+fn a_login_that_cannot_be_and_a_logout_say_so() {
+    let sandbox = Sandbox::new("mcp-login");
+    let (text, folder) = server(&sandbox);
+    let ended = |args: &[&str]| {
+        let (code, out, said) = sandbox.ended(&[&["mcp"], args].concat());
+        assert_eq!(out, "");
+        (code, said)
+    };
+    let logout = (Some(0_i32), "not logged in to a\n".to_owned());
+    let none = (Some(1_i32), "error: there is no server \"a\"\n".to_owned());
+    assert_eq!(ended(&["login", "a"]), none);
+    // The login of a server that is described no more can be forgotten.
+    assert_eq!(ended(&["logout", "a"]), logout);
+    describe(&sandbox, &text);
+    assert_eq!(ended(&["logout", "a"]), logout);
+    let (code, said) = ended(&["logout", "../a"]);
+    assert_eq!(code, Some(1_i32), "{said}");
+
+    let login = sandbox.root.join("data/fi/mcp/a.json");
+    fs::create_dir_all(login.parent().unwrap()).unwrap();
+    fs::write(&login, "broken").unwrap();
+    let logout = (Some(0_i32), "logged out of a\n".to_owned());
+    assert_eq!(ended(&["logout", "a"]), logout);
+    assert!(!login.exists());
+    assert_eq!(starts(&folder), 0);
+    sandbox.remove();
+}
+
+#[test]
 fn a_broken_file_leaves_no_session() {
     let sandbox = Sandbox::new("mcp-broken");
     describe(&sandbox, "[a]\ncomand = 'x'");
@@ -191,6 +220,19 @@ fn the_log_has_nothing_of_what_a_server_is_given_or_says() {
              [b]\nurl = 'http://127.0.0.1:1/{MARKER}'\nheaders = {{ X = '{MARKER}' }}\n"
         ),
     );
+    let logins = sandbox.root.join("data/fi/mcp");
+    fs::create_dir_all(&logins).unwrap();
+    let login = json!({
+        "url": format!("http://127.0.0.1:1/{MARKER}"),
+        "client_secret": MARKER,
+        "credentials": {
+            "client_id": "fi",
+            "token_response": {
+                "access_token": MARKER, "refresh_token": MARKER, "token_type": "bearer",
+            },
+        },
+    });
+    fs::write(logins.join("b.json"), login.to_string()).unwrap();
     let call = |call, tool| called(call, tool, &json!({ "text": MARKER }));
     let replies = [
         call("x", "mcp__a__hello"),
@@ -201,6 +243,13 @@ fn the_log_has_nothing_of_what_a_server_is_given_or_says() {
     let (code, said, requests) = sandbox.answered(fi.env("FI_LOG", "trace"), &replies);
     assert_eq!(code, Some(0_i32), "{said}");
     assert!(said.contains("other users can read"), "{said}");
+    // The login was read. The calls show their input, and this line nothing.
+    let b = said.lines().find(|line| line.starts_with("MCP server b"));
+    let b = b.unwrap();
+    assert!(
+        b.contains("cannot ask how to log in") && !b.contains(MARKER),
+        "{said}"
+    );
     assert_eq!(result(&requests[1], "x").0, format!("hello{MARKER}"));
     let (why, failed) = result(&requests[2], "y");
     assert!(
