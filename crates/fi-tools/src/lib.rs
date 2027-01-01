@@ -7,6 +7,7 @@
 
 mod changed;
 mod edit;
+mod media;
 mod note;
 #[cfg(test)]
 mod properties;
@@ -19,6 +20,7 @@ mod write;
 
 pub use changed::{Changed, LineCount};
 pub use edit::{Edit, EditError, edit};
+pub use media::{MediaError, media};
 pub use note::{Looks, notes, unseen};
 pub use read::{Contents, ReadError, read};
 pub use shown::Shown;
