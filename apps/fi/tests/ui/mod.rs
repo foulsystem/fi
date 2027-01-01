@@ -19,7 +19,7 @@ use super::{
 const QUIET: Duration = Duration::from_secs(1);
 
 /// Waits until the UI waits.
-fn settle(terminal: &Terminal) {
+pub(crate) fn settle(terminal: &Terminal) {
     // What was just typed may not have been read yet.
     thread::sleep(Duration::from_millis(100));
     wait_for(|| terminal.quiet() > QUIET);

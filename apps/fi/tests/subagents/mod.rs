@@ -16,7 +16,7 @@ use serde_json::Value;
 use super::{Sandbox, done};
 
 #[cfg(feature = "subagents")]
-mod present;
+pub(crate) mod present;
 
 /// The names of the tools of a request.
 fn tools(request: &str) -> Vec<String> {
@@ -27,7 +27,7 @@ fn tools(request: &str) -> Vec<String> {
         .collect()
 }
 
-fn set(sandbox: &Sandbox, enabled: bool) {
+pub(crate) fn set(sandbox: &Sandbox, enabled: bool) {
     let dir = sandbox.root.join("config/fi/extensions");
     fs::create_dir_all(&dir).unwrap();
     let text = format!("enabled = {enabled}");

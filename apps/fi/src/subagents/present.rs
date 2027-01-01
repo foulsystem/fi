@@ -16,7 +16,9 @@ pub(crate) use fi_subagents::{Runner, Subagents};
 use crate::{
     FiError, Kept, Place, Stored, cache, capped, carry_on,
     config::{self, Config},
-    described, directory, kept, kept_in, left_out, limits, open_store, skill_places, trust,
+    described, directory, kept, kept_in, left_out, limits,
+    mcp::{self, Listed},
+    open_store, skill_places, trust,
 };
 
 pub(crate) fn new(enabled: bool) -> (Option<Subagents>, Option<Runner>) {
@@ -48,7 +50,7 @@ pub(crate) fn run(
         place: Place {
             // An answer for this time holds for the children too.
             trust: place.trust.clone(),
-            ..place.moved(place.cwd.clone())?
+            ..place.moved(place.cwd.clone(), Vec::new())?
         },
         provider: provider.with_cache(cache),
         configured,
@@ -87,7 +89,8 @@ impl Seed {
             kept.effort = effort;
         }
         let limits = capped(self.limits, &store, &kept.model)?;
-        let place = self.place.moved(new.cwd)?;
+        let Listed { specs, left } = mcp::tools(self.place.mcp.as_ref(), None).await;
+        let place = self.place.moved(new.cwd, specs)?;
         let (trust, untrusted) = self.trusted(&place)?;
         let workspace = place.workspace();
         let (session, loaded) = place
@@ -96,6 +99,7 @@ impl Seed {
         let notes = untrusted
             .into_iter()
             .chain(loaded.left.iter().map(left_out))
+            .chain(left)
             .collect();
         Ok(Made {
             toolbox: place.toolbox(&session, workspace, false)?,
@@ -110,7 +114,9 @@ impl Seed {
     async fn resume(&self, id: i64) -> Result<Made<Anthropic>, Failed> {
         let store = open_store(&self.place.data)?;
         let mut session = open_store(&self.place.data)?.resume(id)?;
-        let place = self.place.moved(directory(&session)?)?;
+        let cwd = directory(&session)?;
+        let Listed { specs, .. } = mcp::tools(self.place.mcp.as_ref(), mcp::stored(&session)).await;
+        let place = self.place.moved(cwd, specs)?;
         let mut otherwise = self.configured.clone();
         // It has no response when its first request failed.
         if let Some(model) = session.asked_model()? {

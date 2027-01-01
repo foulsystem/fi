@@ -47,7 +47,7 @@ use self::{
 };
 use crate::{
     CANCELLED, FiError, Kept, Place, Stored, capped, carry_on, config, described, interrupt, kept,
-    models, open_store, stops, subagents::Subagents, trust,
+    mcp, models, open_store, stops, subagents::Subagents, trust,
 };
 
 /// Said when the UI asks for what has to wait, before it knows that fi works.
@@ -76,6 +76,8 @@ pub(crate) struct Interactive {
     pub(crate) effort: Effort,
     /// What it loaded, when it is new.
     pub(crate) loaded: Option<Loaded>,
+    /// What to say of the MCP servers that gave no tools.
+    pub(crate) left: Vec<String>,
     /// Whether the session was interrupted, and goes on at once.
     pub(crate) go_on: bool,
 }
@@ -778,6 +780,7 @@ pub(crate) async fn run(start: Interactive) -> Result<ExitCode, FiError> {
         commands,
         signalled: signalled.clone(),
     };
+    let said = said.into_iter().chain(start.left);
     let served = app.serve(said, start.go_on).await;
     let id: i64 = app.session.id();
     // Ends the UI, before an error is written: it would be lost on the screen of the UI.
@@ -815,9 +818,13 @@ async fn stopped(signalled: &mut watch::Receiver<bool>) {
 
 impl App {
     /// Shows the session, then does what the UI asks for until it ends.
-    async fn serve(&mut self, said: Option<String>, go_on: bool) -> Result<(), FiError> {
+    async fn serve(
+        &mut self,
+        said: impl Iterator<Item = String>,
+        go_on: bool,
+    ) -> Result<(), FiError> {
         self.link.show(&self.session)?;
-        if let Some(said) = said {
+        for said in said {
             self.link.say(Update::Notice(said));
         }
         self.adopt_children().await?;
@@ -1044,7 +1051,10 @@ impl App {
     /// Starts a new session. The current one stays if that fails.
     async fn new_session(&mut self) {
         match self.fresh().await {
-            Ok(next) => self.enter(next).await,
+            Ok((place, next)) => {
+                self.place = place;
+                self.enter(next).await;
+            }
             Err(error) => self.link.say(Update::Error(described(&error))),
         }
     }
@@ -1103,27 +1113,30 @@ impl App {
         }
     }
 
-    /// A new session.
-    async fn fresh(&self) -> Result<Next, FiError> {
-        let mut said: Vec<String> = Vec::new();
+    /// A new session, and where it works.
+    async fn fresh(&self) -> Result<(Place, Next), FiError> {
+        // The tools there are now: the current session may have older ones.
+        let mcp::Listed { specs, left } = mcp::tools(self.place.mcp.as_ref(), None).await;
+        let mut said: Vec<String> = left;
+        let place = Place {
+            trust: self.place.trust.clone(),
+            ..self.place.moved(self.place.cwd.clone(), specs)?
+        };
         let loaded: Trust;
-        let trust: &Trust = if let Some(ref trust) = self.place.trust {
+        let trust: &Trust = if let Some(ref trust) = place.trust {
             trust
         } else {
-            loaded = load_trust(&self.place, &mut said)?;
+            loaded = load_trust(&place, &mut said)?;
             &loaded
         };
-        let store = crate::open_store(&self.place.data)?;
+        let store = crate::open_store(&place.data)?;
         let effort = self.link.footer.effort;
-        let workspace = self.place.workspace();
-        let (session, new) = self
-            .place
-            .start(store, &workspace, trust, effort, None)
-            .await?;
-        said.extend(told(&new, &self.place.cwd, &self.place.extensions));
+        let workspace = place.workspace();
+        let (session, new) = place.start(store, &workspace, trust, effort, None).await?;
+        said.extend(told(&new, &place.cwd, &place.extensions));
         said.extend(new.left.iter().map(crate::left_out));
-        let toolbox = self.place.toolbox(&session, workspace, false)?;
-        Ok(Next {
+        let toolbox = place.toolbox(&session, workspace, false)?;
+        let next = Next {
             session,
             toolbox,
             kept: Kept {
@@ -1131,14 +1144,18 @@ impl App {
                 effort,
             },
             said,
-        })
+        };
+        Ok((place, next))
     }
 
     /// The stored session `id`, made ready as `fi -s` does, and where it works.
     async fn stored(&self, id: i64) -> Result<(Place, Next), FiError> {
-        let mut said: Vec<String> = Vec::new();
         let mut session = crate::open_store(&self.place.data)?.resume(id)?;
-        let place = self.place.moved(crate::directory(&session)?)?;
+        let cwd = crate::directory(&session)?;
+        let mcp::Listed { specs, left } =
+            mcp::tools(self.place.mcp.as_ref(), mcp::stored(&session)).await;
+        let mut said: Vec<String> = left;
+        let place = self.place.moved(cwd, specs)?;
         let workspace = place.workspace();
         let adoption = if session.is_foreign() {
             let trust = load_trust(&place, &mut said)?;
