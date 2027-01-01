@@ -145,7 +145,11 @@ fn serve(stream: &TcpStream, address: SocketAddr, state: &Mutex<State>) {
                 }))
             }
         },
-        "/mcp/moved" if let Some((status, ref place)) = state.moved => {
+        // Only what fi sends: `rmcp` refuses it while it looks for how to log in.
+        "/mcp/moved"
+            if head.starts_with("post")
+                && let Some((status, ref place)) = state.moved =>
+        {
             return reply(stream, status, &format!("location: {place}\r\n"), "");
         }
         mcp if mcp.starts_with("/mcp") => {
