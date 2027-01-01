@@ -265,6 +265,7 @@ mod tests {
             name: tool.to_owned(),
             description: format!("of {name}"),
             input: RawValue::from_string("{}".to_owned()).unwrap(),
+            deferred: false,
         };
         let run = |_| async {
             ToolOutput {

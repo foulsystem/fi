@@ -202,6 +202,7 @@ fn spec(
         name: name.to_owned(),
         description: description.to_owned(),
         input: to_raw_value(&input)?,
+        deferred: false,
     })
 }
 

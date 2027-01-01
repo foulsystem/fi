@@ -1084,6 +1084,7 @@ mod tests {
             name: "nu".to_owned(),
             description: description.to_owned(),
             input: raw(r#"{"type":  "object"}"#),
+            deferred: false,
         }
     }
 
@@ -1688,12 +1689,16 @@ mod tests {
             name: "nu".to_owned(),
             description: "runs".to_owned(),
             input: raw(r#"{"type":  "object"}"#),
+            deferred: false,
         }];
         let session = create(Store::open(&scratch.path).unwrap(), &tools).unwrap();
         assert_eq!(session.preamble().system, "system");
         let written = scratch.written(session.id());
         assert_eq!(written.system, "system");
-        assert_eq!(written.tools, serde_json::to_string(&tools).unwrap());
+        assert_eq!(
+            written.tools,
+            r#"[{"name":"nu","description":"runs","input":{"type":  "object"}}]"#
+        );
     }
 
     #[test]

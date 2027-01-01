@@ -3,6 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 mod claude_code;
+mod deferred;
 mod fallbacks;
 mod models;
 mod retries;
@@ -87,6 +88,7 @@ fn echo() -> Echo {
         name: "echo".to_owned(),
         description: "Says it back.".to_owned(),
         input: raw(r#"{"type":"object","properties":{"n":{"type":"integer"}}}"#),
+        deferred: false,
     }])
 }
 

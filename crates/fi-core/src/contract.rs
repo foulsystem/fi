@@ -130,6 +130,10 @@ pub struct ToolSpec {
     pub description: String,
     /// The JSON Schema of its input.
     pub input: Box<RawValue>,
+    /// Whether the model only sees the definition once it searches for it, which keeps many tools
+    /// out of the context. A provider without such a search sends it as any other.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deferred: bool,
 }
 
 /// What a tool returned.

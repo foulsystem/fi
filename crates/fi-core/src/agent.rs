@@ -183,9 +183,13 @@ async fn answer<T: Tools>(
         return refused("cancelled by user");
     }
     send(events, Event::Call(call.clone()));
-    // The model chooses the name, and the log takes no text from it.
-    let known = tools.specs().iter().any(|spec| spec.name == call.name);
-    let tool: &str = if known { &call.name } else { "unknown" };
+    // The log takes no text from the model, which chooses the name, nor from a server, which names
+    // its deferred tools.
+    let tool: &str = match tools.specs().iter().find(|spec| spec.name == call.name) {
+        Some(spec) if spec.deferred => "deferred",
+        Some(_) => &call.name,
+        None => "unknown",
+    };
     let span = info_span!("tool", tool, failed = field::Empty, bytes = field::Empty);
     let started_at = SystemTime::now();
     let start = Instant::now();
@@ -288,16 +292,22 @@ mod tests {
 
     /// Echoes the name of the call. `cancel` cancels, as a user would while it runs, `change`
     /// changes a file, and `refuse` does not run. Keeps what it is told it ran.
-    struct Echo(watch::Sender<bool>, [ToolSpec; 1], Mutex<Vec<String>>);
+    struct Echo(watch::Sender<bool>, [ToolSpec; 2], Mutex<Vec<String>>);
 
-    /// Knows only the tool `a`, and runs any.
+    /// Knows only the tools `a` and `server`, which is deferred, and runs any.
     fn echo(cancel: watch::Sender<bool>) -> Echo {
         let spec = ToolSpec {
             name: "a".to_owned(),
             description: String::new(),
             input: RawValue::from_string("{}".to_owned()).unwrap(),
+            deferred: false,
         };
-        Echo(cancel, [spec], Mutex::default())
+        let deferred = ToolSpec {
+            name: "server".to_owned(),
+            deferred: true,
+            ..spec.clone()
+        };
+        Echo(cancel, [spec, deferred], Mutex::default())
     }
 
     impl Tools for Echo {
@@ -451,7 +461,10 @@ mod tests {
         let recorder = DebuggingRecorder::new();
         let snapshotter = recorder.snapshotter();
         let _guard = metrics::set_default_local_recorder(&recorder);
-        let turns = vec![turn(Stop::Tools, &["a", "secret"]), turn(Stop::Done, &[])];
+        let turns = vec![
+            turn(Stop::Tools, &["a", "secret", "server"]),
+            turn(Stop::Done, &[]),
+        ];
         let outcome = play(turns, &mut FREE.clone(), &mut Memory::default()).await;
         assert_eq!(outcome, Outcome::Done);
         let sizes: Vec<(String, DebugValue)> = snapshotter
@@ -469,7 +482,14 @@ mod tests {
         let size =
             |tool: &str, bytes: f64| (tool.to_owned(), DebugValue::Histogram(vec![bytes.into()]));
         // The echo of a name is as long as the name.
-        assert_eq!(sizes, [size("a", 1.0_f64), size("unknown", 6.0_f64)]);
+        assert_eq!(
+            sizes,
+            [
+                size("a", 1.0_f64),
+                size("unknown", 6.0_f64),
+                size("deferred", 6.0_f64)
+            ]
+        );
     }
 
     #[tokio::test]

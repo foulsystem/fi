@@ -15,17 +15,18 @@ use anthropic::{
             BetaBase64ImageSource, BetaBase64ImageSourceMediaType, BetaBase64PdfSource,
             BetaCacheControl, BetaCacheControlEphemeral, BetaCacheControlEphemeralTtl,
             BetaContentBlock, BetaContentBlockParam, BetaDiagnosticsParam, BetaEffortLevel,
-            BetaFallbacksParam, BetaImageBlockParam, BetaMessage, BetaMessageParam,
-            BetaOutputConfig, BetaRequestDocumentBlock, BetaStopReason,
+            BetaFallbacksParam, BetaImageBlockParam, BetaMessage, BetaMessageContentParam,
+            BetaMessageParam, BetaOutputConfig, BetaRequestDocumentBlock, BetaStopReason,
             BetaSystemMessageOutputConfig, BetaSystemMessageParam,
             BetaSystemMessageParamContentBlock, BetaTextBlockParam, BetaThinkingConfigAdaptive,
             BetaThinkingConfigParam, BetaThinkingDisplayMode, BetaTool, BetaToolInputSchema,
-            BetaToolResultBlockParam, BetaToolResultBlockParamContentItem, BetaToolUseBlockParam,
-            MessageCreateParams, MessageCreateSystem,
+            BetaToolResultBlockParam, BetaToolResultBlockParamContentItem,
+            BetaToolSearchToolBm25_20251119, BetaToolSearchToolBm25_20251119Type, BetaToolUnion,
+            BetaToolUseBlockParam, MessageCreateParams, MessageCreateSystem,
         },
     },
 };
-use std::mem;
+use std::{collections::HashSet, mem};
 
 use fi_core::{Compaction, Content, Effort, Entry, Part, Request, ToolResult, ToolSpec};
 
@@ -106,18 +107,11 @@ pub(crate) fn params(
             }
         }
     }
+    drop_lost_searches(&mut messages);
     // Other sessions read these, long after this one: the hour is worth its price for so little.
+    // All share the tools, and those of the same directory the system prompt too.
     let shared = cache_control(CacheLifetime::OneHour);
-    let mut tools: Vec<BetaTool> = request
-        .preamble
-        .tools
-        .iter()
-        .map(|spec| tool(credential, spec))
-        .collect::<Result<_, _>>()?;
-    // Other sessions share the tools, and those of the same directory the system prompt too.
-    if let Some(last) = tools.pop() {
-        tools.push(last.cache_control(shared.clone()));
-    }
+    let tools = tools(credential, request.preamble.tools, shared.clone())?;
     let mut betas = match credential {
         Credential::Key => Vec::new(),
         Credential::Login => claude_code::betas(),
@@ -145,11 +139,25 @@ pub(crate) fn params(
     Ok(params)
 }
 
-/// What the API takes back of a response. Of a model that declined, that is only the texts. The
-/// `fallback` blocks keep their places, which tell the API whose the thinking is.
+/// What the API takes back of a response. Of a model that declined, that is only the texts and the
+/// searches that ran. The `fallback` blocks keep their places, which tell the API whose the
+/// thinking is.
 fn sent_back(mut content: Vec<BetaContentBlock>) -> Vec<BetaContentBlock> {
     let answer = content.split_off(response::handover(&content));
+    let ran: HashSet<String> = content
+        .iter()
+        .filter_map(|block| {
+            if let BetaContentBlock::ToolSearchToolResult(ref found) = *block {
+                Some(found.tool_use_id.clone())
+            } else {
+                None
+            }
+        })
+        .collect();
     content.retain(|block| {
+        if let BetaContentBlock::ServerToolUse(ref search) = *block {
+            return ran.contains(&search.id);
+        }
         !matches!(
             block.kind(),
             "thinking" | "redacted_thinking" | "connector_text" | "tool_use"
@@ -160,6 +168,66 @@ fn sent_back(mut content: Vec<BetaContentBlock>) -> Vec<BetaContentBlock> {
         |block| !matches!(*block, BetaContentBlock::Text(ref text) if text.text.is_empty()),
     );
     content
+}
+
+/// Leaves out each search for tools that the API can no longer run.
+///
+/// A response can stop for calls, or pause, with a search that did not run. The API runs it at the
+/// start of the next response, but refuses the request when anything but the results of those calls
+/// follows: a prompt after a cancel, for example. The model searches again if it still needs to.
+fn drop_lost_searches(messages: &mut Vec<BetaMessageParam>) {
+    let waiting: Option<usize> = match **messages {
+        [.., BetaMessageParam::Assistant(_)] => messages.len().checked_sub(1),
+        [
+            ..,
+            BetaMessageParam::Assistant(_),
+            BetaMessageParam::User(ref user),
+        ] if matches!(user.content, BetaMessageContentParam::Blocks(ref blocks)
+                if blocks.iter().all(|block| matches!(*block, BetaContentBlockParam::ToolResult(_)))) =>
+        {
+            messages.len().checked_sub(2)
+        }
+        _ => None,
+    };
+    let ran: HashSet<String> = messages
+        .iter_mut()
+        .filter_map(answer)
+        .flatten()
+        .filter_map(|block| {
+            if let BetaContentBlockParam::ToolSearchToolResult(ref found) = *block {
+                Some(found.tool_use_id.clone())
+            } else {
+                None
+            }
+        })
+        .collect();
+    let mut at = 0;
+    messages.retain_mut(|message| {
+        let waits = waiting == Some(at);
+        at += 1;
+        let Some(blocks) = answer(message) else {
+            return true;
+        };
+        blocks.retain(|block| {
+            if let BetaContentBlockParam::ServerToolUse(ref search) = *block {
+                waits || ran.contains(&search.id)
+            } else {
+                true
+            }
+        });
+        !blocks.is_empty()
+    });
+}
+
+/// The blocks of a message of the model.
+fn answer(message: &mut BetaMessageParam) -> Option<&mut Vec<BetaContentBlockParam>> {
+    if let BetaMessageParam::Assistant(ref mut assistant) = *message
+        && let BetaMessageContentParam::Blocks(ref mut blocks) = assistant.content
+    {
+        Some(blocks)
+    } else {
+        None
+    }
 }
 
 /// The effort of the next response of `model`: the last one of `entries`, as it is sent.
@@ -330,6 +398,37 @@ fn effort_level(effort: Effort) -> BetaEffortLevel {
         Effort::Xhigh => BetaEffortLevel::XHigh,
         Effort::Max => BetaEffortLevel::Max,
     }
+}
+
+/// The tools, with `cache` on the last one that is in the prompt. The deferred ones are not: they
+/// come after the tool that finds them, and the API refuses `cache_control` on them.
+fn tools(
+    credential: Credential,
+    specs: &[ToolSpec],
+    cache: BetaCacheControl,
+) -> Result<Vec<BetaToolUnion>, AnthropicError> {
+    let (deferred, loaded): (Vec<&ToolSpec>, Vec<&ToolSpec>) =
+        specs.iter().partition(|spec| spec.deferred);
+    let mut tools: Vec<BetaTool> = loaded
+        .into_iter()
+        .map(|spec| tool(credential, spec))
+        .collect::<Result<_, _>>()?;
+    if deferred.is_empty() {
+        if let Some(last) = tools.pop() {
+            tools.push(last.cache_control(cache));
+        }
+        return Ok(tools.into_iter().map(Into::into).collect());
+    }
+    let search = BetaToolSearchToolBm25_20251119::new(
+        BetaToolSearchToolBm25_20251119Type::ToolSearchToolBm25_20251119,
+    )
+    .cache_control(cache);
+    let mut all: Vec<BetaToolUnion> = tools.into_iter().map(Into::into).collect();
+    all.push(search.into());
+    for spec in deferred {
+        all.push(tool(credential, spec)?.defer_loading(true).into());
+    }
+    Ok(all)
 }
 
 fn tool(credential: Credential, spec: &ToolSpec) -> Result<BetaTool, AnthropicError> {

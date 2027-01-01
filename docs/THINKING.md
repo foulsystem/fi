@@ -658,6 +658,14 @@ The official Rust SDK fits. A test program with `rmcp` 3.17.0 listed the 16 tool
 
 **Deferred tools.** Those 16 definitions are 25,694 bytes, sent with every session that never uses them. Anthropic's tool search loads a definition only when Claude looks for it, and keeps the cache. The alternative was to make servers Nushell commands (`mcp call docs search …`). That works with every provider, but images do not survive as text, and Claude needs an extra call to read each schema.
 
+**Tried live on 2027-01-01**, with a login, the default model at effort `low` and those 16 tools:
+
+- Not deferred, they add about 3,000 tokens to the first request: 8,086 instead of 5,076.
+- **The system prompt must name the servers.** On ten questions, Claude called the right tool first for 9 with the line `MCP servers: everything. Search for their tools.`, and for 5 without it.
+- **BM25, not regex.** Both found 9 of 10, but regex wrote 25,648 tokens to the cache over the ten questions and BM25 14,490: a broad pattern loads many definitions.
+- The next request and another session read the cache. After a compaction, which drops what was found, Claude searches again.
+- **A search beside an ordinary call does not run in that response.** One of the ten questions did this each time. The API runs the search at the start of the next response, which the [documentation](https://platform.claude.com/docs/en/agents-and-tools/tool-use/server-tools) describes. When a prompt follows instead, it answers 400, and would for every later request of the session.
+
 ## Plugins, considered
 
 You asked on 2026-12-28 whether almost everything could be a plugin loaded from `~/.config/fi/plugins/`, so that the core stays small and people build on it. **Not decided, and not a step of the build order.** What follows is where the discussion ended.
@@ -745,7 +753,7 @@ Checked on 2026-12-28 against Anthropic's documentation and SDK 0.5.0.
 | [Resumable Messages](https://platform.claude.com/docs/en/build-with-claude/resumption) | not now. They continue a response cut by `max_tokens`: 1 of 119,261 Claude responses in the local pi sessions, at pi's limit of 32,000 tokens, and fi asks for 128,000. They do not help with a lost connection, since the token comes at the end of a response. The SDK can do it with `beta_max_resumes`, but its `usage` is then the total of all requests, which would trigger compaction too early |
 | [Advisor](https://platform.claude.com/docs/en/agents-and-tools/tool-use/advisor-tool) | not now. A cheaper model asks a stronger one for advice. The advice is short, but the advisor also reads the whole conversation at its own price: about 0.40 dollars per call for 100,000 tokens with Opus 5.6, uncached. fi already runs on Opus by default. To test with Sonnet 5.6 as the model |
 | [Task budget](https://platform.claude.com/docs/en/build-with-claude/task-budgets) | not now. It tells Claude how many tokens are left, as a hint. `max_turns` is the limit that holds. After a compaction by fi, the remaining budget has to be sent again, which changes the prompt |
-| [Tool search](https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool) | already planned with `fi-mcp`. A deferred tool with `cache_control` is refused, which cannot happen here: fi's only breakpoint is at the top level |
+| [Tool search](https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool) | built for [`fi-mcp`](#mcp). A deferred tool with `cache_control` is refused, so the breakpoint after the tools goes on the search tool |
 
 Checked on 2026-12-31. The numbers are of fi's own 637 requests, all with a login:
 

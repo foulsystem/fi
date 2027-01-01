@@ -125,6 +125,7 @@ async fn ended(
         name: "nu".to_owned(),
         description: "runs".to_owned(),
         input: raw("{}"),
+        deferred: false,
     }];
     #[expect(
         clippy::default_trait_access,

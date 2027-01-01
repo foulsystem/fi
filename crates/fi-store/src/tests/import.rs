@@ -273,6 +273,7 @@ fn a_session_that_fi_continued_stays() {
         name: "nu".to_owned(),
         description: "d".to_owned(),
         input: raw("{}"),
+        deferred: false,
     }];
     session.adopt("system", &tools).unwrap();
     assert!(!session.is_foreign());
