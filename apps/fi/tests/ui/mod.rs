@@ -5,18 +5,37 @@
 //! The UI of the binary, in a pseudo-terminal. What it draws is not read here: what it does shows
 //! in its requests, its session and its last line.
 
-use std::{fs, path::Path, process::Command, thread, time::Duration};
+use std::{
+    fs,
+    path::Path,
+    process::Command,
+    thread,
+    time::{Duration, Instant},
+};
 
 use serde_json::{Value, json};
 
 use super::{
     Sandbox, done, failed, finish, grows, import, last_message, model, nu,
-    pty::{ENTERED, Terminal, wait_for},
+    pty::{ENTERED, LIMIT, Terminal, wait_for},
     read_a, response, result, texts, thirty_lines,
 };
 
 /// How long without output means that the UI waits: while it works it draws all the time.
 const QUIET: Duration = Duration::from_secs(1);
+
+/// Waits until the screen no longer has `text`.
+pub(crate) fn hides(terminal: &Terminal, text: &str) {
+    let start = Instant::now();
+    while terminal.screen().contains(text) {
+        assert!(
+            start.elapsed() < LIMIT,
+            "{text:?} is still shown:\n{}",
+            terminal.screen()
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
 
 /// Waits until the UI waits.
 pub(crate) fn settle(terminal: &Terminal) {
@@ -347,7 +366,7 @@ fn messages_wait_and_are_taken_back() {
     assert!(request.contains("damson"), "{request}");
     assert!(!request.contains("quince"), "{request}");
     // It was sent, so it waits no more.
-    wait_for(|| !terminal.screen().contains("Steering"));
+    hides(&terminal, "Steering");
     sandbox.api.reply(done());
     settle(&terminal);
     terminal.type_in("\u{4}");
@@ -446,7 +465,7 @@ fn commands_of_the_user_go_with_the_next_message() {
     terminal.shows("Steering: second");
     sandbox.api.reply(done());
     // The screen is not quiet while the command runs.
-    wait_for(|| !terminal.screen().contains("Working"));
+    hides(&terminal, "Working");
     fs::write(sandbox.work.join("release"), "").unwrap();
     let request = sandbox.api.request();
     assert!(request.contains("second"), "{request}");
@@ -838,7 +857,7 @@ fn a_switch_to_a_model_without_a_cache_compacts_from_the_idle_limit() {
 /// Escape, until `title` is gone.
 fn close(terminal: &mut Terminal, title: &str) {
     terminal.type_in("\u{1b}");
-    wait_for(|| !terminal.screen().contains(title));
+    hides(terminal, title);
 }
 
 #[test]

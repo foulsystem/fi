@@ -203,6 +203,8 @@ async fn a_server_that_never_answers_does_not_hide_the_others() {
         none.starts_with("MCP server c: cannot start /none: "),
         "{none}"
     );
+    // Its log is empty.
+    assert!(!none.contains("say more"), "{none}");
     // The one that timed out is not left behind either.
     scratch.gone().await;
     servers.close().await;
@@ -242,6 +244,7 @@ async fn the_system_prompt_names_the_servers_that_gave_tools() {
     );
     let prompt = async |names: &[&str]| {
         let extension = servers.extension(specs(names));
+        assert_eq!(extension.name, "mcp");
         Extensions(vec![extension]).system("p".to_owned()).await
     };
     assert_eq!(prompt(&[]).await, "p");
@@ -569,7 +572,7 @@ fn neither_an_error_nor_a_debug_shows_a_value() {
     let servers = scratch.servers([("a", local), ("b", remote)], LIMIT);
     let shown = format!("{servers:?}");
     assert!(!shown.contains(MARKER), "{shown}");
-    for name in ["KEY", "x-key", "example.com"] {
+    for name in ["KEY", "x-key", "Literal", "example.com", "directory"] {
         assert!(shown.contains(name), "{shown}");
     }
     for (url, header, value) in [

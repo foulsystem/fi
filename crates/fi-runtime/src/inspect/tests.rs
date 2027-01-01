@@ -117,6 +117,7 @@ fn each_thing_in_the_context_has_a_row_and_the_largest_comes_first() {
     };
     // Not in the context, so not in the row.
     let deferred = ToolSpec {
+        description: "d".repeat(1_080),
         deferred: true,
         ..nu_spec.clone()
     };
