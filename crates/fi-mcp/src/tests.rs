@@ -510,6 +510,55 @@ async fn a_remote_server_gets_the_headers_with_every_request() {
     }
 }
 
+#[tokio::test]
+async fn a_remote_server_that_cannot_be_used_says_why_and_no_url() {
+    let scratch = Scratch::new();
+    let status = |status: &'static str| {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        // Nothing waits for it: it ends with the test.
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream: TcpStream = stream.unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut head = String::new();
+                while !head.ends_with("\r\n\r\n") {
+                    assert_ne!(reader.read_line(&mut head).unwrap(), 0);
+                }
+                write!(
+                    stream,
+                    "HTTP/1.1 {status} x\r\nwww-authenticate: Bearer realm=\"{MARKER}\"\r\n\
+                     content-length: 9000\r\nconnection: close\r\n\r\n{}",
+                    "é".repeat(4500)
+                )
+                .unwrap();
+            }
+        });
+        address
+    };
+    let closed = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    for (address, expected) in [
+        (closed, "Connection refused"),
+        (status("401"), "it wants a login"),
+        (status("404"), "404"),
+    ] {
+        let url = format!("http://{address}/mcp?key={MARKER}");
+        let server = Server::remote(&url, Vec::new()).unwrap();
+        let servers = scratch.servers([("a", server)], LIMIT);
+        let listed = servers.list().await;
+        let called = call(&servers, "mcp__a__hello").await;
+        servers.close().await;
+        for said in [&*listed.left[0], text(&called)] {
+            assert!(said.contains(expected), "{said}");
+            assert!(!said.contains(MARKER) && !said.contains("::"), "{said}");
+            assert!(said.chars().count() < 350, "{said}");
+        }
+    }
+}
+
 #[test]
 fn neither_an_error_nor_a_debug_shows_a_value() {
     let scratch = Scratch::new();

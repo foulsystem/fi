@@ -28,7 +28,7 @@ use rmcp::{
     service::{ClientInitializeError, ClientLifecycleMode, ClientServiceExt as _, RunningService},
     transport::{
         StreamableHttpClientTransport, TokioChildProcess,
-        streamable_http_client::StreamableHttpClientTransportConfig,
+        streamable_http_client::{StreamableHttpClientTransportConfig, StreamableHttpError},
     },
 };
 use tokio::{process::Command, sync::Mutex, task, task::JoinSet, time};
@@ -43,6 +43,9 @@ use crate::{Name, Server, Value, definition, server::Kind};
 pub(crate) const CONNECT: Duration = Duration::from_secs(15);
 /// How long a call has, as a command of `nu`.
 const CALL: Duration = Duration::from_mins(10);
+
+/// The most characters of an error that are shown.
+const MOST_SAID: usize = 300;
 
 /// Looks up a variable of fi.
 type Lookup = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
@@ -455,11 +458,13 @@ impl One {
     }
 
     /// An error and its causes, in one line, and where the server may say more.
-    fn explain(&self, error: &dyn Error) -> String {
-        let chain: Vec<String> = iter::successors(Some(error), |cause| (*cause).source())
-            .map(ToString::to_string)
-            .collect();
-        let said = printable(&chain.join(": "));
+    fn explain(&self, error: &(dyn Error + 'static)) -> String {
+        let mut said = printable(&causes(error).join(": "));
+        // A server can answer with a whole page.
+        if let Some((end, _)) = said.char_indices().nth(MOST_SAID) {
+            said.truncate(end);
+            said.push('…');
+        }
         let log = self.log_path();
         if matches!(self.server, Kind::Local { .. })
             && log.metadata().is_ok_and(|log| log.len() > 0)
@@ -469,6 +474,64 @@ impl One {
         said
     }
 }
+
+/// What `error` and its causes say. The texts of `rmcp` about its transport name Rust types, and
+/// quote the URL, which can hold a secret, so what the transport says replaces them.
+fn causes(error: &(dyn Error + 'static)) -> Vec<String> {
+    let mut said = Vec::new();
+    let mut next = Some(error);
+    while let Some(error) = next {
+        let initialize = error
+            .downcast_ref::<Box<ClientInitializeError>>()
+            .map(|error| &**error)
+            .or_else(|| error.downcast_ref());
+        if let Some(error) = initialize
+            && let ClientInitializeError::LegacyFallbackFailed { ref fallback, .. } = *error
+        {
+            next = Some(&**fallback);
+            continue;
+        }
+        if let Some(error) = initialize
+            && let ClientInitializeError::TransportError { ref error, .. } = *error
+        {
+            said.extend(transport(&*error.error));
+            break;
+        }
+        if let Some(error) = error.downcast_ref()
+            && let ServiceError::TransportSend(ref error) = *error
+        {
+            said.extend(transport(&*error.error));
+            break;
+        }
+        said.push(error.to_string());
+        next = error.source();
+    }
+    said
+}
+
+fn transport(error: &(dyn Error + 'static)) -> Vec<String> {
+    let http = error.downcast_ref::<StreamableHttpError<reqwest::Error>>();
+    if let Some(http) = http
+        && let StreamableHttpError::Client(ref error) = *http
+    {
+        let text = error.to_string();
+        let text = match error.url() {
+            Some(url) => text.replace(&format!(" for url ({url})"), ""),
+            None => text,
+        };
+        let causes = iter::successors(error.source(), |cause| (*cause).source());
+        return iter::once(text)
+            .chain(causes.map(ToString::to_string))
+            .collect();
+    }
+    if http.is_some_and(|http| matches!(*http, StreamableHttpError::AuthRequired(_))) {
+        return vec![LOGIN.to_owned()];
+    }
+    vec![error.to_string()]
+}
+
+/// What a server that answers 401 wants.
+const LOGIN: &str = "it wants a login, which fi cannot do yet, or a token in `headers`";
 
 /// The output of a cancelled call.
 const CANCELLED: &str = "cancelled by user";
