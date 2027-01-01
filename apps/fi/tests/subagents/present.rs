@@ -19,6 +19,7 @@ use super::{
         Sandbox, called, done, failed, finish, model, nu,
         pty::{Terminal, wait_for},
         result,
+        ui::hides,
     },
     set,
 };
@@ -261,7 +262,7 @@ fn the_ui_goes_on_with_a_report_by_itself() {
     assert_eq!(told.len(), 1, "{told:?}");
     assert!(told[0].starts_with("report of session 2, done: look"));
     terminal.shows("report of session 2, done: look (1 line");
-    wait_for(|| !terminal.screen().contains("1 agent"));
+    hides(&terminal, "1 agent");
     terminal.type_in("\u{4}");
     assert_eq!(terminal.end().0, Some(0_i32));
     sandbox.remove();
@@ -274,7 +275,7 @@ fn the_ui_stops_the_children_when_it_is_asked_and_when_it_ends() {
     let mut terminal = Terminal::start(sandbox.fi(&[]));
     let file = start_child(&sandbox, &mut terminal, "go");
     terminal.type_in("/stop\r");
-    wait_for(|| !terminal.screen().contains("1 agent"));
+    hides(&terminal, "1 agent");
     assert!(!kill("-0", &file), "it still runs");
     terminal.type_in("/stop\r");
     terminal.shows("no agent works");
