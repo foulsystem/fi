@@ -14,10 +14,10 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use imagesize::{ImageError, ImageSize};
 use similar::{Algorithm, DiffOp, capture_diff_slices};
 
 use crate::{
+    media::{MOST_IMAGE, MOST_PDF, MediaError, PDF, fits, media_type},
     shown::{File as Known, Shown},
     status::{Skip, Status},
 };
@@ -28,20 +28,8 @@ const MOST_SHOWN: usize = 16 * 1024;
 const LEAST_SKIPPED: usize = 5;
 /// The largest text file that is read.
 pub(crate) const MOST_TEXT: u64 = 64 * 1024 * 1024;
-/// The largest image: 10 MB in base64, the most the API takes.
-const MOST_IMAGE: u64 = 7_500_000;
-/// The most pixels of a side of an image. The API takes 8000, but not when a request has more than
-/// 20 images, those of earlier turns included. An entry is never changed, so an image over the
-/// lower limit would block the session once there are that many.
-const MOST_PIXELS: usize = 3000;
-/// The side to which Claude scales down a larger image.
-const SCALED_TO: usize = 2576;
-/// The largest PDF.
-const MOST_PDF: u64 = 20_000_000;
 /// The number of bytes that tell the type of a file.
 const HEAD: u64 = 12;
-/// The type of a PDF.
-const PDF: &str = "application/pdf";
 
 /// What a file holds.
 #[derive(Debug, PartialEq, Eq)]
@@ -93,40 +81,14 @@ pub enum ReadError {
         /// The file.
         path: PathBuf,
     },
-    /// An image too large for the API.
-    #[error("{} is an image over the limit of 7.5 MB", path.display())]
-    ImageSize {
-        /// The file.
-        path: PathBuf,
-    },
-    /// An image with too many pixels for the API.
-    #[error(
-        "{} is {width} x {height} px, and the limit is {MOST_PIXELS} px a side: read a crop, or a \
-         copy of at most {SCALED_TO} px a side",
-        path.display()
-    )]
-    ImagePixels {
-        /// The file.
-        path: PathBuf,
-        /// Its width.
-        width: usize,
-        /// Its height.
-        height: usize,
-    },
-    /// An image that does not say its size, which the API would refuse.
-    #[error("{} is a broken image: its size cannot be read", path.display())]
-    ImageHeader {
+    /// An image or a PDF that the API would refuse.
+    #[error("cannot read {}", path.display())]
+    Media {
         /// The file.
         path: PathBuf,
         /// Why.
         #[source]
-        source: ImageError,
-    },
-    /// A PDF too large for the API.
-    #[error("{} is a PDF over the limit of 20 MB", path.display())]
-    PdfSize {
-        /// The file.
-        path: PathBuf,
+        source: MediaError,
     },
     /// Lines were asked of a file that has none.
     #[error("`offset` and `limit` are for text, and {} is an image or a PDF", path.display())]
@@ -217,36 +179,24 @@ pub(crate) fn of(
     };
     // Enough to see that a file is over `most`, and no more.
     file.take(most).read_to_end(&mut bytes).map_err(failed)?;
-    if u64::try_from(bytes.len()).map_or(true, |length| length > most) {
-        let path = path.to_owned();
-        return Err(match media {
-            Some(PDF) => ReadError::PdfSize { path },
-            Some(_) => ReadError::ImageSize { path },
-            None => ReadError::TextSize { path },
-        });
-    }
     if let Some(mime) = media {
         if offset.is_some() || limit.is_some() {
             return Err(ReadError::Range {
                 path: path.to_owned(),
             });
         }
-        if mime != PDF {
-            let size = dimensions(&bytes).map_err(|source| ReadError::ImageHeader {
-                path: path.to_owned(),
-                source,
-            })?;
-            if size.width.max(size.height) > MOST_PIXELS {
-                return Err(ReadError::ImagePixels {
-                    path: path.to_owned(),
-                    width: size.width,
-                    height: size.height,
-                });
-            }
-        }
+        fits(mime, &bytes).map_err(|source| ReadError::Media {
+            path: path.to_owned(),
+            source,
+        })?;
         return Ok(Contents::Media {
             mime,
             data: STANDARD.encode(bytes),
+        });
+    }
+    if u64::try_from(bytes.len()).map_or(true, |length| length > MOST_TEXT) {
+        return Err(ReadError::TextSize {
+            path: path.to_owned(),
         });
     }
     let text = str::from_utf8(&bytes).map_err(|source| ReadError::NotText {
@@ -259,32 +209,6 @@ pub(crate) fn of(
         limit.map_or(usize::MAX, NonZeroUsize::get),
         known,
     )
-}
-
-/// The size of an image, of which no side is 0.
-fn dimensions(bytes: &[u8]) -> Result<ImageSize, ImageError> {
-    let size = imagesize::blob_size(bytes)?;
-    if size.width == 0 || size.height == 0 {
-        return Err(ImageError::CorruptedImage);
-    }
-    Ok(size)
-}
-
-/// The type of an image or a PDF that starts with `head`.
-fn media_type(head: &[u8]) -> Option<&'static str> {
-    if head.starts_with(b"\x89PNG\r\n\x1a\n") {
-        Some("image/png")
-    } else if head.starts_with(b"\xff\xd8\xff") {
-        Some("image/jpeg")
-    } else if head.starts_with(b"GIF87a") || head.starts_with(b"GIF89a") {
-        Some("image/gif")
-    } else if head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WEBP") {
-        Some("image/webp")
-    } else if head.starts_with(b"%PDF-") {
-        Some(PDF)
-    } else {
-        None
-    }
 }
 
 fn reply(status: &Status, text: String) -> Contents {

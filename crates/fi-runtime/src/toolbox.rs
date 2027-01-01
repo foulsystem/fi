@@ -274,7 +274,8 @@ impl Toolbox {
         })
     }
 
-    /// Runs `tool`, that of an extension. Its texts are cut as an output of `nu` is.
+    /// Runs `tool`, that of an extension. Its texts are cut as an output of `nu` is, and an image
+    /// that the API would refuse becomes a text that says so.
     async fn provided(
         &self,
         tool: &Tool,
@@ -289,8 +290,18 @@ impl Toolbox {
         })
         .await;
         for content in &mut output.content {
-            if let Content::Text(ref mut text) = *content {
-                *text = self.cut(mem::take(text));
+            match *content {
+                Content::Text(ref mut text) => *text = self.cut(mem::take(text)),
+                Content::Media {
+                    ref mut mime,
+                    ref data,
+                } => match fi_tools::media(data) {
+                    // The one it was sent with may be wrong.
+                    Ok(found) => found.clone_into(mime),
+                    Err(error) => {
+                        *content = Content::Text(format!("image left out: {}", explain(&error)));
+                    }
+                },
             }
         }
         Ok(output)

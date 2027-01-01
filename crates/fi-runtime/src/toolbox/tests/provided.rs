@@ -193,6 +193,34 @@ async fn a_long_text_of_a_provided_tool_is_cut_and_saved() {
 }
 
 #[tokio::test]
+async fn an_image_of_a_provided_tool_is_one_the_api_takes() {
+    let scratch = Scratch::new("provided-image");
+    let media = |mime: &str, data: &str| Content::Media {
+        mime: mime.to_owned(),
+        data: data.to_owned(),
+    };
+    // A GIF of 1 x 1 px, and the start of an SVG.
+    let (gif, svg) = ("R0lGODdhAQABAAAAAA==", "PHN2Zz4=");
+    let content = vec![media("image/png", gif), media("image/svg+xml", svg)];
+    let shows = move |_| {
+        let mut output = reply(String::new(), false);
+        output.content.clone_from(&content);
+        async move { output }
+    };
+    let tools = scratch.extended(Extension {
+        tools: vec![Tool::new(spec("show"), shows)],
+        ..Extension::default()
+    });
+    let (_sender, cancel) = watch::channel(false);
+    let output = tools.run(&call("c", "show", "{}"), &cancel).await;
+    let [ref image, Content::Text(ref why)] = *output.content else {
+        panic!("{output:?}");
+    };
+    assert_eq!(*image, media("image/gif", gif));
+    assert!(why.starts_with("image left out: not a PNG"), "{why}");
+}
+
+#[tokio::test]
 async fn a_provided_tool_does_not_run_without_a_json_object() {
     let scratch = Scratch::new("provided-json");
     let tools = scratch.extended(provides("a", "web"));

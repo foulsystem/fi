@@ -3,6 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 use std::{
+    error::Error as _,
     fs::{self, File, Permissions},
     io,
     num::NonZeroUsize,
@@ -11,9 +12,13 @@ use std::{
     process::Command,
 };
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use tempfile::TempDir;
 
-use crate::{Contents, Edit, EditError, LineCount, ReadError, WriteError, edit, read, write};
+use crate::{
+    Contents, Edit, EditError, LineCount, MediaError, ReadError, WriteError, edit, media, read,
+    write,
+};
 
 mod shown;
 
@@ -95,6 +100,15 @@ fn lines(path: &Path, offset: Option<usize>, limit: Option<usize>) -> (String, S
 
 fn shown(status: &str, text: &str) -> (String, String) {
     (status.to_owned(), text.to_owned())
+}
+
+/// Why `read` does not take the image or the PDF at `path`.
+fn unfit(path: &Path) -> MediaError {
+    let error = refused(path, None);
+    let ReadError::Media { source, .. } = error else {
+        panic!("{error}");
+    };
+    source
 }
 
 fn refused(path: &Path, offset: Option<usize>) -> ReadError {
@@ -185,7 +199,11 @@ fn read_says_what_to_do_instead() {
         let large = file(&directory, name, head);
         let resized = File::options().write(true).open(&large).unwrap();
         resized.set_len(size + 1).unwrap();
-        assert!(said(&large, None).ends_with(end), "{name}");
+        let error = refused(&large, None);
+        let why = error
+            .source()
+            .map_or_else(|| error.to_string(), ToString::to_string);
+        assert!(why.ends_with(end), "{name}: {why}");
         resized.set_len(size).unwrap();
         // The text is one long line.
         match read(&large, None, None, None) {
@@ -242,7 +260,7 @@ fn an_image_over_3000_px_is_refused() {
     for (width, height) in [(3001, 10), (10, 3001)] {
         for (mime, bytes) in images(width, height) {
             let path = file(&directory, "a", bytes);
-            let said = refused(&path, None).to_string();
+            let said = unfit(&path).to_string();
             assert!(
                 said.contains(&format!("{width} x {height} px")),
                 "{mime}: {said}"
@@ -269,10 +287,22 @@ fn an_image_without_a_size_is_refused() {
     broken.push(b"\xff\xd8\xff\xe0\0\0\0\0".to_vec());
     for bytes in broken {
         let path = file(&directory, "a", &bytes);
-        assert!(
-            matches!(refused(&path, None), ReadError::ImageHeader { .. }),
-            "{bytes:?}"
-        );
+        assert!(matches!(unfit(&path), MediaError::Header(_)), "{bytes:?}");
+    }
+}
+
+#[test]
+fn media_in_base64_has_its_type_checked() {
+    for (mime, bytes) in images(10, 10) {
+        assert_eq!(media(&STANDARD.encode(&bytes)).unwrap(), mime);
+    }
+    assert!(matches!(media("*"), Err(MediaError::Base64(_))));
+    for data in ["", "PHN2Zz4="] {
+        assert!(matches!(media(data), Err(MediaError::Type)), "{data}");
+    }
+    for (mime, bytes) in images(3001, 10) {
+        let fits = media(&STANDARD.encode(&bytes));
+        assert!(matches!(fits, Err(MediaError::Pixels { .. })), "{mime}");
     }
 }
 
