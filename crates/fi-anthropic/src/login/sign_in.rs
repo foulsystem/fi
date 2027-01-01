@@ -16,6 +16,8 @@ use url::{Url, form_urlencoded::Serializer};
 use crate::login::{CLIENT_ID, Login, LoginError, callback, request_tokens};
 
 const AUTHORIZE_URL: &str = "https://claude.ai/oauth/authorize";
+/// Where the browser of this machine is sent back to, unless the port is taken.
+pub(super) const CALLBACK_PORT: u16 = 53692;
 /// The page of Claude that shows the code to copy.
 const CODE_REDIRECT: &str = "https://platform.claude.com/oauth/code/callback";
 const SCOPES: &str = "org:create_api_key user:profile user:inference user:sessions:claude_code \
@@ -44,8 +46,7 @@ impl Login {
         A: Future<Output = Option<String>>,
     {
         let builder = anthropic::Client::builder();
-        self.sign_in_with(builder, callback::PORT, method, ask)
-            .await
+        self.sign_in_with(builder, CALLBACK_PORT, method, ask).await
     }
 
     /// The same with the client and the port of the caller.

@@ -36,6 +36,10 @@ struct State {
     /// The scope that a call needs.
     scope: Option<&'static str>,
     registers: bool,
+    /// Takes the URL of a document as a `client_id`.
+    document: bool,
+    /// The status and the place that `/mcp/moved` sends to.
+    moved: Option<(i32, String)>,
     /// What the next token request gets instead of a token.
     broken: Option<(i32, String)>,
     /// What was asked for, and the body.
@@ -51,6 +55,8 @@ impl Authority {
             life: 3600,
             scope: None,
             registers: true,
+            document: false,
+            moved: None,
             broken: None,
             got: Vec::new(),
         }));
@@ -113,6 +119,7 @@ fn serve(stream: &TcpStream, address: SocketAddr, state: &Mutex<State>) {
             if state.registers {
                 metadata["registration_endpoint"] = format!("{here}/register").into();
             }
+            metadata["client_id_metadata_document_supported"] = state.document.into();
             found(metadata)
         }
         "/register" => found(json!({
@@ -138,6 +145,9 @@ fn serve(stream: &TcpStream, address: SocketAddr, state: &Mutex<State>) {
                 }))
             }
         },
+        "/mcp/moved" if let Some((status, ref place)) = state.moved => {
+            return reply(stream, status, &format!("location: {place}\r\n"), "");
+        }
         mcp if mcp.starts_with("/mcp") => {
             let token = format!("authorization: bearer {MARKER}-access-{}\r\n", state.issued);
             let (status, challenge) = if !head.contains(&token) {
@@ -315,7 +325,41 @@ async fn a_call_that_needs_a_scope_names_the_login_that_asks_for_it() {
         .await
         .unwrap();
     assert!(login.url().contains("scope=read+write&"), "{}", login.url());
-    assert!(!format!("{login:?}").contains("state"), "{login:?}");
+    assert_eq!(format!("{login:?}"), r#"Login { name: Name("a"), .. }"#);
+    allow(login).await.unwrap();
+    // Without a scope, it is what the server wants.
+    let login = servers.login("a", &[], APP).await.unwrap();
+    assert!(login.url().contains("scope=read&"), "{}", login.url());
+    servers.close().await;
+}
+
+#[tokio::test]
+async fn fi_is_known_by_its_document_rather_than_registered() {
+    let (scratch, authority) = (Scratch::new(), Authority::start());
+    authority.state().document = true;
+    let servers = authority.servers(&scratch, "/mcp", None);
+    let login = servers.login("a", &[], APP).await.unwrap();
+    let id = "client_id=https%3A%2F%2Ffi.invalid%2Fclient.json&";
+    assert!(login.url().contains(id), "{}", login.url());
+    assert!(authority.state().got.iter().all(|got| got.0 != "/register"));
+    servers.close().await;
+}
+
+#[tokio::test]
+async fn a_login_does_not_follow_a_server_elsewhere() {
+    let (scratch, authority, other) = (Scratch::new(), Authority::start(), Authority::start());
+    let servers = authority.servers(&scratch, "/mcp/moved", None);
+    let (here, there) = (authority.address, other.address);
+    let moved = |status, to| Some((status, format!("http://{to}/mcp")));
+    // It asks for no login, and says how to.
+    authority.state().moved = moved(302_i32, here);
+    logged_in(&servers, &[]).await;
+    assert_ne!(hello(&servers).await, "hello");
+    authority.state().moved = moved(307_i32, there);
+    assert_ne!(hello(&servers).await, "hello");
+    assert_eq!(other.state().got, []);
+    authority.state().moved = moved(307_i32, here);
+    assert_eq!(hello(&servers).await, "hello");
     servers.close().await;
 }
 
@@ -385,5 +429,9 @@ async fn a_file_that_is_no_login_is_named_and_not_quoted() {
     let said = hello(&servers).await;
     assert!(said.contains("is not a login: remove it"), "{said}");
     assert!(said.contains("a.json") && !said.contains(MARKER), "{said}");
+    fs::remove_file(scratch.path("logins/a.json")).unwrap();
+    fs::create_dir(scratch.path("logins/a.json")).unwrap();
+    let said = hello(&servers).await;
+    assert!(said.contains("cannot read "), "{said}");
     servers.close().await;
 }
