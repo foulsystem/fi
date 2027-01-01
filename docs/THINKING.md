@@ -76,7 +76,7 @@ Yes for the models fi targets. Read the table with these limits:
 - Runtime errors include ordinary failures, such as a missing file.
 - Any call made with real bash lowers the rates.
 - 930 failures are left out: the rtk extension had put a bash `export` before the command, so the model did not cause them.
-- pi's tool comes with a long guide. fi's is shorter and untested, so its rates may be higher. The [pause](../ARCHITECTURE.md#build-order) compares them.
+- pi's tool comes with a long guide. fi's is shorter and untested, so its rates may be higher. On 2026-12-31, 153 of 3,154 `nu` calls of fi had failed (4.9%), over a third of them only because a command returned an exit code other than 0.
 
 **The guide is built from these errors**, not from a general introduction. The most frequent ones a guide can prevent:
 
@@ -288,7 +288,7 @@ Compacting from 100k after a pause saves 13% for 15% more compactions, so it is 
 | 150k | 75k | 6% less | 4% less | 5 |
 | 100k | 50k | 11% to 12% less | 5% to 6% less | 18 |
 
-The requests that read again are not counted, so the gap between the two is smaller still. fi compacts from 150k, or 75k after a pause. The view takes at most about 50,000 tokens, so it stays below both.
+The requests that read again are not counted, so the gap between the two is smaller still. fi compacts from 150k, or 75k after a pause. The view takes at most 160 KiB, which was thought to be about 50,000 tokens. It is more: after the 51 compactions of one long session, the context was 74,000 tokens in the middle case and 77,000 at most. So after a pause such a session can be compacted again for nothing.
 
 **Why one breakpoint is enough inside a session.** Anthropic looks back 20 blocks for an earlier entry, and a run of tool calls or of results counts as one block. A turn adds two or three.
 
@@ -371,7 +371,7 @@ The last two also count the text of `write` calls as shown. Files printed by she
 
 **Against pi-readcache:** it keeps hashes and copies of files, and adds a `readcache_refresh` tool. fi computes the state from the entries, and the same `read` again returns everything.
 
-**Not measured:** whether relying on text far back in the context makes the model work worse. Hence the setting, and its place in the ten-task comparison.
+**Not measured:** whether relying on text far back in the context makes the model work worse. Hence the setting.
 
 **`similar`** compares the lines: Apache-2.0, no dependency. 3,000 lines with three changes take 0.1 ms, and two files of 20,000 lines with nothing in common 7 ms.
 
@@ -391,7 +391,7 @@ From 117,000 Claude requests of your pi sessions: 40% of the cost is reading the
 | Idea | Saving | Verdict |
 |---|---|---|
 | Ask for independent calls in one response | up to 9% of the total | done, one line of the prompt. 86% of the turns with tools made one call, and each request reads 114k tokens again on average |
-| Lower effort | not measured; thinking is 35% of the output | compared at the pause |
+| Lower effort | not measured; thinking is 35% of the output | `medium` by default, see [Effort](#claude-code-and-its-sdk) |
 | Compact at 100k tokens instead of 200k | 21% of the input, without what must be read again | no: what is read again takes half of it. 150k instead, see [when to compact](#prompt-cache) |
 | 5-minute cache, refreshed up to 6 times | 13% of the input if fi keeps running, about 1% with one prompt per process | done in the UI |
 | Output limit of 8 KiB instead of 16 | measured again on 2026-12-31: 26% of the tool output of fi and 13% of that of pi, simulated as 13% and 3% of the cost, without what must be read again. It cuts 3 in 10 outputs of fi | done, except for `read`, where the model chose the range |
@@ -729,7 +729,7 @@ Checked on 2026-12-28 against Anthropic's documentation and SDK 0.5.0.
 |---|---|
 | [Fine-grained tool streaming](https://platform.claude.com/docs/en/agents-and-tools/tool-use/fine-grained-tool-streaming) | **yes**, with `write` and `edit`. pi sends it, and the UI can show a file while it is written |
 | [Resumable Messages](https://platform.claude.com/docs/en/build-with-claude/resumption) | not now. They continue a response cut by `max_tokens`: 1 of 119,261 Claude responses in the local pi sessions, at pi's limit of 32,000 tokens, and fi asks for 128,000. They do not help with a lost connection, since the token comes at the end of a response. The SDK can do it with `beta_max_resumes`, but its `usage` is then the total of all requests, which would trigger compaction too early |
-| [Advisor](https://platform.claude.com/docs/en/agents-and-tools/tool-use/advisor-tool) | not now. A cheaper model asks a stronger one for advice. The advice is short, but the advisor also reads the whole conversation at its own price: about 0.40 dollars per call for 100,000 tokens with Opus 5.6, uncached. fi already runs on Opus by default. To test at the pause, with Sonnet 5.6 as the model |
+| [Advisor](https://platform.claude.com/docs/en/agents-and-tools/tool-use/advisor-tool) | not now. A cheaper model asks a stronger one for advice. The advice is short, but the advisor also reads the whole conversation at its own price: about 0.40 dollars per call for 100,000 tokens with Opus 5.6, uncached. fi already runs on Opus by default. To test with Sonnet 5.6 as the model |
 | [Task budget](https://platform.claude.com/docs/en/build-with-claude/task-budgets) | not now. It tells Claude how many tokens are left, as a hint. `max_turns` is the limit that holds. After a compaction by fi, the remaining budget has to be sent again, which changes the prompt |
 | [Tool search](https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool) | already planned with `fi-mcp`. A deferred tool with `cache_control` is refused, which cannot happen here: fi's only breakpoint is at the top level |
 
@@ -965,13 +965,13 @@ Asked by you on 2026-12-28. The repository of Claude Code (`83819c4`) holds its 
 |---|---|
 | SIGTERM left the running command alive (2.1.212) | the same, also when the terminal closed: fixed |
 | After a compaction, the model went on with its old task and not with the new prompt (2.1.347) | not seen, but the header could be read that way: reworded |
-| Idle compaction repeated after every pause and freed almost nothing (2.1.353) | possible only with an `idle_limit` close to the size of the view, about 50,000 tokens. Costs no model call |
+| Idle compaction repeated after every pause and freed almost nothing (2.1.353) | possible in long sessions, whose [view](#prompt-cache) is about as large as `idle_limit`. Costs no model call, but the context is written again |
 | Skills with Windows line endings lost their header (2.1.333) | not shared: a test covers it |
 | A session killed in the middle of a call ran it again | the call gets `interrupted, outcome unknown` |
 
 The SDK is the one fi uses, 0.5.0, the latest. A stream that sends nothing for 5 minutes fails, by its documentation. A refusal comes with a category and an explanation, which fi shows.
 
-**Effort.** Anthropic recommends starting with `medium` on Opus 5.6, which is also the default of the API and of Claude Code. fi asked for `high` and now asks for `medium`, as you decided. The comparison checks that the quality holds.
+**Effort.** Anthropic recommends starting with `medium` on Opus 5.6, which is also the default of the API and of Claude Code. fi asked for `high` and now asks for `medium`, as you decided. That the quality holds is not measured.
 
 **[core-foundation](https://github.com/servo/core-foundation-rs):** no use. It is already in the macOS binary, because the TLS library reads the system's certificates through it. fi has no macOS code of its own.
 
@@ -983,7 +983,7 @@ The SDK is the one fi uses, 0.5.0, the latest. A stream that sends nothing for 5
 |---|---|
 | A `read` adds the `AGENTS.md` of the directories above the file | taken in a simpler form: the system prompt names the files below the working directory, and the model reads the ones it needs. fi keeps no state. In your `images` repository that is 69 paths, 2.2 KB. A whole run of fi against a local server takes 0.25 s in `kubernetes` (29,209 files), 1.5 s the first time |
 | Prompt: treat unfamiliar files as the user's work | taken, one line: fi does not ask before it acts |
-| `edit` that ignores typographic quotes, dashes and trailing spaces when nothing matches exactly | decide after the ten-task comparison. pi does it too, and 390 edits (3.5%) still missed. fi is exact, and shows the closest lines |
+| `edit` that ignores typographic quotes, dashes and trailing spaces when nothing matches exactly | not now. pi does it too, and 390 edits (3.5%) still missed. fi is exact, and shows the closest lines |
 | `edit` that says the new text is already in the file | no: at most 9 of the 390 |
 | `read` that suggests names for a missing file | no: 108 reads (0.7%) |
 | Commands that go on in the background after their timeout | later, in the UI or `fi acp`: a process has to stay to report the end |
