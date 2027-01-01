@@ -117,7 +117,7 @@ pub enum LoginError {
     #[error("cannot listen for the callback of the sign-in")]
     Listen(#[source] io::Error),
     /// The one port that a callback may use is taken.
-    #[error("cannot listen on port {port} of this machine, which the login needs", port = callback::PORT)]
+    #[error("cannot listen on port {port} of this machine, which the login needs", port = sign_in::CALLBACK_PORT)]
     Port(#[source] io::Error),
     /// The server of the callback stopped.
     #[error("cannot accept the callback of the sign-in")]

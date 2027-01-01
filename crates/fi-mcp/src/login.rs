@@ -295,11 +295,8 @@ pub fn logout(logins: &Path, name: &Name) -> Result<bool, LoginError> {
     }
     // A refresh would write it again.
     let _lock = lock(&path)?;
-    match fs::remove_file(&path) {
-        Ok(()) => Ok(true),
-        Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(source) => Err(FileError::Write { path, source }.into()),
-    }
+    fs::remove_file(&path).map_err(|source| FileError::Write { path, source })?;
+    Ok(true)
 }
 
 /// Where the login to one server is kept.

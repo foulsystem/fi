@@ -26,16 +26,13 @@ use tokio::{
 };
 use url::form_urlencoded;
 
-use crate::login::LoginError;
+use crate::login::{LoginError, sign_in::CALLBACK_PORT};
 
 /// The only path that is answered.
 pub(super) const PATH: &str = "/callback";
 
 /// How a callback ends the sign-in: with a query that has a code, or with why it was refused.
 type Outcome = Result<String, String>;
-
-/// Where the browser of this machine is sent back to, unless the port is taken.
-pub(super) const PORT: u16 = 53692;
 
 /// The callback of a login to something else than Claude.
 #[derive(Debug)]
@@ -52,7 +49,7 @@ impl Callback {
     ///
     /// When the port is taken.
     pub async fn listen() -> Result<Self, LoginError> {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, PORT)).await;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, CALLBACK_PORT)).await;
         listener.map(Self).map_err(LoginError::Port)
     }
 
@@ -168,11 +165,14 @@ fn page(status: StatusCode, text: &'static str) -> Response<Full<Bytes>> {
 mod tests {
     use tokio::{io::AsyncWriteExt as _, net::TcpStream};
 
-    use super::{Callback, Ipv4Addr, PATH, PORT, TcpListener};
+    use super::{CALLBACK_PORT, Callback, Ipv4Addr, PATH, TcpListener};
 
     #[tokio::test]
     async fn a_callback_returns_the_whole_url() {
-        assert_eq!(Callback::REDIRECT, format!("http://localhost:{PORT}{PATH}"));
+        assert_eq!(
+            Callback::REDIRECT,
+            format!("http://localhost:{CALLBACK_PORT}{PATH}")
+        );
         // Any free port: fi may be signing in on this machine.
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let address = listener.local_addr().unwrap();

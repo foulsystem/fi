@@ -669,12 +669,13 @@ fn introduction() -> (ClientConfig, ClientLifecycleMode) {
 }
 
 /// The HTTP client of a connection with a login, like the one `rmcp` makes without, which it keeps
-/// private: a redirect to another origin would take the headers of the user there.
+/// private: a redirect to another origin would take the headers of the user there. It follows one, as
+/// from `/mcp` to `/mcp/`.
 fn follower() -> Result<reqwest::Client, ConnectError> {
     let follow = Policy::custom(|attempt| {
-        let same =
-            (attempt.previous().last()).is_some_and(|from| from.origin() == attempt.url().origin());
-        if same && matches!(attempt.status().as_u16(), 307 | 308) && attempt.previous().len() < 10 {
+        let to = attempt.url().origin();
+        let same = matches!(*attempt.previous(), [ref from] if from.origin() == to);
+        if same && matches!(attempt.status().as_u16(), 307 | 308) {
             attempt.follow()
         } else {
             attempt.stop()
